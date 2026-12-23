@@ -583,7 +583,6 @@ pub(super) struct ObjectRenderBinding {
     pub(super) move_verb: String,
     pub(super) move_rate: Option<i32>,
     pub(super) move_control: Option<i32>,
-    pub(super) move_frames: Option<i32>,
     pub(super) parts: Vec<ObjectRenderPart>,
     /// Adjacent dead/wreck-template assembly. The sim keeps the object slot
     /// alive and sets OBJECT_DEAD_FLAG when the oracle's type pointer would
@@ -745,18 +744,15 @@ pub(super) fn evaluate_part_pose(
     Some(pose)
 }
 
-pub(super) fn animation_registers(binding: &ObjectRenderBinding, tick: i64) -> [u8; 8] {
+pub(super) fn animation_registers(binding: &ObjectRenderBinding, frame: u8) -> [u8; 8] {
     let mut regs = [0u8; 8];
-    // TOWR's living-animation tick increments the template-selected
-    // animation-register frame byte modulo the template frame count on every
-    // fourth mission tick. The register table itself is global in the oracle;
-    // here it is instance-local because every rendered model carries its own
-    // object state.
-    if binding.move_verb.eq_ignore_ascii_case("TOWR") {
-        if let Some(frames) = binding.move_frames.filter(|&frames| frames > 0) {
-            let register = binding.move_control.unwrap_or(1).clamp(1, 7) as usize;
-            regs[register] = ((tick.max(0) / 4) as u32 % frames as u32) as u8;
-        }
+    // The object plot prologue copies the low byte of the object's animated-
+    // structure frame cell into the template-selected register. The register
+    // table itself is global in the oracle; here it is instance-local because
+    // every rendered model carries its own object state.
+    let register = binding.move_control.unwrap_or(0) as u8 as usize;
+    if (1..=7).contains(&register) {
+        regs[register] = frame;
     }
     regs
 }
@@ -1351,6 +1347,7 @@ pub(super) fn render_object_binding(
     frame: &mut Frame,
     binding: &ObjectRenderBinding,
     object: &cg_core::object::Object,
+    structure_animation_frame: u8,
     pcam: &cg_render::poly::PolyCamera,
     tick: i64,
     wind_strength: u32,
@@ -1490,7 +1487,7 @@ pub(super) fn render_object_binding(
     };
     let object_pos = (object.x, object.z, object.alt);
     let mut memo: Vec<Option<PartPose>> = vec![None; parts.len()];
-    let anim_regs = animation_registers(binding, tick);
+    let anim_regs = animation_registers(binding, structure_animation_frame);
 
     // High-detail COMA is a direct 23-part plot rather than a small regular
     // attachment chain. Mission WINGMAN objects use the same byte-decoded
@@ -1612,7 +1609,53 @@ pub(super) fn render_object_binding(
 
 #[cfg(test)]
 mod tests {
-    use super::{coma_rotor_blur_selected, visual_rotor_angle};
+    use super::{
+        animation_registers, coma_rotor_blur_selected, visual_rotor_angle, ObjectRenderBinding,
+    };
+
+    fn animated_binding(move_control: Option<i32>) -> ObjectRenderBinding {
+        ObjectRenderBinding {
+            id: cg_core::ObjectId { index: 0, generation: 1 },
+            type_index: 0,
+            dead_type_index: None,
+            display_name: String::new(),
+            object_class: 0,
+            plot_verb: String::new(),
+            dead_plot_verb: String::new(),
+            move_verb: String::new(),
+            move_rate: None,
+            move_control,
+            parts: Vec::new(),
+            dead_parts: Vec::new(),
+            cull_radius: 0,
+            vertical_center: 0,
+            upper_extent: 0,
+            lod_cutoffs: [None, None],
+            lod_extra: Vec::new(),
+            live_template: None,
+        }
+    }
+
+    #[test]
+    fn animation_registers_copy_object_frame_into_template_selected_lane() {
+        let binding = animated_binding(Some(5));
+        assert_eq!(animation_registers(&binding, 3)[5], 3);
+        assert_eq!(animation_registers(&binding, 7)[5], 7);
+        assert_eq!(
+            animation_registers(&animated_binding(Some(261)), 7)[5],
+            7
+        );
+        assert!(animation_registers(&binding, 7)[..5]
+            .iter()
+            .all(|value| *value == 0));
+        assert!(animation_registers(&binding, 7)[6..]
+            .iter()
+            .all(|value| *value == 0));
+
+        for invalid in [None, Some(0), Some(8)] {
+            assert_eq!(animation_registers(&animated_binding(invalid), 7), [0; 8]);
+        }
+    }
 
     #[test]
     fn coma_rotor_blur_matches_mixed_width_ground_contact_selector() {

@@ -192,6 +192,12 @@ impl WorldProjection {
                 missile.desired_yaw as i32,
                 i32::from(missile.sidewinder),
             ];
+        } else if matches!(
+            object.behavior,
+            cg_core::object::Behavior::Structure | cg_core::object::Behavior::Windsock
+        ) {
+            visual_ai[VISUAL_AI_STRUCTURE_ANIMATION_FRAME] =
+                i32::from(sim.structure_animation_frame(id));
         }
         let sound = sim.object_sound_loop(id);
         let owner_index = sim.ordnance_owner_link(id);
@@ -880,6 +886,25 @@ mod tests {
         assert_eq!(detector.len(), 0, "stale generation signature must be retained out");
         assert!(detector.observe(&reused));
         assert_eq!(detector.len(), 1);
+    }
+
+    #[test]
+    fn structure_animation_frame_projects_in_visual_ai_lane() {
+        let mut sim = Sim::new();
+        let structure = test_object(Behavior::Structure, 0, 0);
+        let structure_id = sim.objects.spawn(structure);
+        sim.register_object_type(
+            structure_id,
+            cg_core::sim::ObjectTypeRegistration::unregistered(cg_mission::MoveFamily::Fuel),
+        );
+        sim.configure_object_move_behavior(structure_id, "FUEL", Some(0), Some(5), Some(8));
+        for _ in 0..4 {
+            sim.step(&cg_core::sim::SimInputs::default());
+        }
+
+        let object = sim.objects.get(structure_id).expect("structure remains live");
+        let projected = WorldProjection::project_object(&sim, structure_id.index, object, 0);
+        assert_eq!(projected.visual_ai[VISUAL_AI_STRUCTURE_ANIMATION_FRAME], 1);
     }
 
     #[test]

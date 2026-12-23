@@ -778,7 +778,6 @@ fn mission_object_render_bindings(
                     move_verb: dead.move_verb.clone(),
                     move_rate: dead.move_rate,
                     move_control: dead.move_control,
-                    move_frames: dead.move_frames,
                     parts: template_parts,
                     dead_parts: Vec::new(),
                     cull_radius: profile.coarse_radius,
@@ -849,7 +848,6 @@ fn mission_object_render_bindings(
             move_verb: objtype.move_verb.clone(),
             move_rate: objtype.move_rate,
             move_control: objtype.move_control,
-            move_frames: objtype.move_frames,
             parts,
             dead_parts,
             cull_radius,
@@ -1149,6 +1147,14 @@ fn build_mission_session_inner(
     let see_blades_from_inside = config
         .as_ref()
         .is_some_and(|config| config.bool_or("camera", "see_blades_from_inside", false));
+    // The view-cycle list is local presentation data: camera selection never
+    // enters the simulation input stream, so multiplayer peers may carry
+    // different lists without diverging.
+    let view_cycle = config
+        .as_ref()
+        .and_then(|config| config.get("camera", "view_cycle"))
+        .map(camera::parse_view_cycle)
+        .unwrap_or_else(|| camera::DEFAULT_VIEW_CYCLE.to_vec());
 
     // Gameplay enhancements install once here, before tick 0. Single-player
     // honors `[enhancements]` in comanche.cfg; multiplayer ignores local
@@ -1360,7 +1366,6 @@ fn build_mission_session_inner(
                     move_verb: objtype.move_verb.clone(),
                     move_rate: objtype.move_rate,
                     move_control: objtype.move_control,
-                    move_frames: objtype.move_frames,
                     parts: parts.clone(),
                     dead_parts: Vec::new(),
                     cull_radius,
@@ -1692,6 +1697,7 @@ fn build_mission_session_inner(
         gamepad_settings,
         menu_axis_dir: 0,
         camera_system,
+        view_cycle,
         // Oracle keyboard throttle centres at 0x200 - the neutral detent
         // the recentering logic writes. Starting at full-down forced the
         // player to hold collective-up continuously.

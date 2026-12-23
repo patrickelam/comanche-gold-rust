@@ -182,7 +182,7 @@ collective_axis = none
 # Positive values make the lever reach exact zero/full before the physical
 # axis extremes while preserving exact center at half travel. Values above
 # 45 are clamped.
-collective_endpoint_margin_percent = 0
+collective_endpoint_margin_percent = 5
 # Reverse collective axis travel direction.
 invert_collective = false
 # Persistent collective lever rate in 10-bit units per tick while a
@@ -196,10 +196,15 @@ button_target_break = east
 button_target_priority = dpad_left
 button_weapon_cycle_next = north
 button_weapon_cycle_previous = back
-button_collective_up = right_bumper
-button_collective_down = left_bumper
+button_collective_up = none
+button_collective_down = none
 button_collective_full = dpad_up
 button_collective_zero = dpad_down
+# Camera view-cycle edges stepping the `[camera] view_cycle` list. The
+# compiled defaults put them on the bumpers; the collective rate buttons
+# above compile unbound because the bumpers are taken.
+button_view_cycle_next = right_bumper
+button_view_cycle_previous = left_bumper
 # Flight-system actuator and waypoint-cycle edges joining the keyboard
 # actions. All three compile unbound (`none`); bind them here.
 button_landing_gear = none
@@ -332,6 +337,15 @@ camera_mode_20 = Alt+F9,Ctrl+F9    # Enemy View
 camera_mode_21 = Alt+F10,Ctrl+F10  # Missile View
 camera_mode_22 = Alt+F11,Ctrl+F11  # Team Mate View
 camera_mode_23 = Alt+F12,Ctrl+F12  # VR Headset Tracking
+# View-cycle stepping - a non-oracle convenience input with no retail
+# equivalent, so both actions ship unbound. `view_cycle` lists the camera
+# mode bytes the stepper runs through, in order, as decimal or 0x-hex
+# numbers separated by commas. Modes outside the list are skipped; pressing
+# next/previous while an unlisted mode is active enters at the head/tail of
+# the list. `none` disables the cycle.
+view_cycle_next = unbound
+view_cycle_previous = unbound
+view_cycle = 0,1,5,17,4
 # Oracle Detail-menu variable Y.4. When true, cockpit modes whose camera
 # entry permits it retain the ownship plot, making rotor blades/blur visible
 # through the canopy.

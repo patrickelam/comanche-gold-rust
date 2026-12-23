@@ -117,6 +117,10 @@ pub(crate) struct ViewObject {
     pub(crate) effect_role: i64,
     /// Oracle `DAT_00492d80` flipbook frame side lane for effect playback.
     pub(crate) effect_frame: i32,
+    /// Low byte of the animated-structure `DAT_00492d80` frame cell. This is
+    /// the byte the oracle's object plot prologues copy into the template-
+    /// selected face-animation register.
+    pub(crate) structure_animation_frame: u8,
 }
 
 impl ViewObject {
@@ -265,6 +269,7 @@ impl MissionView {
                 retired_missile_state: sim.retired_missile_state(index, object.generation),
                 effect_role: sim.effect_visual_role(index, object.rotor),
                 effect_frame: sim.effect_frame(index),
+                structure_animation_frame: sim.structure_animation_frame(id),
                 object: object.clone(),
             });
         }

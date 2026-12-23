@@ -807,6 +807,7 @@ pub struct ObjectState {
     /// control, target index/generation low bits, desired rotor/propulsion,
     /// desired collective, desired pitch, actual turret/gear lane, and fire
     /// request; ground channels use the same slot positions where defined.
+    /// Structure objects use slot 7 for the animated-structure frame byte.
     pub visual_ai: [i32; 8],
     pub visual_target: ObjectRef,
     /// Ordnance/effect constructor or subtype channel.
@@ -824,6 +825,11 @@ pub struct ObjectState {
 }
 
 pub const OBJECT_ENTRY_LEN: usize = 167;
+
+/// `visual_ai` slot carrying the low byte of an animated structure's
+/// `DAT_00492d80` frame cell. The slot is used only for Structure and
+/// Windsock objects, whose behavior families have no other visual-AI layout.
+pub const VISUAL_AI_STRUCTURE_ANIMATION_FRAME: usize = 7;
 
 /// `effect_ordnance` carries the missile guidance target in its low sixteen
 /// bits and, for Effect-behavior objects, the resolved visual role plus the

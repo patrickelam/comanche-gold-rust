@@ -179,7 +179,13 @@ impl GameApp {
         let Some(spec) = cg_core::config::KEYBIND_SPECS.get(action_index) else {
             return;
         };
-        let keys: Vec<&str> = spec.oracle.split(',').collect();
+        // Non-oracle actions carry an empty oracle list; splitting it must
+        // not leave a phantom empty binding token behind.
+        let keys: Vec<&str> = spec
+            .oracle
+            .split(',')
+            .filter(|key| !key.is_empty())
+            .collect();
         self.keybinds.set_keys(spec.action, &keys);
         self.persist_host_controls();
         if self.notice.is_none() {

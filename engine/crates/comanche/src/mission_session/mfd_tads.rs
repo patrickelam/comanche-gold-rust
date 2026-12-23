@@ -555,6 +555,57 @@ impl MissionSession {
         }
     }
 
+    /// Step the non-oracle camera view cycle one stop. Team-mate modes
+    /// listed in the cycle expand into one stop per team-mate candidate:
+    /// stepping through them walks the wingman/remote-player roster edge to
+    /// edge before the cycle moves on to the next listed mode, so a
+    /// multiplayer lobby's pilots each appear as their own stop. Returns the
+    /// mode to select, or `None` when the step was consumed inside the
+    /// team-mate roster (the active mode already tracks the new target
+    /// through the per-frame snapshot) or the cycle is empty.
+    pub(crate) fn cycle_view_step(&mut self, forward: bool) -> Option<u8> {
+        if self.view_cycle.is_empty() {
+            return None;
+        }
+        let current = self.camera_system.mode();
+        let teammate_listed = matches!(
+            current,
+            camera::MODE_TEAM_MATE | camera::MODE_EXTERNAL_TEAM_MATE
+        ) && self.view_cycle.contains(&current);
+        if teammate_listed {
+            let count = self.teammate_candidates().len().max(1);
+            let index = if self.teammate_cycle < 0 {
+                0usize
+            } else {
+                (self.teammate_cycle as usize) % count
+            };
+            if forward && index + 1 < count {
+                self.teammate_cycle = index as i64 + 1;
+                return None;
+            }
+            if !forward && index > 0 {
+                self.teammate_cycle = index as i64 - 1;
+                return None;
+            }
+        }
+        let target = camera::cycle_mode(&self.view_cycle, current, forward)?;
+        if matches!(
+            target,
+            camera::MODE_TEAM_MATE | camera::MODE_EXTERNAL_TEAM_MATE
+        ) {
+            // Entering a team-mate mode through the cycle seeds the roster
+            // endpoint the step direction implies: forward enters at the
+            // first candidate, backward at the last. The direct-selection
+            // advance path does not run for cycle-driven selection, so this
+            // position is exactly what the first frame tracks.
+            let count = self.teammate_candidates().len();
+            if count != 0 {
+                self.teammate_cycle = if forward { 0 } else { count as i64 - 1 };
+            }
+        }
+        Some(target)
+    }
+
     /// Object id of the currently cycled team-mate target, applying the
     /// same cycle-order rules as `selected_teammate_snapshot`.
     pub(crate) fn selected_teammate_id(&self) -> Option<cg_core::object::ObjectId> {
@@ -801,6 +852,7 @@ impl MissionSession {
                 &mut out,
                 binding,
                 &entry.object,
+                entry.structure_animation_frame,
                 &poly_camera,
                 mission_view.tick,
                 mission_view.wind.strength,

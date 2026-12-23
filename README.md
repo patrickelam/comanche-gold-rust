@@ -4,6 +4,12 @@ This project replaces the Comanche Gold engine with original Rust code. It runs 
 
 No game assets are included. You need `Cgold.pff` and `Resource.pff`.
 
+## Downloads
+
+Mainline builds are published as [GitHub Releases](https://github.com/patrickelam/comanche-gold-rust/releases). Releases use `YYYY.M.N` versions, where `N` increments within each month. Each release carries Windows x64, Linux x64, and Apple Silicon macOS client packages containing the executable, example configuration, user documentation, license notices, and checksums.
+
+The dedicated server is published as a Linux x86-64 Docker image at `ghcr.io/patrickelam/comanche-gold-rust/cg-server`. Each release is tagged by version, and `latest` follows the newest mainline release.
+
 The retail executable is used only as a behavior reference during development. It is not required at runtime, and no retail code is copied. Multiplayer is new protocol work: this client talks to `cg-server`, not to retail DirectPlay, NovaWorld, or the original lobby services. Compatibility with the retail game is still incomplete, especially outside the tested campaign missions.
 
 ## Features
@@ -68,7 +74,7 @@ services:
     build:
       context: ..
       dockerfile: server/Dockerfile
-    image: cg-server:latest   # local tag; published image name is not finalized yet
+    image: cg-server:latest   # tag used for this local build
     ports:
       - "8080:8080/tcp"   # admin/editor; protect with a proxy/firewall
       - "7777:7777/tcp"   # game traffic
@@ -87,6 +93,8 @@ To build and run the checked-in version locally:
 ```sh
 docker compose -f server/docker-compose.yml up --build
 ```
+
+To use a published image instead, remove the `build` section and set `image` to `ghcr.io/patrickelam/comanche-gold-rust/cg-server:latest` or a specific release version.
 
 For a native installation, run `cg-server serve`. The admin interface defaults to `127.0.0.1:8080`. First-run setup creates the admin password and can upload the required PFF archives. See [`docs/specs/server-and-editor-spec.md`](docs/specs/server-and-editor-spec.md) for the full interface.
 

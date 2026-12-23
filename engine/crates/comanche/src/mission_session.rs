@@ -63,6 +63,10 @@ pub(crate) struct MissionSession {
     /// input frame, for edge-without-repeat stick navigation.
     pub(crate) menu_axis_dir: i8,
     pub(crate) camera_system: camera::CameraSystem,
+    /// Ordered camera modes the non-oracle view-cycle input steps through.
+    /// Local presentation data - `[camera] view_cycle` in comanche.cfg, or
+    /// `camera::DEFAULT_VIEW_CYCLE` when unconfigured.
+    pub(crate) view_cycle: Vec<u8>,
     pub(crate) collective: i32,
     /// Oracle byte6 bit 0x10 live-input altitude-lock state.
     pub(crate) altitude_lock_active: bool,
@@ -1125,12 +1129,31 @@ impl FrameSource for MissionSession {
 
         // Camera views, zoom, and freelook are action-table commands. Every
         // camera-table mode is independently bindable; the oracle F-key row is
-        // only the shipped default, not a hard-coded input path.
-        if let Some(mode) = input::camera_mode_event(input, &self.keybinds) {
-            if matches!(
-                mode,
-                camera::MODE_TEAM_MATE | camera::MODE_EXTERNAL_TEAM_MATE
-            ) {
+        // only the shipped default, not a hard-coded input path. Direct mode
+        // selection wins over the non-oracle cycle step when both land on the
+        // same frame.
+        let mut selected_mode = input::camera_mode_event(input, &self.keybinds);
+        let mut cycle_stepped = false;
+        if selected_mode.is_none() {
+            let cycle_next = input::action_edge(input, &self.keybinds, "view_cycle_next")
+                || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.view_next_buttons));
+            let cycle_prev = input::action_edge(input, &self.keybinds, "view_cycle_previous")
+                || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.view_prev_buttons));
+            if cycle_next || cycle_prev {
+                // Cycle-driven selection owns the team-mate roster position
+                // itself; the direct-selection advance below must not run on
+                // top of it.
+                selected_mode = self.cycle_view_step(cycle_next || !cycle_prev);
+                cycle_stepped = true;
+            }
+        }
+        if let Some(mode) = selected_mode {
+            if !cycle_stepped
+                && matches!(
+                    mode,
+                    camera::MODE_TEAM_MATE | camera::MODE_EXTERNAL_TEAM_MATE
+                )
+            {
                 self.advance_teammate_cycle();
             }
             self.camera_system.select_mode(mode);
@@ -2723,13 +2746,14 @@ impl FrameSource for MissionSession {
         if render_cpu_world && !draw_order.is_empty() {
             for &(_, slot_index) in &draw_order {
                 let binding = &self.object_models[slot_index];
-                let Some(object) = mission_view.object_by_generation(binding.id).map(|entry| &entry.object) else {
+                let Some(entry) = mission_view.object_by_generation(binding.id) else {
                     continue;
                 };
                 render_object_binding(
                     &mut self.frame,
                     binding,
-                    object,
+                    &entry.object,
+                    entry.structure_animation_frame,
                     &poly_camera,
                     mission_view.tick,
                     mission_view.wind.strength,
@@ -6116,6 +6140,70 @@ mod tests {
             session.sim.tm_priority_mode,
             "the next D-pad left edge restores TRGT PRIORITY"
         );
+    }
+
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn gamepad_bumpers_step_the_view_cycle() {
+        use cg_shell::gamepad_button as gpb;
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+        // The compiled default cycle is 0,1,5,17,4: forward cockpit, full
+        // screen, chase, external front, fly-by.
+        assert_eq!(session.camera_system.mode(), camera::MODE_FORWARD_COCKPIT);
+
+        session.advance(&pad_input(gpb::RIGHT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_FULL_SCREEN);
+        session.advance(&pad_input(gpb::RIGHT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_CHASE);
+        session.advance(&pad_input(gpb::LEFT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_FULL_SCREEN);
+
+        // Stepping backward out of the head wraps to the tail entry.
+        session.camera_system.select_mode(camera::MODE_FORWARD_COCKPIT);
+        session.advance(&pad_input(gpb::LEFT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_FLYBY);
+
+        // A mode outside the list re-enters at the head stepping forward.
+        session.camera_system.select_mode(camera::MODE_LETTERBOX);
+        session.advance(&pad_input(gpb::RIGHT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_FORWARD_COCKPIT);
+    }
+
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn view_cycle_expands_team_mate_modes_into_roster_stops() {
+        use cg_shell::gamepad_button as gpb;
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+        let Some(wingman_id) = session.operative_wingman_id() else {
+            eprintln!("skipping: C1M1 registered no wingman object");
+            return;
+        };
+        // List the team-mate view between two ordinary modes. With a single
+        // team-mate candidate the mode is exactly one stop in each direction.
+        session.view_cycle = vec![
+            camera::MODE_FORWARD_COCKPIT,
+            camera::MODE_TEAM_MATE,
+            camera::MODE_CHASE,
+        ];
+
+        session.advance(&pad_input(gpb::RIGHT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_TEAM_MATE);
+        assert_eq!(session.selected_teammate_id(), Some(wingman_id));
+
+        // The roster holds one candidate, so the next forward step leaves
+        // the team-mate mode rather than re-selecting it.
+        session.advance(&pad_input(gpb::RIGHT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_CHASE);
+
+        // Stepping backward re-enters the team-mate mode at the roster tail
+        // - here the same single wingman candidate.
+        session.advance(&pad_input(gpb::LEFT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_TEAM_MATE);
+        assert_eq!(session.selected_teammate_id(), Some(wingman_id));
+        session.advance(&pad_input(gpb::LEFT_BUMPER));
+        assert_eq!(session.camera_system.mode(), camera::MODE_FORWARD_COCKPIT);
     }
 
     #[cfg(feature = "asset-tests")]

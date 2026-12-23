@@ -1,20 +1,22 @@
-name: CI
+name: Validate
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
-  engine-test:
-    name: Engine tests
+  validate:
+    name: Validate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No explicit toolchain install: rustup is preinstalled on the runner
       # and auto-installs the version pinned in rust-toolchain.toml. This
@@ -30,69 +32,49 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: engine
+          shared-key: validate
+          workspaces: |
+            engine -> ../build/target
+            server -> ../build/target-server
 
       - name: Run engine tests
         working-directory: engine
         run: cargo test --workspace --release --locked
 
-      - name: Check architecture boundaries
-        run: python tools/check_architecture_boundaries.py
-
-  engine-build:
-    name: Engine build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-24.04, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      # No explicit toolchain install: rustup is preinstalled on the runner
-      # and auto-installs the version pinned in rust-toolchain.toml. This
-      # step forces that resolution up front and proves which compiler ran.
-      - name: Verify pinned Rust toolchain
-        run: rustc --version --verbose
-
-      - name: Install native dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: engine
+      - name: Run server tests
+        working-directory: server
+        run: cargo test --workspace --release --locked
 
       - name: Build comanche client
         working-directory: engine
         run: cargo build --release --locked --bin comanche
 
-  server:
-    name: Server and web
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      # No explicit toolchain install: rustup is preinstalled on the runner
-      # and auto-installs the version pinned in rust-toolchain.toml. This
-      # step forces that resolution up front and proves which compiler ran.
-      - name: Verify pinned Rust toolchain
-        run: rustc --version --verbose
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: server
-
-      - name: Run server tests
+      - name: Build dedicated server
         working-directory: server
-        run: cargo test --workspace --release --locked
+        run: cargo build --release --locked --bin cg-server
+
+      - name: Check architecture boundaries
+        run: python tools/check_architecture_boundaries.py
+
+      # cargo-about reads each workspace's about.toml accept list; any
+      # dependency whose license cannot be satisfied fails the job. Keep the
+      # audit tool pinned so results are reproducible and match the server
+      # image build.
+      - name: Install cargo-about
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Audit engine workspace licenses
+        working-directory: engine
+        run: cargo about generate --workspace --locked --fail about.hbs -o /tmp/engine-third-party-notices.html
+
+      - name: Audit server workspace licenses
+        working-directory: server
+        run: cargo about generate --workspace --locked --fail about.hbs -o /tmp/server-third-party-notices.html
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -118,43 +100,5 @@ jobs:
         working-directory: server/web
         run: npm run build
 
-  license-check:
-    name: Third-party license audit
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      # cargo-about reads each workspace's about.toml accept list; any
-      # dependency whose license cannot be satisfied fails the job. Keep the
-      # audit tool pinned so CI results are reproducible and match the
-      # server image build.
-      - name: Install cargo-about
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-
-      - name: Audit engine workspace licenses
-        working-directory: engine
-        run: cargo about generate --workspace --locked --fail about.hbs -o ../engine-third-party-notices.html
-
-      - name: Audit server workspace licenses
-        working-directory: server
-        run: cargo about generate --workspace --locked --fail about.hbs -o ../server-third-party-notices.html
-
-      - name: Upload generated notices for inspection
-        uses: actions/upload-artifact@v4
-        with:
-          name: third-party-notices
-          path: |
-            engine-third-party-notices.html
-            server-third-party-notices.html
-          if-no-files-found: error
-
-  docker:
-    name: Docker build smoke
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build server image
+      - name: Build server Docker image
         run: docker build -f server/Dockerfile .

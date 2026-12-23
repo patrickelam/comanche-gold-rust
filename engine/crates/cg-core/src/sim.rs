@@ -2366,6 +2366,19 @@ impl Sim {
             .unwrap_or(rotor_fallback)
     }
 
+    /// Low byte of the oracle `DAT_00492d80` frame cell for animated
+    /// structure move verbs. The oracle's `1PRT`/`FACE` plot prologues copy
+    /// exactly this byte into the template-selected face-animation register;
+    /// the cell's upper bits are internal move-prologue residue. Effect
+    /// objects use the separate slot-residue lane exported by
+    /// [`Sim::effect_frame`].
+    pub fn structure_animation_frame(&self, id: ObjectId) -> u8 {
+        self.destruction
+            .get(&object_key(id.index, id.generation))
+            .map(|state| state.frame as u8)
+            .unwrap_or(0)
+    }
+
     /// Oracle `DAT_00492d80` flipbook-frame lane for visual effect playback.
     /// This is a slot lane rather than a generation-keyed object field, exactly
     /// like the oracle parallel array; callers restrict consumption to the

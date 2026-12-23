@@ -166,6 +166,12 @@ Every camera row is independently bindable as `camera_mode_0` through `camera_mo
 
 `see_blades_from_inside = true` in `[camera]` keeps the ownship rotor visible in cockpit modes that permit it.
 
+### View cycling
+
+`view_cycle_next` and `view_cycle_previous` step through the `[camera] view_cycle` list instead of selecting one fixed mode. Both ship unbound on the keyboard. The list is comma-separated mode bytes in decimal or `0x` hex and defaults to `0,1,5,17,4` (Forward Cockpit, Full Screen Cockpit, External Chase, External Front, Fly-by CAM). Stepping forward from a mode outside the list enters at the head of the list; stepping backward enters at the tail. `none` disables the cycle.
+
+When the Team Mate View or External Team Mate mode (bytes 10/11) is in the list, it expands into one stop per team-mate: stepping forward through it walks the wingman first and then each remote player in a multiplayer session before moving on to the next listed mode, and stepping backward walks the same roster in reverse.
+
 ## Freelook, zoom, HUD, and orders
 
 | Action | Default | Meaning |
@@ -225,7 +231,7 @@ Useful defaults:
 - east: break target lock
 - north: next weapon
 - back: previous weapon and pause
-- bumpers: collective down/up
+- right bumper: next view in the `[camera] view_cycle` list; left bumper: previous view
 - D-pad up/down: collective full/zero
 - start: in-flight Escape/menu path
 

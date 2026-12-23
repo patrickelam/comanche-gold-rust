@@ -20,7 +20,7 @@ use cg_core::sim::{
 use cg_core::{WeaponSlot, WeaponStores};
 use cg_netproto::{
     effect_ordnance_frame, effect_ordnance_role, event_kind, WorldEvent, LaneState,
-    ObjectState,
+    ObjectState, VISUAL_AI_STRUCTURE_ANIMATION_FRAME,
 };
 
 fn object_key(index: u32, generation: u32) -> u64 {
@@ -229,6 +229,15 @@ fn view_object_from_wire(
     let object = ownship_override.or_else(|| object_from_wire(state))?;
     let sound_loop = sound_loop_from_wire(state);
     let missile_state = missile_from_wire(state);
+    let structure_animation_frame = if matches!(
+        state.behavior,
+        value if value == cg_netproto::behavior_to_wire(cg_core::object::Behavior::Structure)
+            || value == cg_netproto::behavior_to_wire(cg_core::object::Behavior::Windsock)
+    ) {
+        state.visual_ai[VISUAL_AI_STRUCTURE_ANIMATION_FRAME] as u8
+    } else {
+        0
+    };
     Some(ViewObject {
         index: u32::from(state.index),
         generation: state.generation,
@@ -247,6 +256,7 @@ fn view_object_from_wire(
         retired_missile_state: None,
         effect_role: effect_ordnance_role(state.effect_ordnance),
         effect_frame: effect_ordnance_frame(state.effect_ordnance),
+        structure_animation_frame,
     })
 }
 
@@ -559,6 +569,61 @@ mod tests {
     use cg_netproto::{
         ObjectRef, TargetMemorySlot, Wind, WorldBaseline, CODEC_VERSION,
     };
+
+    fn wire_object(behavior: cg_core::object::Behavior) -> ObjectState {
+        ObjectState {
+            server_tick: 1,
+            index: 20,
+            generation: 3,
+            behavior: cg_netproto::behavior_to_wire(behavior),
+            alive: 1,
+            lifecycle: 1,
+            unit: 0,
+            type_index: 2,
+            flags: 1,
+            hull: 100,
+            damage: 0,
+            age: 0,
+            x: 0,
+            z: 0,
+            alt: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            rotor: 0,
+            blast_radius: 0,
+            collision_extents: [0; 4],
+            visual_ai: [0; 8],
+            visual_target: ObjectRef::invalid(),
+            effect_ordnance: 0,
+            paint: 0,
+            ordnance_owner_slot: -1,
+            route: 0,
+            control_state: 0,
+            sound_number: 0,
+            sound_range_class: 0,
+            sound_base_pitch: 0,
+        }
+    }
+
+    #[test]
+    fn world_view_decodes_structure_animation_frame_lane() {
+        let mut wire = wire_object(cg_core::object::Behavior::Structure);
+        wire.visual_ai[VISUAL_AI_STRUCTURE_ANIMATION_FRAME] = 7;
+        let object = view_object_from_wire(&wire, None).expect("wire structure decodes");
+        assert_eq!(object.structure_animation_frame, 7);
+
+        let mut aircraft = wire_object(cg_core::object::Behavior::Helicopter);
+        aircraft.visual_ai[VISUAL_AI_STRUCTURE_ANIMATION_FRAME] = 7;
+        let object = view_object_from_wire(&aircraft, None).expect("wire aircraft decodes");
+        assert_eq!(
+            object.structure_animation_frame, 0,
+            "aircraft slot 7 is the fire/noise lane"
+        );
+    }
 
     fn lane_with_landing_cue() -> LaneState {
         LaneState {

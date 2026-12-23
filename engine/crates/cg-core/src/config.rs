@@ -508,6 +508,11 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "camera_mode_21", section: "camera", default: "Alt+F10,Ctrl+F10", oracle: "Alt+F10,Ctrl+F10" },
     KeybindSpec { action: "camera_mode_22", section: "camera", default: "Alt+F11,Ctrl+F11", oracle: "Alt+F11,Ctrl+F11" },
     KeybindSpec { action: "camera_mode_23", section: "camera", default: "Alt+F12,Ctrl+F12", oracle: "Alt+F12,Ctrl+F12" },
+    // View-cycle stepping through the configured `[camera] view_cycle` list.
+    // Non-oracle convenience actions: the oracle has no cycle command, so
+    // both rows ship unbound and oracle-reset clears them.
+    KeybindSpec { action: "view_cycle_next", section: "camera", default: "unbound", oracle: "" },
+    KeybindSpec { action: "view_cycle_previous", section: "camera", default: "unbound", oracle: "" },
 
     // Freelook and zoom.
     KeybindSpec { action: "freelook_left", section: "freelook", default: "Home", oracle: "Home" },

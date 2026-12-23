@@ -1,37 +1,97 @@
-name: Release builds
-
-# Manual-only cross-platform client builds. Produces zipped/tarred
-# comanche binaries as workflow artifacts. Does NOT create GitHub
-# Releases, publish to GHCR, sign, or notarize anything.
+name: Release
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: write
+  packages: write
+
+# Releases are serialized so concurrent merges cannot allocate the same
+# month-scoped sequence number or race while replacing the moving latest tag.
+# A full queue preserves every main commit rather than superseding pending
+# releases when several merges arrive while one release is already running.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+  queue: max
+
 jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  version:
+    name: Calculate release version
+    runs-on: ubuntu-24.04
+    needs: validate
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      server_image: ${{ steps.version.outputs.server_image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Calculate month-scoped version
+        id: version
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          year=$(date -u +%Y)
+          month=$((10#$(date -u +%m)))
+          prefix="${year}.${month}."
+          highest=0
+          while IFS= read -r tag; do
+            tag_version=${tag#v}
+            if [[ $tag_version == "$prefix"* ]]; then
+              suffix=${tag_version#"$prefix"}
+              if [[ $suffix =~ ^[0-9]+$ ]]; then
+                sequence=$((10#$suffix))
+                if (( sequence > highest )); then
+                  highest=$sequence
+                fi
+              fi
+            fi
+          done < <(git tag --list "v${prefix}*")
+          next=$((highest + 1))
+          version="${prefix}${next}"
+          image_repository="${REPOSITORY}/cg-server"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "server_image=ghcr.io/${image_repository,,}" >> "$GITHUB_OUTPUT"
+
   client:
-    name: ${{ matrix.artifact }}
+    name: ${{ matrix.platform }} client
     runs-on: ${{ matrix.os }}
+    needs: version
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            artifact: comanche-gold-windows-x64
+            platform: windows-x64
             binary: comanche.exe
-            archive: comanche-gold-windows-x64.zip
           - os: ubuntu-24.04
-            artifact: comanche-gold-linux-x64
+            platform: linux-x64
             binary: comanche
-            archive: comanche-gold-linux-x64.tar.gz
           - os: macos-latest
-            artifact: comanche-gold-macos-aarch64
+            platform: macos-aarch64
             binary: comanche
-            archive: comanche-gold-macos-aarch64.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No explicit toolchain install: rustup is preinstalled on the runner
       # and auto-installs the version pinned in rust-toolchain.toml. This
@@ -49,6 +109,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: engine-release
+          workspaces: engine -> ../build/target
 
       - name: Build comanche client
         working-directory: engine
@@ -56,8 +117,8 @@ jobs:
 
       # cargo-about audits the engine workspace license accept list as it
       # generates, so packaging fails rather than shipping unlicensed or
-      # copyleft dependencies. The notices always reflect the exact
-      # lockfile being packaged — nothing to maintain by hand.
+      # copyleft dependencies. The notices always reflect the exact lockfile
+      # being packaged — nothing to maintain by hand.
       - name: Install cargo-about
         uses: taiki-e/install-action@v2
         with:
@@ -71,17 +132,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/comanche-gold
+          mkdir -p dist/comanche-gold/docs
           cp "build/target/release/${{ matrix.binary }}" dist/comanche-gold/
-          cp LICENSE dist/comanche-gold/
-          cp THIRD_PARTY_NOTICES.html dist/comanche-gold/
+          cp LICENSE README.md THIRD_PARTY_NOTICES.html dist/comanche-gold/
           cp engine/comanche.cfg.example dist/comanche-gold/
+          cp docs/cli.md docs/controls.md docs/mission-manifest.md docs/recording-replay-integration.md dist/comanche-gold/docs/
+          printf '%s\n' '${{ needs.version.outputs.version }}' > dist/comanche-gold/VERSION
+          files=(
+            "${{ matrix.binary }}"
+            LICENSE
+            README.md
+            THIRD_PARTY_NOTICES.html
+            VERSION
+            comanche.cfg.example
+            docs/cli.md
+            docs/controls.md
+            docs/mission-manifest.md
+            docs/recording-replay-integration.md
+          )
           (
             cd dist/comanche-gold
             if [ "${{ runner.os }}" = "macOS" ]; then
-              shasum -a 256 "${{ matrix.binary }}" LICENSE THIRD_PARTY_NOTICES.html comanche.cfg.example > SHA256SUMS
+              shasum -a 256 "${files[@]}" > SHA256SUMS
             else
-              sha256sum "${{ matrix.binary }}" LICENSE THIRD_PARTY_NOTICES.html comanche.cfg.example > SHA256SUMS
+              sha256sum "${files[@]}" > SHA256SUMS
             fi
           )
 
@@ -89,16 +163,114 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/comanche-gold/* -DestinationPath "dist/${{ matrix.archive }}"
+          $archive = "dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.zip"
+          Compress-Archive -Path dist/comanche-gold -DestinationPath $archive -Force
 
       - name: Package archive (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: tar -czf "dist/${{ matrix.archive }}" -C dist comanche-gold
+        run: |
+          set -euo pipefail
+          archive="dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz"
+          tar -czf "$archive" -C dist comanche-gold
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload client package
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.archive }}
+          name: client-${{ matrix.platform }}
+          path: dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.*
           if-no-files-found: error
+
+  server-image:
+    name: Publish server image
+    runs-on: ubuntu-24.04
+    # Client packages are built first so a client failure cannot publish a
+    # server image for a release that never becomes available.
+    needs: [version, client]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push server image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ needs.version.outputs.server_image }}:${{ needs.version.outputs.version }}
+            ${{ needs.version.outputs.server_image }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.event.repository.html_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+          cache-from: type=gha,scope=cg-server
+          cache-to: type=gha,mode=max,scope=cg-server
+
+  publish:
+    name: Create GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [version, client, server-image]
+    permissions:
+      contents: write
+    steps:
+      - name: Download client packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: client-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Write release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SERVER_IMAGE: ${{ needs.version.outputs.server_image }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Automated trunk release'
+            echo
+            echo "Version ${VERSION} built from commit ${COMMIT}."
+            echo
+            echo '### Client packages'
+            echo
+            echo '- Windows x64'
+            echo '- Linux x64'
+            echo '- macOS Apple Silicon'
+            echo
+            echo 'Each package contains the client executable, user documentation, the example configuration, license notices, and SHA-256 checksums. Retail game archives are not included; Cgold.pff and Resource.pff from a legally owned installation are required.'
+            echo
+            echo '### Dedicated server'
+            echo
+            echo "Docker image (linux/amd64): \`docker pull ${SERVER_IMAGE}:${VERSION}\`"
+            echo "Moving latest tag: \`docker pull ${SERVER_IMAGE}:latest\`"
+            echo
+            echo 'The server image includes the web mission editor but no retail game archives. Mount Cgold.pff and Resource.pff at /assets and persistent server state at /data.'
+          } > release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Comanche Gold Reimplementation ${{ needs.version.outputs.version }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

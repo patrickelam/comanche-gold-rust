@@ -277,6 +277,61 @@ pub fn death_cinematic_mode(wreck_agl: i64, sequence_ticks: u64, ended: bool) ->
     }
 }
 
+/// Default view-cycle list for the non-oracle cycle convenience input: the
+/// forward cockpit first, then progressively external presentation views.
+/// Users replace the list with `[camera] view_cycle` in comanche.cfg.
+pub const DEFAULT_VIEW_CYCLE: [u8; 5] = [
+    MODE_FORWARD_COCKPIT,
+    MODE_FULL_SCREEN,
+    MODE_CHASE,
+    MODE_EXTERNAL_FRONT,
+    MODE_FLYBY,
+];
+
+/// Parse a `[camera] view_cycle` list: comma-separated mode bytes in decimal
+/// or `0x` hex. Invalid bytes, duplicates, and empty tokens drop out; `none`
+/// alone disables the cycle. Tracked-view rows (enemy/team-mate/missile)
+/// remain selectable here - `select_mode` owns their availability rules.
+pub fn parse_view_cycle(text: &str) -> Vec<u8> {
+    let mut cycle = Vec::new();
+    for token in text.split(',') {
+        let token = token.trim();
+        let parsed = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .or_else(|| token.parse::<u8>().ok());
+        if let Some(mode) = parsed {
+            if mode < MODE_COUNT && !cycle.contains(&mode) {
+                cycle.push(mode);
+            }
+        }
+    }
+    cycle
+}
+
+/// Step the view cycle from `current`. When the active mode is in the list
+/// the neighbor in the step direction is selected, wrapping at the ends;
+/// otherwise forward steps enter at the head of the list and backward steps
+/// at the tail. Empty cycles and the empty-direction case produce nothing.
+pub fn cycle_mode(cycle: &[u8], current: u8, forward: bool) -> Option<u8> {
+    if cycle.is_empty() {
+        return None;
+    }
+    let len = cycle.len();
+    match cycle.iter().position(|&mode| mode == current) {
+        Some(index) => {
+            let next = if forward {
+                (index + 1) % len
+            } else {
+                (index + len - 1) % len
+            };
+            Some(cycle[next])
+        }
+        None => Some(if forward { cycle[0] } else { cycle[len - 1] }),
+    }
+}
+
 pub const ZOOM_INITIAL: u32 = turn_fraction(1, 4);
 pub const ZOOM_MIN: u32 = oracle_angle_degrees(60);
 pub const ZOOM_MAX: u32 = oracle_angle_degrees(90);
@@ -1923,5 +1978,31 @@ mod tests {
         let flyby_threshold =
             ((flyby_magnitude >> 2) * 5).max(FIXED_CAMERA_MIN_RESEED_DISTANCE);
         assert!(flyby_threshold > drop_threshold);
+    }
+
+    #[test]
+    fn view_cycle_parse_drops_invalid_entries_and_duplicates() {
+        assert_eq!(parse_view_cycle("0,1,5"), vec![0, 1, 5]);
+        assert_eq!(parse_view_cycle(" 0x0 , 24, 1, 99, garbage,1 "), vec![0, 1]);
+        assert_eq!(parse_view_cycle("none"), Vec::<u8>::new());
+        assert_eq!(parse_view_cycle(""), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn view_cycle_steps_wrap_and_enter_from_outside_the_list() {
+        let cycle = [0u8, 1, 5];
+        assert_eq!(cycle_mode(&cycle, 0, true), Some(1));
+        assert_eq!(cycle_mode(&cycle, 1, true), Some(5));
+        assert_eq!(cycle_mode(&cycle, 5, true), Some(0));
+        assert_eq!(cycle_mode(&cycle, 0, false), Some(5));
+        assert_eq!(cycle_mode(&cycle, 5, false), Some(1));
+        // Modes outside the list enter at the head stepping forward and at
+        // the tail stepping backward.
+        assert_eq!(cycle_mode(&cycle, 17, true), Some(0));
+        assert_eq!(cycle_mode(&cycle, 17, false), Some(5));
+        assert_eq!(cycle_mode(&[], 0, true), None);
+        // A single-entry cycle is a stable jump target in both directions.
+        assert_eq!(cycle_mode(&[1], 1, true), Some(1));
+        assert_eq!(cycle_mode(&[1], 1, false), Some(1));
     }
 }

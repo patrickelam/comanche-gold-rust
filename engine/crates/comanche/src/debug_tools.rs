@@ -712,6 +712,7 @@ pub(crate) fn render_frames(assets: &mut dyn AssetSource, stem: &str, out_dir: &
                 &mut frame,
                 binding,
                 scene_object,
+                sim.structure_animation_frame(binding.id),
                 &poly_camera,
                 sim.tick,
                 sim.wind.strength,

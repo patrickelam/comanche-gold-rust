@@ -1060,6 +1060,23 @@ fn coll_collapse_bursts_15_debris_sinks_and_is_not_permanent() {
 }
 
 #[test]
+fn animated_structure_frame_advances_every_fourth_tick_and_wraps() {
+    let mut sim = Sim::new();
+    let object_id = spawn_typed(&mut sim, Behavior::Structure, MoveFamily::Other, None);
+    sim.configure_object_move_behavior(object_id, "FUEL", Some(0), Some(5), Some(8));
+
+    assert_eq!(sim.structure_animation_frame(object_id), 0);
+    for step in 1..=32 {
+        sim.step(&SimInputs::default());
+        assert_eq!(
+            sim.structure_animation_frame(object_id),
+            ((step / 4) % 8) as u8,
+            "frame lane after mission tick {step}"
+        );
+    }
+}
+
+#[test]
 fn towr_topples_at_one_degree_per_tick_then_spawns_final_ten_debris() {
     assert_eq!(TOWR_TILT_PER_TICK, 0x00b6_0b60);
     assert_eq!(TOWR_TILT_CAP, 0x3c71_c6e0);

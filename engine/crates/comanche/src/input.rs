@@ -1001,6 +1001,13 @@ pub struct GamepadSettings {
     /// Waypoint-cycle edge joining the keyboard `waypoint_cycle` action
     /// (oracle W). Unbound by default.
     pub waypoint_buttons: u32,
+    /// Camera view-cycle edges stepping the configured `[camera] view_cycle`
+    /// list forward/backward - the non-oracle convenience pairing of the
+    /// keyboard `view_cycle_next`/`view_cycle_previous` actions. Default
+    /// right/left bumper; the oracle has no cycle command, so these defaults
+    /// are host choices, not oracle-derived bindings.
+    pub view_next_buttons: u32,
+    pub view_prev_buttons: u32,
     /// In-mission menu activation binding. This is host-shell input, never
     /// simulation input: the mission layer translates its press edge into
     /// the same key event the keyboard `mission_exit` action produces.
@@ -1062,13 +1069,15 @@ impl Default for GamepadSettings {
             target_priority_buttons: gpb::DPAD_LEFT,
             weapon_next_buttons: gpb::NORTH,
             weapon_prev_buttons: gpb::BACK,
-            collective_up_buttons: gpb::RIGHT_BUMPER,
-            collective_down_buttons: gpb::LEFT_BUMPER,
+            collective_up_buttons: 0,
+            collective_down_buttons: 0,
             collective_full_buttons: gpb::DPAD_UP,
             collective_zero_buttons: gpb::DPAD_DOWN,
             gear_buttons: 0,
             bay_door_buttons: 0,
             waypoint_buttons: 0,
+            view_next_buttons: gpb::RIGHT_BUMPER,
+            view_prev_buttons: gpb::LEFT_BUMPER,
             mission_exit_buttons: gpb::START,
             pause_buttons: gpb::BACK,
             mission_end_buttons: gpb::SOUTH,
@@ -1194,6 +1203,13 @@ impl GamepadSettings {
                 Self::buttons_or(c, "button_bay_doors", settings.bay_door_buttons);
             settings.waypoint_buttons =
                 Self::buttons_or(c, "button_waypoint_cycle", settings.waypoint_buttons);
+            settings.view_next_buttons =
+                Self::buttons_or(c, "button_view_cycle_next", settings.view_next_buttons);
+            settings.view_prev_buttons = Self::buttons_or(
+                c,
+                "button_view_cycle_previous",
+                settings.view_prev_buttons,
+            );
             settings.mission_exit_buttons =
                 Self::buttons_or(c, "button_mission_exit", settings.mission_exit_buttons);
             settings.pause_buttons = Self::buttons_or(c, "button_pause", settings.pause_buttons);

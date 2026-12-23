@@ -17,7 +17,6 @@ fn render_binding_for_test(
         move_verb: String::new(),
         move_rate: None,
         move_control: None,
-        move_frames: None,
         parts: Vec::new(),
         dead_parts: Vec::new(),
         cull_radius: 0,
@@ -1657,4 +1656,36 @@ fn cmah_bl2_hicolor_texture_ingests_as_shade_rows() {
         0,
         "texture resolution failures: {failures:?}"
     );
+}
+
+#[test]
+fn hurricane_exhaust_tower_flipbook_frame_is_simulated() {
+    let Some(mut vfs) = regression_asset_vfs() else { return };
+    let (mut session, _palette) = build_mission_session_sized(&mut vfs, "C9M6", 32, 20);
+    let binding = session
+        .object_models
+        .iter()
+        .find(|binding| binding.display_name.eq_ignore_ascii_case("EXHAUST TWR"))
+        .expect("C9M6 contains the GASPLNT8 exhaust tower");
+    assert_eq!(binding.move_verb.to_ascii_uppercase(), "FUEL");
+    assert_eq!(binding.move_control, Some(5));
+    let flame_face = binding
+        .parts
+        .iter()
+        .flat_map(|part| part.model.faces.iter())
+        .find(|face| face.anim_register == 5)
+        .expect("GSE exhaust-tower model carries a register-5 flame flipbook");
+    assert!(flame_face.texture.eq_ignore_ascii_case("BURN_01.PCX"));
+    assert_eq!(flame_face.anim_frames, 8);
+
+    let id = binding.id;
+    assert_eq!(session.sim.structure_animation_frame(id), 0);
+    for step in 1..=32 {
+        session.sim.step(&cg_core::sim::SimInputs::default());
+        assert_eq!(
+            session.sim.structure_animation_frame(id),
+            ((step / 4) % 8) as u8,
+            "exhaust-tower frame after mission tick {step}"
+        );
+    }
 }

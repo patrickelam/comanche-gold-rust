@@ -1,0 +1,364 @@
+//! Player-helicopter spawn fleet: the local ownship plus the reserved-slot
+//! remote players, their common-init master-RNG draws, type registration,
+//! STARTPOS respawn table, and lane installation. This is the second half
+//! of mission construction; it runs after [`crate::spawn::spawn_mission_objects`]
+//! and before the flight/trigger services are installed.
+
+use cg_asset::vfs::AssetSource;
+use cg_core::object::Behavior;
+use cg_core::sim::{CollisionProfile, ObjectTypeRegistration};
+use cg_core::{Object, ObjectId, Sim};
+use cg_render::Terrain;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::spawn::{fixed_fall_dead_registration, load_raw_model, type_collision_profile, MissionStartSlot, MissionStartSlots};
+use crate::world::player_placement_attitude;
+
+const PLAYER_FALLBACK_FLAGS: u32 = 1 | 2 | 16 | 32 | 128;
+const PLAYER_GEAR_CONTACT_OFFSET: i64 = 940_028;
+
+/// Everything the host needs back from player-fleet construction beyond the
+/// mutated `Sim`: lane order, the resolved player collision/type facts the
+/// presentation layer reuses for remote-player render bindings.
+pub struct PlayerSpawnOutput {
+    /// Player object handles in roster/lane order (slot 0 first).
+    pub object_ids: Vec<ObjectId>,
+    /// First-part collision profile of the PLAYER.AI model — `None` when the
+    /// model contract (parse + >= 24 loadable parts) failed, which also
+    /// forced the 0xb3 flag mask and skipped type registration.
+    pub collision: Option<CollisionProfile>,
+    /// Parsed PLAYER.AI object type, retained so presentation hosts do not
+    /// re-parse the file for remote-player plot bindings.
+    pub objtype: Option<Rc<cg_mission::ObjectType>>,
+}
+
+/// Construct the player helicopter fleet. `player_count` is the resolved
+/// active-player count (already clamped by the caller where the oracle
+/// requires it); `local_slot` selects this host's ownship inside
+/// `init_player_slots`; `install_lanes` controls whether the lockstep lanes
+/// are installed here — interactive single-player sessions defer that to
+/// the caller exactly like the legacy builder did, while dedicated servers
+/// always install because every lobby steps through `step_multiplayer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_player_objects(
+    assets: &mut dyn AssetSource,
+    mission: Option<&cg_mission::Mission>,
+    sim: &mut Sim,
+    terrain: &Terrain,
+    startpos: &MissionStartSlots,
+    player_count: usize,
+    local_slot: usize,
+    install_lanes: bool,
+    scale: i64,
+) -> PlayerSpawnOutput {
+    // Mission type-list slot 0 is the player type record (`playxtrm`,
+    // `playbuff`, `player`, ...): its .AI hit-points line is the oracle
+    // player object's hull. PLAYER.AI supplies only the render/collision
+    // model, not the simulated type stats.
+    let player_hit_points = mission
+        .and_then(|mission| mission.ai_files.first())
+        .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
+        .and_then(|ai_bytes| {
+            cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), sim.player_theater).ok()
+        })
+        .map(|object_type| object_type.hit_points)
+        .unwrap_or(500);
+    // `load_player_model`'s sim-relevant contract: PLAYER.AI must parse,
+    // expose at least 24 parts, and every part's 3DO model must load —
+    // otherwise the client gets `player_model == None`, which forces the
+    // 0xb3 flag mask and skips the player type registration entirely.
+    // Texture resolution cannot fail the load, so the raw-parse check is
+    // exact. `PlayerModel.object_flags` is `1 | object_type_flags`.
+    let theater = mission
+        .and_then(|mission| cg_mission::Theater::from_camo(&mission.header.terrain_camo))
+        .unwrap_or(cg_mission::Theater::Green);
+    let player_ai = assets
+        .extract("PLAYER.AI")
+        .ok()
+        .flatten()
+        .and_then(|ai_bytes| {
+            cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()
+        })
+        .map(Rc::new);
+    let mut player_model_cache = HashMap::new();
+    let player_model_parts: Vec<Rc<cg_asset::three_do::Model>> = match player_ai.as_ref() {
+        Some(objtype) if objtype.parts.len() >= 24 => objtype
+            .parts
+            .iter()
+            .map(|part_name| load_raw_model(assets, &mut player_model_cache, part_name))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let player_model_ok = player_ai.is_some() && player_model_parts.len() >= 24;
+    let player_flags = if player_model_ok {
+        1 | cg_mission::object_type_flags(player_ai.as_ref().unwrap())
+    } else {
+        PLAYER_FALLBACK_FLAGS
+    };
+    let player_collision = player_model_parts
+        .first()
+        .map(|model| type_collision_profile(model));
+
+    let (player_x, player_z, _startpos_alt, player_yaw) =
+        if let Some((x, z, altitude, yaw)) = startpos.first() {
+            (x, z, altitude, yaw)
+        } else {
+            let (start_x, start_z) = mission
+                .and_then(|mission| mission.waypoints.first())
+                .map(|waypoint| ((waypoint.x / 8) as i64, (waypoint.y / 8) as i64))
+                .filter(|&(x, z)| x > 0 && z > 0)
+                .unwrap_or((512, 900));
+            let start_alt = terrain.height_at(start_x as i32, start_z as i32) as i64 + 8;
+            (start_x << 19, start_z << 19, start_alt * scale, 0)
+        };
+    let player_altitude = terrain.direct_height_world(player_x as i32, player_z as i32) as i64;
+    let (player_pitch, player_roll) =
+        player_placement_attitude(player_x, player_z, player_yaw, terrain);
+
+    // PLAYER.AI decodes to active|collidable|air|high-priority|good-team
+    // (0x01|0x02|0x10|0x20|0x80 = 0xb3). The good-team bit is not cosmetic:
+    // bad-team vehicle threat scans construct the opposite mask from their own
+    // team bit, so a player missing 0x80 is invisible to every enemy scanner.
+    let player = Object {
+        generation: 0,
+        alive: true,
+        behavior: Behavior::Helicopter,
+        // Oracle group P is zero-based 15; assigning it to the player makes
+        // ALIV/P group predicates and the unified position table agree with
+        // the POS STARTPOS/player designator namespace.
+        unit: Some(cg_mission::UnitRef(15)),
+        x: player_x,
+        z: player_z,
+        // Oracle player placement uses the deployed-gear contact plane:
+        // y = terrain - aa348, and initial aa348 is -0xe57fc.
+        alt: player_altitude + PLAYER_GEAR_CONTACT_OFFSET,
+        flags: player_flags,
+        damage: 0,
+        // Mission slot-0 .AI hit points - the oracle player type record's
+        // hull (PLAYXTRM=40, PLAYBUFF=30), not the PLAYER.AI model template.
+        hull: player_hit_points as i64,
+        age: 0,
+        vx: 0,
+        vz: 0,
+        vy: 0,
+        pitch: player_pitch,
+        yaw: player_yaw,
+        roll: player_roll,
+        rotor: 0,
+        blast_radius: 0,
+        // PLYR secondary hook 00437d6a:33-37 seeds both fire-control
+        // desired lanes with +0x2d82d80 (the +4° trim magnitude) before the
+        // servo ever runs - the chase leaves the fixed-point residue the
+        // oracle's +1 gun-elevation lane keeps for the whole sortie.
+        dynamics: cg_core::helicopter_dynamics::HelicopterDynamics {
+            desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+            desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+            ..Default::default()
+        },
+    };
+    // The player constructor uses the oracle's separate low-slot allocator:
+    // slots 0..=9 upward, normally slot zero in single player. Dynamic mission
+    // and ordnance construction never claims those reserved slots.
+    let player_id = sim.objects.spawn_player(player);
+    // The player constructor runs the same common object-initialization body
+    // (oracle 00437122) as mission placements, consuming the same two
+    // master-RNG draws at 004371b6/00437247 before the post-constructor
+    // loader writes.
+    let _player_init_rng0 = cg_mission::advance_oracle_rng_at(&mut sim.wind.rng, 0x0043_71b6);
+    let _player_init_rng1 = cg_mission::advance_oracle_rng_at(&mut sim.wind.rng, 0x0043_7247);
+    // The PLYR secondary hook (00437d6a) ORs bit 0x01 into the player's
+    // DAT_0046c580 capability byte after common object init - the
+    // omnidirectional threat-scan flag (visibility-targeting-spec §3).
+    let (route, control) = sim.objects.route_control(player_id).unwrap_or((0, 0));
+    sim.objects
+        .write_route_control(player_id, route, control | 1);
+    // Single-player caseD morphs a killed airborne player onto fixed type
+    // record 0x10 rather than an adjacent dead pair; the registration's dead
+    // slot binds that record's facts (notably its collision extents) so the
+    // FALL verb's contact seating matches the oracle's `type+0x98` reads.
+    let player_dead = mission.and_then(|mission| fixed_fall_dead_registration(assets, mission));
+    if let Some(collision) = player_collision {
+        // Player aircraft register under the player tuning side explicitly:
+        // `init_player_slots` has not run yet, so flag-based classification
+        // cannot see the slot assignment - and every human helicopter in a
+        // multiplayer roster shares this one profile.
+        sim.register_object_type_for_side(
+            player_id,
+            ObjectTypeRegistration {
+                type_index: u32::MAX,
+                family: cg_mission::MoveFamily::Aircraft,
+                flags: player_flags,
+                hit_points: i64::from(player_hit_points),
+                object_class: 3,
+                dead: player_dead.clone(),
+                upper_extent: collision.upper_extent,
+                collision,
+                body_attachments: Vec::new(),
+                turret_attachments: Vec::new(),
+            },
+            Some(cg_core::sim::TuningSide::Player),
+        );
+    }
+    sim.player = Some(player_id);
+
+    // Multiplayer player spawns: the oracle reserves object slots 0..=9 for
+    // player aircraft. Every additional active slot takes the next STARTPOS
+    // slot (reusing the first when the mission supplies fewer, offset so the
+    // airframes never overlap) and receives the same object shape, common-init
+    // RNG consumption, and type registration.
+    let mut player_objects = vec![player_id];
+    let extra_players = (player_count - 1).min(9);
+    for slot_index in 1..=extra_players {
+        let slot = startpos.slots.get(slot_index).copied().or_else(|| {
+            startpos
+                .slots
+                .first()
+                .copied()
+                .map(|base| MissionStartSlot {
+                    // Fallback spacing when the mission authors fewer STARTPOS
+                    // slots than the lobby needs: 2^23 world units clears the
+                    // two Comanches' summed collision coarse-radii so spawned
+                    // airframes never collide each other on the pad.
+                    x: base.x + ((slot_index as i64) << 23),
+                    ..base
+                })
+        });
+        let (mut slot_x, mut slot_z, slot_yaw) = slot
+            .map(|slot| (slot.x, slot.z, slot.yaw))
+            .unwrap_or((
+                player_x + ((slot_index as i64) << 23),
+                player_z,
+                player_yaw,
+            ));
+        let mut slot_altitude =
+            terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64;
+        let (mut slot_pitch, mut slot_roll) =
+            player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
+        // Spawn deconfliction: a STARTPOS marker that already overlaps a
+        // collidable object (mission placement or an earlier player slot)
+        // is nudged to the nearest clear pose on the deterministic ring
+        // search - the same primitive `mp_respawn_player` applies - so
+        // late joiners never materialize inside another airframe. The
+        // flight terrain probe is not installed yet, so candidate
+        // altitudes keep the marker height and the contact altitude is
+        // re-derived from the terrain sampler below.
+        if let Some(collision) = player_collision {
+            let pose = sim.mp_spawn_pose(
+                collision,
+                u32::MAX,
+                cg_core::sim::MpRespawnPoint {
+                    x: slot_x,
+                    z: slot_z,
+                    alt: slot_altitude + PLAYER_GEAR_CONTACT_OFFSET,
+                    yaw: slot_yaw,
+                    pitch: slot_pitch,
+                    roll: slot_roll,
+                },
+                slot_index,
+            );
+            if pose.x != slot_x || pose.z != slot_z {
+                slot_x = pose.x;
+                slot_z = pose.z;
+                slot_altitude =
+                    terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64;
+                let attitude = player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
+                slot_pitch = attitude.0;
+                slot_roll = attitude.1;
+            }
+        }
+        let remote = Object {
+            generation: 0,
+            alive: true,
+            behavior: Behavior::Helicopter,
+            unit: Some(cg_mission::UnitRef(15)),
+            x: slot_x,
+            z: slot_z,
+            alt: slot_altitude + PLAYER_GEAR_CONTACT_OFFSET,
+            flags: player_flags,
+            damage: 0,
+            hull: player_hit_points as i64,
+            age: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: slot_pitch,
+            yaw: slot_yaw,
+            roll: slot_roll,
+            rotor: 0,
+            blast_radius: 0,
+            dynamics: cg_core::helicopter_dynamics::HelicopterDynamics {
+                desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                ..Default::default()
+            },
+        };
+        let remote_id = sim.objects.spawn_player(remote);
+        // Every player constructor runs the oracle common object-init
+        // body's two master-RNG draws, in slot order.
+        let _remote_init_rng0 = cg_mission::advance_oracle_rng_at(&mut sim.wind.rng, 0x0043_71b6);
+        let _remote_init_rng1 = cg_mission::advance_oracle_rng_at(&mut sim.wind.rng, 0x0043_7247);
+        // Every player constructor runs the same PLYR-hook capability write.
+        let (route, control) = sim.objects.route_control(remote_id).unwrap_or((0, 0));
+        sim.objects
+            .write_route_control(remote_id, route, control | 1);
+        if let Some(collision) = player_collision {
+            sim.register_object_type_for_side(
+                remote_id,
+                ObjectTypeRegistration {
+                    type_index: u32::MAX,
+                    family: cg_mission::MoveFamily::Aircraft,
+                    flags: player_flags,
+                    hit_points: i64::from(player_hit_points),
+                    object_class: 3,
+                    dead: player_dead.clone(),
+                    upper_extent: collision.upper_extent,
+                    collision,
+                    body_attachments: Vec::new(),
+                    turret_attachments: Vec::new(),
+                },
+                Some(cg_core::sim::TuningSide::Player),
+            );
+        }
+        player_objects.push(remote_id);
+    }
+    // Oracle STARTPOS table → multiplayer respawn candidates. Each entry
+    // resolves the same deployed-gear contact pose a player spawned on
+    // that marker would receive (terrain direct-height plus the 0xe57fc
+    // underside offset, placement attitude from the five-probe align), so
+    // `Sim::mp_respawn_player` re-seats a dead slot exactly like a fresh
+    // construction. The oracle's `00437eac` distance scan reads only the
+    // marker x/z, which these points preserve verbatim.
+    sim.mp_respawn_points = startpos
+        .slots
+        .iter()
+        .map(|slot| {
+            let altitude =
+                terrain.direct_height_world(slot.x as i32, slot.z as i32) as i64 + PLAYER_GEAR_CONTACT_OFFSET;
+            let (pitch, roll) = player_placement_attitude(slot.x, slot.z, slot.yaw, terrain);
+            cg_core::sim::MpRespawnPoint {
+                x: slot.x,
+                z: slot.z,
+                alt: altitude,
+                yaw: slot.yaw,
+                pitch,
+                roll,
+            }
+        })
+        .collect();
+    // `init_player_slots` installs the lockstep lanes and selects the local
+    // ownship - `sim.player` may differ from the first spawned slot when a
+    // network host joins a later roster slot. Interactive single-player
+    // sessions skip this here and install lanes only for multiplayer (or
+    // not at all), matching the legacy builder's conditional install.
+    if install_lanes {
+        sim.init_player_slots(&player_objects, local_slot.min(player_objects.len() - 1));
+    }
+
+    PlayerSpawnOutput {
+        object_ids: player_objects,
+        collision: player_collision,
+        objtype: player_ai,
+    }
+}

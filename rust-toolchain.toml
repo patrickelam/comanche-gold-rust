@@ -1,0 +1,9 @@
+# Pinned Rust toolchain for every build of this project — local, CI, and
+# Docker. rustup resolves this file for any cargo/rustc invocation anywhere
+# under the repo root and auto-installs the pinned version when missing.
+#
+# Bump deliberately: edit the version, build and test both workspaces, fix
+# any new lints, and update the `rust:` base image tag in server/Dockerfile
+# to match.
+[toolchain]
+channel = "1.100.1"

@@ -1,0 +1,21 @@
+{"addr": "004d4fc0", "name": "file_open", "confidence": "high", "evidence": "thin wrapper over Win32 _lopen into single global handle DAT_004e9660 with error flag DAT_004e9678", "notes": "SINGLE-HANDLE low-level API - only one file open at a time at this layer; PFF keeps its own positions"}
+{"addr": "004d4ff0", "name": "file_read", "confidence": "high", "evidence": "thin wrapper over _lread on DAT_004e9660", "notes": ""}
+{"addr": "004d5020", "name": "file_seek", "confidence": "high", "evidence": "thin wrapper over _llseek on DAT_004e9660", "notes": ""}
+{"addr": "00437108", "name": "object_behavior_call", "confidence": "high", "evidence": "computes type record DAT_0042e204 + type*0x40 then calls fnptr at record+0x2c (DAT_0042e230)", "notes": "THE per-object behavior dispatch site - confirms 64-byte type records, behavior ptr at +0x2c"}
+{"addr": "004368f9", "name": "ai_plot_routine_bind", "confidence": "high", "evidence": "references 'MISSION: Unknown AI plot routine' error patched with routine name; searches routine table DAT_00436d30 pairs", "notes": "binds 4-letter .AI plot routine names to implementations at mission load"}
+{"addr": "0043622e", "name": "ai_move_routine_bind", "confidence": "medium", "evidence": "adjacent to plot binder, large function in AI-binding cluster", "notes": "likely the move-routine counterpart - verify"}
+{"addr": "00436930", "name": "ai_part_load", "confidence": "medium", "evidence": "large function in AI-binding cluster following plot binder", "notes": "likely loads 3DO part lists from .AI files"}
+{"addr": "00425b06", "name": "obj3do_load", "confidence": "high", "evidence": "validates magic 0x314f4433='3DO1' and version 0x101, FILEMGR loader error on mismatch", "notes": "polygon model loader entry"}
+{"addr": "00401d5e", "name": "object_render_wrapper", "confidence": "medium", "evidence": "calls 00401c3b with object-table indexed parameters", "notes": "per-object render helper"}
+{"addr": "0040dc81", "name": "display_attr_write_20", "confidence": "low", "evidence": "calls 0040dc91 with byte 0x20", "notes": "text/display attribute variant pair with 0040dc87"}
+{"addr": "0040dc87", "name": "display_attr_write_e0", "confidence": "low", "evidence": "calls 0040dc91 with byte 0xe0", "notes": ""}
+{"addr": "0040e321", "name": "hud_overlay_draw", "confidence": "low", "evidence": "double sprite draw via 00401da4 indexed by DAT_00412652", "notes": "cockpit/HUD element pair-draw"}
+{"addr": "00425120", "name": "voxel_proj_scale_helper", "confidence": "medium", "evidence": "fixed-point multiply by DAT_00424450 with clamp 0x7fffffff, used in projection setup", "notes": ""}
+{"addr": "00425160", "name": "voxel_proj_vec_transform", "confidence": "medium", "evidence": "applies orientation sin/cos DAT_004298ee/ea through repeated 00425120 transforms", "notes": "camera vector transform for terrain rays"}
+{"addr": "004c0a49", "name": "mission_state_init", "confidence": "medium", "evidence": "zeroes/resets a battery of mission-state globals incl DAT_00449b38/3c trigger-adjacent and object flags", "notes": "called at mission start/restart"}
+{"addr": "004cf942", "name": "net_session_match", "confidence": "medium", "evidence": "loops comparing DAT_004e7eec against session table DAT_004ce350 entries after thunk_004d4570 receive", "notes": "matches incoming packets to session slots"}
+{"addr": "004d7390", "name": "display_palette_cleanup", "confidence": "high", "evidence": "SetSystemPaletteUse(1) then DeleteObject on palette handle", "notes": "shutdown/mode-exit palette restore"}
+{"addr": "004d76f0", "name": "display_mode_restore", "confidence": "medium", "evidence": "conditional restore call 004d6d00 with display geometry globals when DAT_004e7470 set", "notes": ""}
+{"addr": "0040d5e4", "name": "tiny_util_0040d5e4", "confidence": "low", "evidence": "5-byte leaf function, no meaningful semantics recoverable", "notes": "likely alignment/ret stub"}
+{"addr": "0040db50", "name": "tiny_util_0040db50", "confidence": "low", "evidence": "5-byte leaf", "notes": ""}
+{"addr": "0043711d", "name": "tiny_util_0043711d", "confidence": "low", "evidence": "5-byte leaf", "notes": ""}

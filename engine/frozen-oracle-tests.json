@@ -1,0 +1,32 @@
+{
+  "schema": "comanche-gold-frozen-oracle-tests-v1",
+  "rules": {
+    "freeze": "Listed test bodies assert verified WC3.exe oracle constants. Do not weaken assertions or constants without explicit human approval supported by oracle evidence.",
+    "repin": "Update the test body and its approved sha256 in the same reviewed change; never update the manifest merely to make a failure pass.",
+    "hash_scope": "test-body means the complete extracted Rust function body, including locally embedded oracle constants and assertions, with line endings normalized to LF.",
+    "rust_snapshots": "Monolithic Rust self-digest tests read the gitignored analysis/gate/rust-change-snapshots.txt when present; absence skips that local comparison."
+  },
+  "tests": [
+    {
+      "file": "engine/crates/cg-harness/src/lib.rs",
+      "test": "real_aftmap_detail_entries_match_oracle_displacement_discriminator",
+      "scope": "test-body",
+      "sha256": "786c05a2ad068010e06ec44956ab5211b13615913a8cb63a3c9c3f7286d9662d",
+      "evidence": "WC3.exe oracle AFTMAP character-detail displacement bytes across mip levels"
+    },
+    {
+      "file": "engine/crates/cg-mission/src/fixed_math.rs",
+      "test": "sine_table_matches_oracle_bytes_at_representative_entries",
+      "scope": "test-body",
+      "sha256": "35d4facc9a87d19ffa106a0dee964c3afb1f2da035ce46db044f7e7e196d196f",
+      "evidence": "WC3.exe DAT_004531b0 512-entry sine table verbatim oracle entries"
+    },
+    {
+      "file": "engine/crates/cg-mission/src/ai.rs",
+      "test": "wind_update_matches_first_oracle_rng_and_leaky_integrator_steps",
+      "scope": "test-body",
+      "sha256": "be6ca8ab126048849c41f7d799b2617f424db9ddbd926dfbf5107d73a8974fee",
+      "evidence": "WC3.exe DAT_00449b08 master-RNG step and wind_update leaky-integrator byte parity"
+    }
+  ]
+}

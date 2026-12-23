@@ -1,0 +1,18 @@
+[package]
+name = "cg-mission-edit"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+asset-tests = []
+
+[dependencies]
+cg-asset = { path = "../../../engine/crates/cg-asset" }
+cg-mission = { path = "../../../engine/crates/cg-mission" }
+cg-render = { path = "../../../engine/crates/cg-render" }
+cg-core = { path = "../../../engine/crates/cg-core" }
+flate2 = "=1.1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

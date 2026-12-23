@@ -1,0 +1,43 @@
+[package]
+name = "cg-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Comanche Gold dedicated server: admin/editor HTTP API, MCP endpoint, and multi-lobby server-authoritative game service"
+
+[features]
+default = []
+asset-tests = []
+
+[[bin]]
+name = "cg-server"
+path = "src/main.rs"
+
+[lib]
+name = "cg_server"
+path = "src/lib.rs"
+
+[dependencies]
+cg-mission-edit = { path = "../cg-mission-edit" }
+cg-asset = { path = "../../../engine/crates/cg-asset" }
+cg-mission = { path = "../../../engine/crates/cg-mission" }
+cg-mission-build = { path = "../../../engine/crates/cg-mission-build" }
+cg-core = { path = "../../../engine/crates/cg-core" }
+cg-netproto = { path = "../../../engine/crates/cg-netproto" }
+cg-render = { path = "../../../engine/crates/cg-render" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1.45", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+argon2 = "0.5"
+sha2 = "0.10"
+subtle = "2"
+rand = "0.9"
+base64 = "0.22"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1.45", features = ["full", "io-util"] }

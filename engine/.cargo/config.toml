@@ -1,0 +1,6 @@
+# Redirect all cargo build output OUT of the committed engine/ tree into the
+# repo-root build/ directory (gitignored). Relative target-dir resolves
+# against this config file's parent directory (engine/), so this points at
+# <repo>/build/target.
+[build]
+target-dir = "../build/target"

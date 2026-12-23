@@ -1,0 +1,18 @@
+[package]
+name = "cg-tools"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cg-tools"
+path = "src/main.rs"
+
+[dependencies]
+cg-asset = { version = "0.1.0", path = "../cg-asset" }
+cg-core = { version = "0.1.0", path = "../cg-core" }
+cg-harness = { version = "0.1.0", path = "../cg-harness" }
+cg-mission = { version = "0.1.0", path = "../cg-mission" }
+serde_json = "=1.0.117"
+sha2 = "=0.10.9"
+flate2 = "=1.1.2"

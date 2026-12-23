@@ -1,0 +1,140 @@
+//! Shared server-epoch construction substrate.
+//!
+//! Epochs build their asset stack here: the mission-bundle extraction,
+//! retail-archive VFS mount, mission-stem resolution, and the mapping from
+//! lobby modifiers onto the shared `cg-mission-build` construction options.
+//! The simulation itself is built by `cg_mission_build::build_mission`, the
+//! same implementation the interactive client calls.
+
+use cg_asset::vfs::Vfs;
+use cg_mission_build::MissionBuildOptions;
+use cg_mission::LoadoutStores;
+use std::path::{Path, PathBuf};
+
+/// Everything needed to construct one server simulation epoch. Resolved by
+/// the lobby at START from the servable mission bundle and locked modifiers.
+pub struct EpochAssetConfig {
+    /// Directory containing `Cgold.pff`/`Resource.pff`/`Kdv.pff`.
+    pub asset_dir: PathBuf,
+    /// Servable mission bundle (stored zip). Extracted to a private loose
+    /// layer exactly like the client's verified download.
+    pub mission_bytes: Vec<u8>,
+    /// `retail:<stem>` or `custom:<id>` — stem resolution mirrors the
+    /// client's `lobby_mission_stem`.
+    pub mission_ref: String,
+    /// Absolute epoch counter stamped into START and world state.
+    pub epoch: u32,
+    /// Sorted lobby slots in sim-lane order (lane i ↔ `lane_slots[i]`).
+    pub lane_slots: Vec<u8>,
+    /// Per-lane preflight loadout selections (parallel to `lane_slots`).
+    pub lane_loadouts: Vec<Option<LoadoutStores>>,
+    /// Deterministic construction options resolved from lobby modifiers.
+    pub options: MissionBuildOptions,
+    /// `ammo_multiplier` applied by `set_player_slot_loadout`.
+    pub ammo_multiplier: f64,
+    /// Lobby `death_policy` locked at START.
+    pub death_policy: String,
+}
+
+/// Extract a stored (uncompressed) ZIP bundle into `dir`. Flat names are
+/// required and traversal is rejected, matching the client's wrapper.
+fn extract_stored_zip(bundle: &[u8], dir: &Path) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("mkdir {}: {error}", dir.display()))?;
+    let entries = cg_asset::stored_zip::parse(bundle).map_err(|error| error.to_string())?;
+    for entry in &entries {
+        if entry.name.is_empty()
+            || entry.name.contains('/')
+            || entry.name.contains('\\')
+            || entry.name.contains("..")
+        {
+            return Err(format!("unsafe zip entry name {:?}", entry.name));
+        }
+    }
+
+    let mut written = Vec::with_capacity(entries.len());
+    for entry in entries {
+        std::fs::write(dir.join(entry.name), entry.data)
+            .map_err(|error| format!("write {}: {error}", entry.name))?;
+        written.push(entry.name.to_string());
+    }
+    Ok(written)
+}
+
+/// Mission stem resolution — identical to the client's `lobby_mission_stem`:
+/// `retail:` refs name the stem directly, custom missions take the
+/// `<STEM>.MIS` entry inside the bundle.
+fn resolve_stem(mission_ref: &str, bundle_names: &[String]) -> Result<String, String> {
+    if let Some(stem) = mission_ref.strip_prefix("retail:") {
+        return Ok(stem.to_string());
+    }
+    bundle_names
+        .iter()
+        .find(|name| name.to_ascii_lowercase().ends_with(".mis"))
+        .map(|name| name[..name.len() - 4].to_string())
+        .ok_or_else(|| format!("mission bundle for {mission_ref} contains no .MIS entry"))
+}
+
+/// Build the epoch's asset stack: retail archives in client mount order
+/// (Cgold, Resource, Kdv) plus the verified bundle as the top loose layer.
+pub(crate) fn build_epoch_vfs(config: &EpochAssetConfig) -> Result<(Vfs, String), String> {
+    let mut vfs = Vfs::new();
+    for archive in ["Cgold.pff", "Resource.pff", "Kdv.pff"] {
+        let path = config.asset_dir.join(archive);
+        if path.exists() {
+            vfs.mount_pff(&path)
+                .map_err(|error| format!("mount {archive}: {error}"))?;
+        }
+    }
+    let mut bundle_names = Vec::new();
+    if !config.mission_bytes.is_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-auth-{}-{}",
+            config.epoch,
+            std::process::id()
+        ));
+        bundle_names = extract_stored_zip(&config.mission_bytes, &dir)?;
+        vfs.replace_loose(dir);
+    }
+    let stem = resolve_stem(&config.mission_ref, &bundle_names).or_else(|_| {
+        config
+            .mission_ref
+            .strip_prefix("retail:")
+            .map(str::to_string)
+            .ok_or_else(|| "no mission stem".to_string())
+    })?;
+    Ok((vfs, stem))
+}
+
+/// Map lobby modifiers + roster loadouts onto [`MissionBuildOptions`]. Flight
+/// tuning is pinned to oracle defaults: the server is the sole tuning
+/// authority and the client applies the same profile from the protocol
+/// contract rather than its local config. `enhanced_rockets` and
+/// `advanced_cannon` are the lobby's atomic settings. The authoritative
+/// server always installs player lanes — even a one-player lobby steps
+/// through `step_multiplayer`.
+pub fn options_from_modifiers(
+    modifiers: &crate::proto::Modifiers,
+    gameplay_tuning: Option<cg_core::sim::GameplayTuning>,
+    player_count: usize,
+    enhanced_rockets: bool,
+    advanced_cannon: bool,
+) -> MissionBuildOptions {
+    MissionBuildOptions {
+        player_count,
+        local_slot: 0,
+        install_player_lanes: true,
+        flight_tuning: cg_core::FlightTuning::oracle(),
+        gameplay_tuning,
+        sim_modifiers: cg_core::sim::SimModifiers {
+            player_damage_scale: modifiers.player_damage_scale,
+            enemy_damage_scale: modifiers.enemy_damage_scale,
+            infinite_ammo: modifiers.infinite_ammo,
+            invulnerable_players: modifiers.invulnerable_players,
+        },
+        ammo_multiplier: modifiers.ammo_multiplier,
+        enhanced_rockets,
+        advanced_cannon,
+        preflight_stores: None,
+        collisions_enabled: true,
+    }
+}

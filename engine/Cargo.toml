@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cg-asset",
+    "crates/cg-mission",
+    "crates/cg-mission-build",
+    "crates/cg-core",
+    "crates/cg-netproto",
+    "crates/cg-render",
+    "crates/cg-shell",
+    "crates/cg-harness",
+    "crates/cg-tools",
+    "crates/comanche",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"

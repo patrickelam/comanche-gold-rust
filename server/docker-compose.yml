@@ -1,0 +1,19 @@
+# Convenience compose file — build context is the repo root.
+services:
+  cg-server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: cg-server:latest
+    ports:
+      - "8080:8080/tcp"   # admin REST + web SPA + MCP
+      - "7777:7777/tcp"   # game protocol
+      - "7777:7777/udp"   # game protocol
+    volumes:
+      # Retail archives (Cgold.pff, Resource.pff) — never baked into the image.
+      - ./assets:/assets:ro
+      - cg-data:/data
+    restart: unless-stopped
+
+volumes:
+  cg-data:

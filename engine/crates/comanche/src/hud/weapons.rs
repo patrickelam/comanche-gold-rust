@@ -1,0 +1,648 @@
+use super::*;
+use cg_mission::{
+    oracle_angle_degree_fraction_signed as degree_fraction,
+    oracle_angle_degrees_signed as degrees,
+};
+
+// ---------------------------------------------------------------------------
+// Weapon-specific projected sights (hud-geometry-spec §2, oracle 004b0800)
+// ---------------------------------------------------------------------------
+
+/// Cannon envelope test, state 0, byte-exact comparisons of spec §2.1. The
+/// inputs are the oracle rotation/rate triple values `DAT_0047cd80`,
+/// `DAT_0047ad80`, `DAT_00478d80`, `DAT_00472d80` for the player; their exact
+/// axis attribution is part of the flight-model decode, so callers wire them
+/// once the flight-model state is mapped.
+pub fn cannon_in_envelope(cd80: i32, ad80: i32, d78d80: i32, d72d80: i32) -> bool {
+    cd80 > -degrees(45)
+        && cd80 < degrees(20)
+        && ad80 > -degrees(45)
+        && ad80 < degrees(45)
+        && (cd80 - d78d80).abs() <= degree_fraction(1, 2)
+        && (ad80 - d72d80).abs() <= degree_fraction(1, 2)
+}
+
+/// Rocket envelope test, state 1. `incoming` is the oracle's live eax value.
+/// Fresh byte decode of dispatcher 004b15c1..004b15da plus color helper
+/// 004b187f shows that eax is the primary HUD pen byte selected immediately
+/// before the call, not a flight-model rotation value; because that pen byte
+/// is small, the nominal ±0x0aaaaaa0 test ordinarily always passes. The
+/// byte-exact comparisons are retained regardless.
+pub fn rockets_in_envelope(incoming: i32, d76d80: i32, d74d80: i32, ad80: i32) -> bool {
+    incoming > -degrees(15)
+        && incoming < degrees(15)
+        && (d76d80 - d74d80).abs() <= degrees(1)
+        && ad80.abs() <= degrees(2)
+}
+
+/// Stinger envelope test, state 2. No shape is drawn even when inside.
+pub fn stingers_in_envelope(cd80: i32, ad80: i32) -> bool {
+    cd80.abs() <= degrees(20) && ad80.abs() <= degrees(20)
+}
+
+/// Hellfire envelope test, state 3.
+pub fn hellfires_in_envelope(cd80: i32, ad80: i32) -> bool {
+    cd80.abs() <= degrees(13) && ad80.abs() <= degrees(23)
+}
+
+/// Cannon projected sight, spec §2.2: a full rectangle of half-size
+/// `(width+0x40)>>7` × `(height+0x40)>>7` centred on the projected aim point,
+/// with horizontal ticks extending outward left and right at the vertical
+/// midpoint and a single vertical tick extending upward from the box top.
+/// There is no downward tick and no centre pixel.
+pub(crate) fn draw_cannon_sight(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+) {
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let half_width = ((frame_width as i32) + 64) >> 7;
+    let half_height = ((frame_height as i32) + 64) >> 7;
+    let (left, right) = (center_x - half_width, center_x + half_width);
+    let (top, bottom) = (center_y - half_height, center_y + half_height);
+    draw_rect_outline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left,
+        top,
+        right,
+        bottom,
+        colors.primary,
+    );
+    let tick_half_width = (right - left) >> 1;
+    let tick_half_height = (bottom - top) >> 1;
+    let box_mid_y = (top + bottom) >> 1;
+    let box_mid_x = (left + right) >> 1;
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left - tick_half_width,
+        left,
+        box_mid_y,
+        colors.primary,
+    );
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        right,
+        right + tick_half_width,
+        box_mid_y,
+        colors.primary,
+    );
+    draw_vline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        box_mid_x,
+        top - tick_half_height,
+        top,
+        colors.primary,
+    );
+}
+
+/// Rocket steering cue, spec §2.3: an exact I-beam - horizontal lines across
+/// the full width at top and bottom plus one vertical centre line. Half-size
+/// is `(width+0x40)>>7` horizontally and `(height+0x20)>>6` vertically.
+pub(crate) fn draw_rocket_ibeam(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+) {
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let half_width = ((frame_width as i32) + 64) >> 7;
+    let half_height = ((frame_height as i32) + 32) >> 6;
+    let (left, right) = (center_x - half_width, center_x + half_width);
+    let (top, bottom) = (center_y - half_height, center_y + half_height);
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left,
+        right,
+        top,
+        colors.primary,
+    );
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left,
+        right,
+        bottom,
+        colors.primary,
+    );
+    draw_vline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        (left + right) >> 1,
+        top,
+        bottom,
+        colors.primary,
+    );
+}
+
+/// Byte-exact dimensions of the fixed boresight reference drawn by oracle
+/// 004afa16: `(inner_gap, outward_arm, downward_tick)`. The shifts are plain
+/// unsigned screen-width/height shifts followed by increments:
+/// `(width>>8)+1`, `(width>>6)+1`, `(height>>7)+1`.
+pub fn boresight_reference_metrics(screen_width: i32, screen_height: i32) -> (i32, i32, i32) {
+    (
+        (screen_width >> 8) + 1,
+        (screen_width >> 6) + 1,
+        (screen_height >> 7) + 1,
+    )
+}
+
+/// Fixed boresight reference shape, oracle 004afa16 bytes
+/// 004afa70..004afb0a. At the projected centre `(sx,sy)` this is two
+/// horizontal reference arms outside a centre gap, plus a downward tick at
+/// each inner arm endpoint. There is no centre pixel, no upward tick, and no
+/// horizontal line across the gap.
+pub(crate) fn draw_boresight_reference_shape(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+) {
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let (inner_gap, outward_arm, downward_tick) =
+        boresight_reference_metrics(frame_width as i32, frame_height as i32);
+    let left_inner = center_x - inner_gap;
+    let right_inner = center_x + inner_gap;
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left_inner - outward_arm,
+        left_inner,
+        center_y,
+        colors.primary,
+    );
+    draw_vline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left_inner,
+        center_y,
+        center_y + downward_tick,
+        colors.primary,
+    );
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        right_inner,
+        right_inner + outward_arm,
+        center_y,
+        colors.primary,
+    );
+    draw_vline_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        right_inner,
+        center_y,
+        center_y + downward_tick,
+        colors.primary,
+    );
+}
+
+/// Project and draw the always-present fixed boresight reference. This is
+/// oracle 004afa16, which the cockpit dispatcher invokes earlier in the core
+/// pass before the weapon-specific 004b0800 pass. With rockets selected it is
+/// the fixed half of the two-piece reticle; the servo-driven I-beam is the moving half.
+/// Returns the projected centre (the oracle's `DAT_004aedb4/b8` analog).
+pub(crate) fn draw_projected_boresight_reference(
+    frame: &mut Frame,
+    colors: HudColors,
+    input: &HudInput<'_>,
+) -> Option<(i32, i32)> {
+    let (aim_x, aim_alt, aim_z) =
+        boresight_world_point(
+            input.player,
+            input.camera_position,
+            i64::from(32 * cg_core::flight::CELL_UNITS),
+        );
+    let (screen_x, screen_y) = (input.project_world)(aim_x, aim_alt, aim_z)?;
+    draw_boresight_reference_shape(frame, colors, screen_x, screen_y);
+    Some((screen_x, screen_y))
+}
+
+/// Hellfire engagement-rectangle half extents, spec §2.4. `scale` is the
+/// oracle optical zoom/projection scalar `DAT_00429882`; `aspect` is the
+/// oracle `DAT_004e4258` fixed-point aspect, initialized to 0x10000. Returns
+/// `(hx, hy)` where the rectangle spans centre±hx horizontally and ±hy
+/// vertically.
+pub fn hellfire_engagement_half_extents(scale: i64, screen_width: i32, aspect: i64) -> (i32, i32) {
+    if scale <= 0 {
+        return (0, 0);
+    }
+    let quotient = (i128::from(cg_mission::oracle_angle_degrees(46)) << 32) / scale as i128;
+    let scaled_width = ((quotient * screen_width as i128) >> 32) as i64;
+    let hx = (scaled_width >> 1) as i32;
+    let hy = (((scaled_width >> 2) * aspect) as i128 >> 16) as i32;
+    (hx, hy)
+}
+
+/// Hellfire thick side-bar length, spec §2.4. The oracle comparison and
+/// division are unsigned: exact zero produces a zero-length bar through the
+/// division, while a negative numerator wraps large and therefore selects
+/// full height instead of zero. Values at or above the denominator likewise
+/// select full height without dividing.
+pub fn hellfire_bar_length(height: i32, numerator: i64, denominator: i64) -> i32 {
+    let unsigned_numerator = numerator as u64;
+    let unsigned_denominator = denominator as u64;
+    if unsigned_numerator >= unsigned_denominator || unsigned_denominator == 0 {
+        return height;
+    }
+    let ratio = ((unsigned_numerator as u128) << 32) / unsigned_denominator as u128;
+    ((ratio * height.max(0) as u128) >> 32) as i32
+}
+
+/// Hellfire projected engagement symbology, spec §2.4: a dotted rectangle
+/// centred on the boresight projection, drawn only when the oracle optical
+/// zoom/projection scalar exceeds 0x20b60b40, plus the conditional thick
+/// vertical bar at the right edge. The rectangle itself has no target-lock or
+/// target-range gate in the oracle bytes; lock state gates only the side bar.
+/// `bar` carries `(DAT_00474d80-1, 2*DAT_00484d80)` when the launcher
+/// back-link, live type, and target-link gates are satisfied.
+pub fn draw_hellfire_engagement(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+    scale: i64,
+    range_bar: Option<(i64, i64)>,
+) {
+    // Unsigned byte comparison: the dotted rectangle requires
+    // DAT_00429882 > 0x20b60b40.
+    if scale as u64 <= u64::from(cg_mission::oracle_angle_degrees(46)) {
+        return;
+    }
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let (hx, hy) =
+        hellfire_engagement_half_extents(scale, frame_width as i32, 1 << 16);
+    if hx <= 0 || hy <= 0 {
+        return;
+    }
+    let left = center_x - hx;
+    let right = left + 2 * hx;
+    let top = center_y - hy;
+    let bottom = top + 2 * hy;
+    draw_rect_outline_dotted_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        left,
+        top,
+        right,
+        bottom,
+        colors.primary,
+    );
+    if let Some((numerator, denominator)) = range_bar {
+        let rect_height = bottom - top;
+        let bar_length = hellfire_bar_length(rect_height, numerator, denominator);
+        let thickness = if frame_width < 600 { 3 } else { 5 };
+        draw_vline_thick_indexed(
+            &mut frame.pixels,
+            frame_width,
+            frame_width,
+            frame_height,
+            right,
+            bottom - bar_length,
+            bottom,
+            thickness,
+            colors.primary,
+        );
+    }
+}
+
+/// Project the oracle's `-distance` longitudinal reference vector through
+/// the byte-decoded roll/pitch/yaw rotator and add it to the camera position.
+/// The returned tuple is the HUD projector's `(x, alt, z)` ordering; the
+/// oracle memory order inside the rotator is `(x,z,y)`.
+fn oriented_sight_world_point(
+    camera_position: (i64, i64, i64),
+    distance: i64,
+    pitch: u32,
+    yaw: u32,
+) -> (i64, i64, i64) {
+    let (rotated_x, rotated_z, rotated_y) = cg_mission::rotate_roll_pitch_yaw(
+        0,
+        -(distance as i32),
+        0,
+        cg_mission::TransformEntry {
+            pitch,
+            roll: 0,
+            yaw,
+        },
+    );
+    (
+        cg_render::object_position32(camera_position.0 + i64::from(rotated_x)),
+        camera_position.2 + i64::from(rotated_y),
+        cg_render::object_position32(camera_position.1 + i64::from(rotated_z)),
+    )
+}
+
+/// Fixed boresight reference point, oracle 004afa16. Its orientation input is
+/// exactly airframe pitch, airframe yaw, zero roll - no weapon servo. The
+/// oracle then translates the `-0x1000000` longitudinal vector by the camera
+/// position `DAT_0041be34/38/3c`, not by the aircraft object origin.
+pub fn boresight_world_point(
+    player: &Object,
+    camera_position: (i64, i64, i64),
+    distance: i64,
+) -> (i64, i64, i64) {
+    oriented_sight_world_point(camera_position, distance, player.pitch, player.yaw)
+}
+
+/// Rocket steering-cue point, oracle 004b0800 state 1 bytes
+/// 004b0a04..004b0a19. The orientation input is
+/// `DAT_00480d80 + DAT_00476d80` for pitch - airframe pitch plus the live
+/// vertical rocket launch-offset servo - exactly airframe yaw for azimuth,
+/// and zero roll. There is deliberately no horizontal convergence channel.
+pub fn rocket_sight_world_point(
+    player: &Object,
+    camera_position: (i64, i64, i64),
+    distance: i64,
+) -> (i64, i64, i64) {
+    let pitch = player
+        .pitch
+        .wrapping_add(player.dynamics.rocket_pitch_offset as u32);
+    oriented_sight_world_point(camera_position, distance, pitch, player.yaw)
+}
+
+/// Fixed pitch bias magnitude in the cannon sight projection,
+/// hud-geometry-spec §2.1. The byte stream subtracts `0xb60b60` (about 1°)
+/// in the oracle positive-up/model-forward-negative coordinate convention.
+/// There is no range-dependent ballistic term in the sight projector itself;
+/// ballistic solutions affect the reticle indirectly by moving the gun servo.
+pub const CANNON_SIGHT_PITCH_BIAS: u32 = cg_mission::oracle_angle_degrees(1);
+
+/// Cannon projected aim point, hud-geometry-spec §2.1. The orientation input
+/// is airframe pitch plus the actual cannon elevation servo with the fixed
+/// sight bias, airframe yaw plus the actual cannon azimuth servo, and zero
+/// roll. The longitudinal reference vector uses the same roll/pitch/yaw
+/// rotation helper and `(x,z,y)` ordering as the oracle projectile spawn.
+pub fn cannon_sight_world_point(
+    player: &Object,
+    camera_position: (i64, i64, i64),
+    distance: i64,
+) -> (i64, i64, i64) {
+    let pitch = player
+        .pitch
+        .wrapping_add(player.dynamics.gun_elevation as u32)
+        .wrapping_sub(CANNON_SIGHT_PITCH_BIAS);
+    let yaw = player.yaw.wrapping_add(player.dynamics.gun_azimuth as u32);
+    let (rotated_x, rotated_z, rotated_y) = cg_mission::rotate_roll_pitch_yaw(
+        0,
+        -(distance as i32),
+        0,
+        cg_mission::TransformEntry {
+            pitch,
+            roll: 0,
+            yaw,
+        },
+    );
+    (
+        cg_render::object_position32(camera_position.0 + i64::from(rotated_x)),
+        camera_position.2 + i64::from(rotated_y),
+        cg_render::object_position32(camera_position.1 + i64::from(rotated_z)),
+    )
+}
+
+/// Weapon-state projected sights, oracle 004b0800. Cannon draws the box with
+/// outward ticks and rockets draw the servo-driven I-beam. Hellfires do not
+/// project a new point in 004b0800 at all: their dotted engagement rectangle
+/// consumes the centre already written by the fixed-boresight pass 004afa16
+/// (`DAT_004aedb4/b8`, represented here by `boresight_center`). Stingers are
+/// envelope-only and states 4–7 draw nothing.
+///
+/// The oracle envelope comparisons only maintain `DAT_004aee18` for the TD
+/// box. They do not gate these weapon shapes, and target lock is not read by
+/// the rocket I-beam path: with no lock the fire-control command returns to
+/// zero and the I-beam rejoins the fixed reference as the servo chases home.
+pub(crate) fn draw_weapon_sight(
+    frame: &mut Frame,
+    colors: HudColors,
+    input: &HudInput<'_>,
+    boresight_center: Option<(i32, i32)>,
+) {
+    match input.selected_weapon {
+        cg_core::WeaponSlot::Cannon => {
+            let (aim_x, aim_alt, aim_z) =
+                cannon_sight_world_point(
+                    input.player,
+                    input.camera_position,
+                    i64::from(32 * cg_core::flight::CELL_UNITS),
+                );
+            if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
+                draw_cannon_sight(frame, colors, screen_x, screen_y);
+            }
+        }
+        cg_core::WeaponSlot::Rockets => {
+            let (aim_x, aim_alt, aim_z) =
+                rocket_sight_world_point(
+                    input.player,
+                    input.camera_position,
+                    i64::from(32 * cg_core::flight::CELL_UNITS),
+                );
+            if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
+                draw_rocket_ibeam(frame, colors, screen_x, screen_y);
+            }
+        }
+        cg_core::WeaponSlot::Hellfires => {
+            if let Some((screen_x, screen_y)) = boresight_center {
+                // Oracle bytes at 004b0b51 consume DAT_00429882 directly. That
+                // global is the camera optical-zoom/projection scalar written by
+                // the zoom keys at 004bfd80/004c0a8b; target distance is not read
+                // anywhere in this shape path.
+                draw_hellfire_engagement(
+                    frame,
+                    colors,
+                    screen_x,
+                    screen_y,
+                    i64::from(input.optical_zoom_scalar),
+                    input.hellfire_range_bar,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weapon-in-priority status block (hud-geometry-spec §5, oracle 004af313)
+// ---------------------------------------------------------------------------
+
+/// Oracle `_HMD` weapon-status labels by control-state low bits. Note `TEAM
+/// HANDOFF` without a hyphen and `GPS HELLFIRES` plural.
+pub const WEAPON_STATUS_LABELS: [&str; 7] = [
+    "CANNON",
+    "ROCKETS",
+    "STINGERS",
+    "HELLFIRES",
+    "ARTILLERY",
+    "TEAM HANDOFF",
+    "GPS HELLFIRES",
+];
+
+/// Team-link state selection for the `TEAM HANDOFF` state, spec §5.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamLinkState {
+    /// `DAT_0043622d <= 0`
+    NotResponding,
+    /// `DAT_004a7d80 < 0`
+    LinkReady,
+    /// otherwise
+    LinkActive,
+}
+
+impl TeamLinkState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TeamLinkState::NotResponding => "NOT RESPONDING",
+            TeamLinkState::LinkReady => "LINK READY",
+            TeamLinkState::LinkActive => "LINK ACTIVE",
+        }
+    }
+}
+
+/// Inputs for the weapon-in-priority status block. Values mirror the oracle
+/// globals of spec §5; the mission layer owns the wiring because ammunition
+/// stores, the stores rail, and the targeting control bits live outside
+/// `HudInput` at present.
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponStatusInput {
+    /// Control-byte low three bits: weapon/state 0–7. State 7 draws no
+    /// weapon first line.
+    pub state: u8,
+    /// Raw count value: dword for cannon, byte for missile states.
+    pub count: i64,
+    /// Stores rail `DAT_00490d80` analog, range `0..0x40000000`.
+    pub stores_rail: u32,
+    /// `DAT_0043621f` analog: suppresses the Hellfire secondary fallback.
+    pub hellfire_count_no_dim: bool,
+    /// Control byte bit 0x80: target-priority mode.
+    pub target_priority: bool,
+    /// Control byte bit 0x40: targeting-memory mode (overrides priority).
+    pub target_hold: bool,
+    /// `DAT_004adb14` valid-count for the TRGT HOLD numeric escape.
+    pub target_hold_count: i32,
+    /// Team handoff link state for state 5.
+    pub link_state: TeamLinkState,
+}
+
+/// Decimal width for a weapon state, spec §5.2: cannon dword width 4,
+/// missile byte width 2.
+pub fn weapon_count_width(state: u8) -> usize {
+    if state == 0 {
+        4
+    } else {
+        2
+    }
+}
+
+/// Count/box colour selection, spec §5.2: the rail comparison is unsigned
+/// `>= 0x40000000` for primary. Hellfire states 3 and 6 suppress the
+/// secondary fallback when `hellfire_count_no_dim` is set.
+pub fn weapon_count_uses_primary(input: &WeaponStatusInput) -> bool {
+    match input.state {
+        0 | 4 => true,
+        1 | 2 => input.stores_rail >= (1 << 30),
+        3 | 6 => input.hellfire_count_no_dim || input.stores_rail >= (1 << 30),
+        _ => true,
+    }
+}
+
+/// Weapon-in-priority status block, oracle 004af313. FONTMGR is seeded
+/// centred at `(width*3)>>5` with pen row `height - font_metric -
+/// (height>>2)` - the input row is the glyph-cell top, not a baseline.
+/// Each rendered line is a separate centred string that consumes one
+/// `line_advance` (`cell+1`) of pen state. The layout is therefore three
+/// stacked centred lines, not label+count on one line:
+///
+///   * cell `y0`: the weapon label in primary;
+///   * cell `y0 + cell+1`: the fixed-width leading-space count, centred on
+///     its own and boxed per spec §5.3 in the rail-selected colour
+///     (`TEAM HANDOFF` draws the link-state line here instead, then the
+///     pen is pulled back one advance per spec §5.4);
+///   * cell `pen + 2*cell`: the target-mode string - `TRGT HOLD`
+///     overrides `TRGT PRIORITY` overrides `TRGT CYCLE`.
+pub fn draw_weapon_status_block(
+    frame: &mut Frame,
+    font: &FntFont,
+    colors: HudColors,
+    input: &WeaponStatusInput,
+) {
+    let cell_height_px = i32::from(font.cell_height);
+    let center_x = ((frame.width as i32) * 3) >> 5;
+    // The oracle's input row is the FONTMGR pen row = glyph-cell top.
+    let mut cell_top_y = frame.height as i32 - cell_height_px - (frame.height as i32 >> 2);
+    let state = input.state & 7;
+
+    if state != 7 {
+        let label = WEAPON_STATUS_LABELS[state as usize];
+        let text_x = centered_start_x(font, center_x, label);
+        let _ = draw_text(frame, font, text_x, cell_top_y, label, colors.primary);
+        cell_top_y += font.line_advance();
+        if state == 5 {
+            // TEAM HANDOFF: link-state text on the second centred line,
+            // then the pen is pulled back one advance so the target-mode
+            // line lands at the same cell as the two-line weapon states.
+            let link = input.link_state.label();
+            let link_x = centered_start_x(font, center_x, link);
+            let _ = draw_text(frame, font, link_x, cell_top_y, link, colors.primary);
+            cell_top_y -= font.line_advance();
+        } else {
+            // Count on its own centred line, boxed per spec §5.3:
+            // `[start-gap-1, cell-1, cursor, cell+metric]`.
+            let count_text = format_oracle_count(input.count, weapon_count_width(state));
+            let count_pen = if weapon_count_uses_primary(input) {
+                colors.primary
+            } else {
+                colors.secondary
+            };
+            numeric_readout(
+                frame,
+                font,
+                center_x,
+                cell_top_y + i32::from(font.baseline_offset),
+                &count_text,
+                count_pen,
+            );
+        }
+    }
+
+    // Target-mode line, spec §5.5: the routine adds 2*font_metric to the
+    // pen row carried through the weapon block; bit 0x40 (HOLD) has
+    // priority over bit 0x80 (PRIORITY).
+    cell_top_y += 2 * cell_height_px;
+    let mode_line = if input.target_hold {
+        format!("TRGT HOLD {}", input.target_hold_count)
+    } else if input.target_priority {
+        "TRGT PRIORITY".to_string()
+    } else {
+        "TRGT CYCLE".to_string()
+    };
+    let mode_x = centered_start_x(font, center_x, &mode_line);
+    let _ = draw_text(frame, font, mode_x, cell_top_y, &mode_line, colors.primary);
+}

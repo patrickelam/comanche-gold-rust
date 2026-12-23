@@ -1,0 +1,104 @@
+name: Release builds
+
+# Manual-only cross-platform client builds. Produces zipped/tarred
+# comanche binaries as workflow artifacts. Does NOT create GitHub
+# Releases, publish to GHCR, sign, or notarize anything.
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  client:
+    name: ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: comanche-gold-windows-x64
+            binary: comanche.exe
+            archive: comanche-gold-windows-x64.zip
+          - os: ubuntu-24.04
+            artifact: comanche-gold-linux-x64
+            binary: comanche
+            archive: comanche-gold-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: comanche-gold-macos-aarch64
+            binary: comanche
+            archive: comanche-gold-macos-aarch64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      # No explicit toolchain install: rustup is preinstalled on the runner
+      # and auto-installs the version pinned in rust-toolchain.toml. This
+      # step forces that resolution up front and proves which compiler ran.
+      - name: Verify pinned Rust toolchain
+        run: rustc --version --verbose
+
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: engine-release
+
+      - name: Build comanche client
+        working-directory: engine
+        run: cargo build --release --locked --bin comanche
+
+      # cargo-about audits the engine workspace license accept list as it
+      # generates, so packaging fails rather than shipping unlicensed or
+      # copyleft dependencies. The notices always reflect the exact
+      # lockfile being packaged — nothing to maintain by hand.
+      - name: Install cargo-about
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Generate third-party notices
+        working-directory: engine
+        run: cargo about generate --workspace --locked --fail about.hbs -o ../THIRD_PARTY_NOTICES.html
+
+      - name: Stage artifact contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/comanche-gold
+          cp "build/target/release/${{ matrix.binary }}" dist/comanche-gold/
+          cp LICENSE dist/comanche-gold/
+          cp THIRD_PARTY_NOTICES.html dist/comanche-gold/
+          cp engine/comanche.cfg.example dist/comanche-gold/
+          (
+            cd dist/comanche-gold
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              shasum -a 256 "${{ matrix.binary }}" LICENSE THIRD_PARTY_NOTICES.html comanche.cfg.example > SHA256SUMS
+            else
+              sha256sum "${{ matrix.binary }}" LICENSE THIRD_PARTY_NOTICES.html comanche.cfg.example > SHA256SUMS
+            fi
+          )
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/comanche-gold/* -DestinationPath "dist/${{ matrix.archive }}"
+
+      - name: Package archive (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "dist/${{ matrix.archive }}" -C dist comanche-gold
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error

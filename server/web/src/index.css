@@ -1,0 +1,10 @@
+@import "tailwindcss";
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  @apply bg-neutral-950 text-neutral-200;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}

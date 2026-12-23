@@ -1,0 +1,5 @@
+# Build / runtime artifacts — never committed.
+web/node_modules/
+web/dist/
+data/
+assets/

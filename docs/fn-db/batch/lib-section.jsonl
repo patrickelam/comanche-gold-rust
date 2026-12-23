@@ -1,0 +1,335 @@
+{"addr": "004d3000", "name": "aud_init", "confidence": "high", "evidence": "DirectSoundCreate, SetCooperativeLevel via vtable+0x18, error string 'DirectSound Error - Please Install Direct X5'; creates primary then secondary buffer", "notes": "AUDIOMGR low-level init; mode selected by DAT_0041ba60 (1=primary/2=secondary)"}
+{"addr": "004d3120", "name": "aud_shutdown", "confidence": "high", "evidence": "releases both IDirectSoundBuffer COM objects (vtable+0x48 then +8 Release) and zeroes state flags"}
+{"addr": "004d3180", "name": "aud_service", "confidence": "medium", "evidence": "guarded re-entrant call of buffer-fill FUN_004d3490 on primary or secondary buffer depending on mode; called from message pump when idle", "notes": "per-frame streaming/mixing pump"}
+{"addr": "004d31e0", "name": "aud_create_primary_buffer", "confidence": "high", "evidence": "references 'DirectSound unable to create Primary buffer'; builds DSBUFFERDESC at 004e98c0, sets WAVEFORMATEX from DAT_0040151d/21/25, Play(0,0,1) loop with DSERR_BUFFERLOST retry"}
+{"addr": "004d3330", "name": "aud_create_secondary_buffer", "confidence": "high", "evidence": "references 'DirectSound unable to Create Secondary buffer'; locks buffer, memset silence, sets pan/volume/frequency via vtable+0x40/44/3c then Play(0,0,1)"}
+{"addr": "004d3490", "name": "aud_buffer_stream_fill", "confidence": "medium", "evidence": "lock/write circular buffer logic around DAT_004e98a4 write cursor vs DAT_004e4030 buffer size, Restore on DSERR_BUFFERLOST, fallback reinit via FUN_004d3600", "notes": "streaming mixer write; exact semantics unverified"}
+{"addr": "004d3600", "name": "aud_restart", "confidence": "high", "evidence": "calls aud_shutdown then aud_init, nothing else"}
+{"addr": "004d3610", "name": "aud_set_device_name", "confidence": "low", "evidence": "compares 16 chars of param against empty string then copies into DAT_004e73d8 buffer", "notes": "stores sound device/driver name; unverified"}
+{"addr": "004d3660", "name": "net_lobby_helper", "confidence": "low", "evidence": "calls Ordinal_1 (DirectPlayLobby ordinal import) then vtable calls on DAT_004e97c0, DPERR comparisons", "notes": "DirectPlayLobby-related; exact operation unverified"}
+{"addr": "004d3750", "name": "net_session_free_all", "confidence": "medium", "evidence": "loops linked list head DAT_004e7ed0 calling net_session_remove FUN_004d57f0 until empty"}
+{"addr": "004d3770", "name": "net_session_find_by_id", "confidence": "medium", "evidence": "walks DAT_004e7ed0 linked list matching node+8 against param"}
+{"addr": "004d3790", "name": "net_init", "confidence": "high", "evidence": "CoInitialize + Ordinal_4 (DirectPlayCreate) + CoCreateInstance for IDirectPlay, allocates 0x8000 'Net Message Buffer' via mem_alloc, full teardown on failure"}
+{"addr": "004d3890", "name": "net_shutdown", "confidence": "high", "evidence": "Releases (vtable+8) all three DirectPlay COM objects, frees sessions and message buffer, clears init flag DAT_004e7ec8"}
+{"addr": "004d3900", "name": "net_open_session_a", "confidence": "low", "evidence": "copies session-desc GUID constants DAT_004e2378-94, vtable+0x38 then +0x98 on IDirectPlay object, inline strlen of session name", "notes": "one of four host/join variants 004d3900/3a10/3b70/3cb0 differing in flags (2/2/2/1)"}
+{"addr": "004d3a10", "name": "net_open_session_b", "confidence": "low", "evidence": "same shape as 004d3900 with session name from DAT_004e73d8, calls FUN_004d3660 first", "notes": "host/join variant"}
+{"addr": "004d3b70", "name": "net_open_session_c", "confidence": "low", "evidence": "copies 5 dwords of param into DAT_004e96a0 address struct then enum/open; sets state DAT_004e7ecc=4 on success", "notes": "join by explicit address?"}
+{"addr": "004d3cb0", "name": "net_open_session_d", "confidence": "low", "evidence": "same shape, flags arg 1 to enum call; sets DAT_004e7ecc=1 on success", "notes": "host variant?"}
+{"addr": "004d3d80", "name": "net_reset_connection", "confidence": "medium", "evidence": "releases IDirectPlay object DAT_004e96b4, re-creates via CoCreateInstance, clears state; tears down net on failure"}
+{"addr": "004d3df0", "name": "net_enum_sessions_callback", "confidence": "medium", "evidence": "compares 16-byte GUID at param+0x18 with DAT_004e22e0; on match adds session via FUN_004d56b0; passed as callback in 004d3e70/3f40"}
+{"addr": "004d3e70", "name": "net_enum_sessions", "confidence": "medium", "evidence": "zeroes 0x50-byte DPSESSIONDESC2, fills GUID constants, vtable+0x34 with callback FUN_004d3df0 flags 0xd1; maps DPERR codes to small ints"}
+{"addr": "004d3f40", "name": "net_enum_sessions_ex", "confidence": "low", "evidence": "same as net_enum_sessions but flags 0xe1 and void return", "notes": "async/refresh variant?"}
+{"addr": "004d3fb0", "name": "net_get_session_info", "confidence": "low", "evidence": "copies 4 guid dwords from param+0x10 into DP struct, vtable+0x60 with flags 0x81, DPERR mapping", "notes": "exact method unverified"}
+{"addr": "004d4120", "name": "net_session_config", "confidence": "low", "evidence": "builds 0x50-byte DPSESSIONDESC2 with flags 0xc0/0x10c0 and 8 params, then vtable call", "notes": "create/alter session with full parameter set"}
+{"addr": "004d4340", "name": "net_close", "confidence": "medium", "evidence": "single vtable+0x10 (Close) call on IDirectPlay object"}
+{"addr": "004d4360", "name": "net_open", "confidence": "medium", "evidence": "fills address struct at DAT_004e9810, vtable+0x18 Open, stores player id DAT_004e7ee4, DPERR mapping"}
+{"addr": "004d4430", "name": "net_player_method24", "confidence": "low", "evidence": "single vtable+0x24 call with player id DAT_004e7ee4", "notes": "unverified which IDirectPlay method"}
+{"addr": "004d4450", "name": "net_message_dispatch", "confidence": "medium", "evidence": "switches on message type dword (3=player join: counts players, invokes callback DAT_004e7f1c; 5=leave via DAT_004e7f28) manipulating net state globals", "notes": "DirectPlay system message handler called from receive loop"}
+{"addr": "004d4530", "name": "net_player_method44", "confidence": "low", "evidence": "vtable+0x44 with player id and 8-byte out buffer", "notes": "unverified"}
+{"addr": "004d4570", "name": "net_receive", "confidence": "high", "evidence": "vtable+0x64 (Receive) on IDirectPlay into message buffer DAT_004e738c, recursive loop dispatching system messages via FUN_004d4450 while sender id 0", "notes": "pumps DirectPlay messages"}
+{"addr": "004d4750", "name": "net_send", "confidence": "medium", "evidence": "vtable+0x68 Send with flags 0, retries on DPERR_BUSY up to 0x801 times calling message pump", "notes": "flags/params differentiate 4750/47e0/4870"}
+{"addr": "004d47e0", "name": "net_send_guaranteed", "confidence": "medium", "evidence": "same as net_send but flags=1 (DPSEND_GUARANTEED)"}
+{"addr": "004d4870", "name": "net_broadcast", "confidence": "medium", "evidence": "same send loop but destination player id 0", "notes": "may be send-to-all or send-to-server"}
+{"addr": "004d4900", "name": "net_get_player_name", "confidence": "medium", "evidence": "vtable+0x54 twice (size query then fetch) with mem_alloc'd zeroed buffer"}
+{"addr": "004d4a10", "name": "net_player_method50", "confidence": "low", "evidence": "vtable+0x50 call with 3 params, DPERR mapping to small return codes", "notes": "unverified which method"}
+{"addr": "004d4ac0", "name": "net_noop", "confidence": "high", "evidence": "empty function body", "notes": "placeholder callback; called in sys_shutdown"}
+{"addr": "004d4ad0", "name": "net_create_player", "confidence": "medium", "evidence": "vtable+0x30 (CreatePlayer position) on IDirectPlay object"}
+{"addr": "004d4b00", "name": "net_session_set_flag20", "confidence": "low", "evidence": "GetSessionDesc (vtable+0x58) into temp buffer, ORs flags with 0x20, SetSessionDesc (vtable+0x7c), frees buffer", "notes": "0x20 possibly DPSESSION_NEWPLAYERSDISABLED"}
+{"addr": "004d4bb0", "name": "net_session_clear_flag20", "confidence": "low", "evidence": "same as 004d4b00 but clears bit 0x20"}
+{"addr": "004d4c90", "name": "sys_launch_process", "confidence": "high", "evidence": "fills STARTUPINFOA (cb=0x44, dwFlags=STARTF_USESHOWWINDOW) and CreateProcessA; param_2 controls wShowWindow; returns process handle in param_3"}
+{"addr": "004d4d90", "name": "win_minimize", "confidence": "high", "evidence": "ShowWindow(DAT_004e851c, 6=SW_MINIMIZE)"}
+{"addr": "004d4da0", "name": "win_minimize_hwnd", "confidence": "high", "evidence": "ShowWindow(param, 6)"}
+{"addr": "004d4db0", "name": "win_restore_hwnd", "confidence": "high", "evidence": "ShowWindow(param, 9=SW_RESTORE)"}
+{"addr": "004d4dc0", "name": "win_restore", "confidence": "high", "evidence": "ShowWindow(DAT_004e851c, 9) then message pump"}
+{"addr": "004d4de0", "name": "win_enum_windows", "confidence": "high", "evidence": "thin EnumWindows(param,0) wrapper"}
+{"addr": "004d4df0", "name": "win_get_text", "confidence": "high", "evidence": "thin GetWindowTextA wrapper"}
+{"addr": "004d4e10", "name": "win_is_valid", "confidence": "high", "evidence": "IsWindow after message pump yield"}
+{"addr": "004d4e50", "name": "sys_run_update", "confidence": "high", "evidence": "wsprintf 'update.exe %lu' with window hwnd, launches via sys_launch_process, sleeps 1s, spins on DAT_004e9690 flag pumping messages until child signals done", "notes": "auto-updater handoff; flag cleared by hook proc LAB_004d4e30"}
+{"addr": "004d4ee0", "name": "filemgr_init", "confidence": "medium", "evidence": "zeroes 8 dwords of file state at DAT_004e9660 then calls FUN_004cda80", "notes": "initializes FILEMGR globals; called in sysmgr_init"}
+{"addr": "004d4f00", "name": "file_set_handler_a", "confidence": "low", "evidence": "stores param into DAT_004e966c global", "notes": "enables path normalization callback in file open cascade"}
+{"addr": "004d4f10", "name": "file_set_handler_b", "confidence": "low", "evidence": "stores param into DAT_004e9674", "notes": "controls disk-vs-archive order in file_raw_open_ex"}
+{"addr": "004d4f20", "name": "file_set_handler_c", "confidence": "low", "evidence": "stores param into DAT_004e967c", "notes": "enables missing-file error dialog in file_error_dialog"}
+{"addr": "004d4f30", "name": "file_create", "confidence": "high", "evidence": "_lcreat wrapper storing handle in DAT_004e9660, error string 'file_Create' on failure"}
+{"addr": "004d4f80", "name": "file_exists", "confidence": "high", "evidence": "_lopen then immediate _lclose, returns bool, sets DAT_004e9678 error flag"}
+{"addr": "004d5010", "name": "file_close", "confidence": "high", "evidence": "_lclose(DAT_004e9660) thin wrapper"}
+{"addr": "004d5040", "name": "file_write", "confidence": "high", "evidence": "_lwrite(DAT_004e9660,...) thin wrapper"}
+{"addr": "004d5060", "name": "file_size", "confidence": "high", "evidence": "opens file, _llseek(0,2=end) for size, closes"}
+{"addr": "004d50b0", "name": "file_load", "confidence": "high", "evidence": "opens file, seeks end for size; if buffer param nonzero reads whole file into it, closes, returns size"}
+{"addr": "004d5140", "name": "file_normalize_path", "confidence": "low", "evidence": "two passes of splitpath/makepath (FUN_004dc790/004dc6f0) into static buffer DAT_004e9680, returns pointer to it", "notes": "probably canonicalizes path; unverified"}
+{"addr": "004d5190", "name": "file_set_archive_a", "confidence": "medium", "evidence": "stores param into DAT_004e741c and current-archive global DAT_004e9668", "notes": "archive slots DAT_004e7418/741c/7420 searched in order by *_ex file functions"}
+{"addr": "004d51a0", "name": "file_set_archive_b", "confidence": "medium", "evidence": "stores param into DAT_004e7420"}
+{"addr": "004d51b0", "name": "file_set_archive_c", "confidence": "medium", "evidence": "stores param into DAT_004e7418"}
+{"addr": "004d51c0", "name": "file_close_ex", "confidence": "medium", "evidence": "calls file_close only when DAT_004e9670==0 (disk file)", "notes": "archive files need no close"}
+{"addr": "004d51e0", "name": "file_exists_ex", "confidence": "high", "evidence": "tries pff lookup FUN_004daaa0 in up to 3 archive handles then disk file_exists, same cascade shape as file_raw_open_ex"}
+{"addr": "004d52d0", "name": "file_raw_open_ex", "confidence": "high", "evidence": "references 'file_RawOpenEx' string; cascades pff open FUN_004daae0 across 3 archive handles then disk file_open fallback; sets DAT_004e9670 source flag"}
+{"addr": "004d5400", "name": "file_read_ex", "confidence": "high", "evidence": "dispatches to disk file_read or pff read FUN_004dab50 based on source flag DAT_004e9670"}
+{"addr": "004d5440", "name": "file_filesize_ex", "confidence": "high", "evidence": "references 'file_FileSizeEx'; cascades pff size lookup FUN_004dac70 across archives then disk file_size"}
+{"addr": "004d5540", "name": "file_raw_loader_ex", "confidence": "high", "evidence": "references 'file_RawLoaderEx'; cascades archive whole-file load FUN_004dac10 then disk file_load fallback"}
+{"addr": "004d5650", "name": "file_error_dialog", "confidence": "high", "evidence": "formats 'Can not locate or open file %s' into 128-byte buffer, MessageBoxA with window hwnd, bracketed by windowed-mode enter/exit", "notes": "only when handler DAT_004e967c enabled"}
+{"addr": "004d56b0", "name": "net_session_add", "confidence": "medium", "evidence": "allocates 'Net Session Buffer' node sized 0x54+strlen(name), zeroes it, copies session fields", "notes": "10 params mirroring enum callback; linked into DAT_004e7ed0 list"}
+{"addr": "004d57f0", "name": "net_session_remove", "confidence": "high", "evidence": "doubly-linked-list unlink from DAT_004e7ed0/7ed4 head/tail, decrements count, frees via mem_free"}
+{"addr": "004d5850", "name": "net_session_find_by_name", "confidence": "medium", "evidence": "walks session list comparing 16 chars at node+0x10 against param"}
+{"addr": "004d5880", "name": "net_session_reindex", "confidence": "medium", "evidence": "iterates session list assigning sequential ids to node+8"}
+{"addr": "004d5950", "name": "netsock_enum_sessions_callback", "confidence": "low", "evidence": "mirrors net_enum_sessions_callback shape (16-byte compare at param+0xe0) but calls protocol-vtable helpers", "notes": "socket-networking variant of session enumeration"}
+{"addr": "004d5a40", "name": "netsock_StopEnumSessions", "confidence": "high", "evidence": "named in binary metadata; 6-byte thunk forwarder", "notes": "thunk"}
+{"addr": "004d5dc0", "name": "netsock_message_dispatch", "confidence": "medium", "evidence": "switch on message types 0x1050/0x1051/0x1052 manipulating same player-count globals as net_message_dispatch; calls netsock_GetPlayerName", "notes": "socket-layer equivalent of DirectPlay dispatcher"}
+{"addr": "004d5ed0", "name": "netsock_receive", "confidence": "medium", "evidence": "netsock_GetMessage loop into buffer DAT_004e742c dispatching via FUN_004d5dc0; recursion mirrors net_receive"}
+{"addr": "004d6100", "name": "input_set_flags", "confidence": "medium", "evidence": "copies param bits 1/2/4/8 into flag byte DAT_004e9608; called with 3 during joystick init", "notes": "input device enable mask"}
+{"addr": "004d6150", "name": "joy_init", "confidence": "high", "evidence": "joyGetDevCapsA into JOYCAPS at DAT_004e9400; computes axis center ranges and 0x4000000/range fixed-point scale factors for 3 axes"}
+{"addr": "004d6250", "name": "vid_mode_setup", "confidence": "low", "evidence": "branches on bits-per-pixel 8/15/16/24/32 multiplying stride globals by 2/3/4", "notes": "large function; display-mode-dependent blitter setup"}
+{"addr": "004d6410", "name": "vid_create_palette", "confidence": "high", "evidence": "builds LOGPALETTE 256 entries with grayscale gradient in entries 1-0x7f, entry0 black, entry 0x80 white; CreatePalette into DAT_004e74b0"}
+{"addr": "004d65b0", "name": "vid_init", "confidence": "high", "evidence": "DirectDrawCreate then QueryInterface for newer IDirectDraw, zeroes mode state block, enumerates display modes with callback LAB_004d64d0", "notes": "DRVMGR video init; called from sysmgr_init"}
+{"addr": "004d6690", "name": "vid_palette_release", "confidence": "medium", "evidence": "SetSystemPaletteUse(hdc,1=SYSPAL_STATIC) then ReleaseDC, clears flag DAT_004e4918"}
+{"addr": "004d66d0", "name": "vid_palette_apply", "confidence": "high", "evidence": "SetPaletteEntries from DAT_004e8f40 when bpp==8, SelectPalette/RealizePalette, calls surface restore FUN_004d6a80"}
+{"addr": "004d6750", "name": "vid_flip", "confidence": "low", "evidence": "thin wrapper over FUN_004d67a0 with no flag setup", "notes": "present/flip variant"}
+{"addr": "004d6760", "name": "vid_flip_flag1", "confidence": "low", "evidence": "sets DAT_004e9348=1 then FUN_004d67a0", "notes": "flip variant"}
+{"addr": "004d6780", "name": "vid_flip_flag2", "confidence": "low", "evidence": "sets DAT_004e9348=2, flips, then back to 1", "notes": "flip variant"}
+{"addr": "004d67a0", "name": "vid_present", "confidence": "medium", "evidence": "clamps dirty rect against screen dims DAT_004e747c/80, realizes palette, computes pitch*width products for blit", "notes": "windowed-mode present path"}
+{"addr": "004d6a80", "name": "vid_clear_surfaces", "confidence": "medium", "evidence": "on both surfaces DAT_004e74a4/a8: Restore on DDERR_SURFACELOST, lock, zero fill height*pitch bytes, unlock"}
+{"addr": "004d6b70", "name": "vid_refresh", "confidence": "medium", "evidence": "InvalidateRect+UpdateWindow when windowed, then vid_clear_surfaces and message pump"}
+{"addr": "004d6ba0", "name": "sys_halt", "confidence": "medium", "evidence": "function body is an infinite do-nothing loop", "notes": "fatal-error hang or deliberate deadlock; no exits"}
+{"addr": "004d6bb0", "name": "vid_palette_upload", "confidence": "low", "evidence": "calls vtable+0x18 (SetEntries) on DirectDrawPalette object DAT_004e74ac with DAT_004e8f40 entries when 8bpp", "notes": "unverified"}
+{"addr": "004d6c10", "name": "vid_mode_shutdown", "confidence": "medium", "evidence": "releases both surfaces, RestoreDisplayMode (vtable+0x4c) and SetCooperativeLevel normal (vtable+0x50), ReleaseCapture, re-centers window on desktop"}
+{"addr": "004d6d00", "name": "vid_set_mode", "confidence": "high", "evidence": "takes (width,height,bpp,fullscreen,windowed); stores all mode globals, references 'DDSetCoopLevel'/'DDQuery: Please Install Direct X'/'DDCreate' error strings, centers window"}
+{"addr": "004d73d0", "name": "vid_palette_load", "confidence": "high", "evidence": "converts 254 RGB triplets into two palette arrays at DAT_004e8f40/DAT_004e8a68 with byte reordering, sets dirty flags"}
+{"addr": "004d7480", "name": "vid_set_handler", "confidence": "low", "evidence": "stores param into DAT_004e7474 global", "notes": "callback setter"}
+{"addr": "004d7580", "name": "sys_set_title", "confidence": "low", "evidence": "stores 'Comanche Gold' string ptr and DAT_0040115e into DAT_004e8500/8504", "notes": "window title/version strings"}
+{"addr": "004d75a0", "name": "joy_get_pos", "confidence": "high", "evidence": "thin joyGetPosEx wrapper"}
+{"addr": "004d75c0", "name": "joy_get_caps", "confidence": "medium", "evidence": "joyGetDevCapsA then builds capability bitmask from JOYCAPS fields (axes present, button caps)"}
+{"addr": "004d7620", "name": "file_mount_retail_archives", "confidence": "medium", "evidence": "sets archive slots A=g_pff_cgold, B=g_pff_resource", "notes": "two variants: 7620 resource / 7640 kdv (CD)"}
+{"addr": "004d7640", "name": "file_mount_cd_archives", "confidence": "medium", "evidence": "sets archive slots A=g_pff_cgold, B=g_pff_kdv"}
+{"addr": "004d7690", "name": "vid_force_windowed", "confidence": "medium", "evidence": "re-creates video mode with windowed=1 flag when in fullscreen; used before every error MessageBox", "notes": "so dialogs are visible over exclusive fullscreen"}
+{"addr": "004d7740", "name": "sys_get_volume_info", "confidence": "high", "evidence": "thin GetVolumeInformationA wrapper"}
+{"addr": "004d7770", "name": "sys_error_text_box", "confidence": "high", "evidence": "copies string into buffer stopping at NUL/$/< terminators, forces windowed mode, MessageBoxA 'Comanche Gold' then resumes", "notes": "the standard vendor error reporter"}
+{"addr": "004d77c0", "name": "mem_arena_free", "confidence": "medium", "evidence": "frees the big arena pointer DAT_004c2770 via crt_free", "notes": "paired with mem_arena_init"}
+{"addr": "004d77d0", "name": "mem_arena_init", "confidence": "high", "evidence": "allocates 0x1600000 (22MB) arena via crt_malloc into DAT_004c2770, then touches every 4KB page up to 8MB to force commit; returns 1 on failure", "notes": "failure triggers 'Not enough memory to run Comanche Gold' in sysmgr_init"}
+{"addr": "004d7850", "name": "mem_alloc_ex", "confidence": "medium", "evidence": "forwards to crt_malloc after extra args (align 0x20,0,0) are set up by mem_alloc", "notes": "MEMMGR layered on CRT malloc"}
+{"addr": "004d7860", "name": "mem_alloc", "confidence": "high", "evidence": "called throughout vendor code as (size, tag-string) e.g. 'Net Message Buffer', 'PFF STRUCT'; forwards to mem_alloc_ex", "notes": "tag string apparently dropped in decompile but confirmed by call sites"}
+{"addr": "004d7880", "name": "mem_free_ex", "confidence": "medium", "evidence": "forwards to crt_free returning 0"}
+{"addr": "004d7890", "name": "mem_free", "confidence": "high", "evidence": "the free paired with mem_alloc everywhere in vendor code; forwards to mem_free_ex"}
+{"addr": "004d78a0", "name": "sys_report_regs", "confidence": "medium", "evidence": "formats 'eax = %d\\nebx = %d' with live register values, MessageBoxA titled 'Software Report'", "notes": "register-dump exception reporter; eax/ebx captured by caller"}
+{"addr": "004d78f0", "name": "sys_error_box", "confidence": "high", "evidence": "forces windowed, MessageBoxA titled 'Software Error' with param text, resumes", "notes": "fatal vendor error display; called from driver init paths"}
+{"addr": "004d7920", "name": "sys_file_open_dialog", "confidence": "high", "evidence": "builds OPENFILENAMEA (lStructSize 0x4c, flags 0x80004) with '%s (*.%s)' filter, GetOpenFileNameA, returns path buffer DAT_004e74c0 or 0"}
+{"addr": "004d79f0", "name": "mem_dump_info_to_file", "confidence": "high", "evidence": "references 'MemMgr mem_DumpInfoToFile', 'Memory Dump for %s', chunk table header 'Chunk # Pointer Size Address Align Type', 'SYSDUMP.TXT'", "notes": "MEMMGR debug dump; implies chunks carry name/align/type metadata"}
+{"addr": "004d7b60", "name": "mus_init", "confidence": "high", "evidence": "enumerates midiOut devices with midiOutGetDevCapsA, classifies by type strings (SYNTH)/(SQSYNTH)/(PORT)/(MAPPER)/(UNKNOWN), LocalAlloc 0x4c per-channel structs", "notes": "AUDIOMGR music/MIDI subsystem init"}
+{"addr": "004d7e80", "name": "mus_load_song", "confidence": "medium", "evidence": "loads song file via FUN_004d94c0 for channel param_2, stores stream positions, state machine on channel+0x10", "notes": "channel state 4=playing 1=stopped"}
+{"addr": "004d7fa0", "name": "mus_close_current_channel", "confidence": "medium", "evidence": "frees song data, midiOutUnprepareHeader over MIDIHDR list, midiStreamClose for current channel DAT_004e7e68"}
+{"addr": "004d80d0", "name": "mus_close_all_channels", "confidence": "high", "evidence": "iterates 0x40 channels calling per-channel close FUN_004d8100"}
+{"addr": "004d8100", "name": "mus_close_channel", "confidence": "medium", "evidence": "per-channel variant of stream teardown: unprepare headers, midiStreamClose"}
+{"addr": "004d8200", "name": "mus_play", "confidence": "medium", "evidence": "opens stream if needed then midiStreamRestart; sets state 4 (or 5 if paused), records start tick DAT_004e8590"}
+{"addr": "004d82f0", "name": "mus_queue_song", "confidence": "low", "evidence": "frees queue linked list when high bit of param_2 set, otherwise delegates to mus_play_now", "notes": "queue management; exact semantics unverified"}
+{"addr": "004d8400", "name": "mus_play_next_queued", "confidence": "medium", "evidence": "pops queue head DAT_004e7e7c, frees node, loads song fields and starts playback"}
+{"addr": "004d8480", "name": "mus_play_now", "confidence": "medium", "evidence": "stops current, flushes queue, loads song param and plays immediately"}
+{"addr": "004d8500", "name": "mus_stop", "confidence": "medium", "evidence": "sets channel state 6, stops midi stream, clears playing flags"}
+{"addr": "004d8610", "name": "mus_pause", "confidence": "high", "evidence": "midiStreamPause with state 5 when playing"}
+{"addr": "004d8680", "name": "mus_resume", "confidence": "high", "evidence": "midiStreamRestart when paused, restores state 4"}
+{"addr": "004d8710", "name": "mus_set_volume", "confidence": "medium", "evidence": "clamps param 0..0xffff, fills MIXERCONTROLDETAILS and mixerSetControlDetails on mixer handle", "notes": "paired variant 004d87c0 likely different channel/control"}
+{"addr": "004d87c0", "name": "mus_set_volume_b", "confidence": "low", "evidence": "near-duplicate of 004d8710 with same mixer control logic", "notes": "possibly left/right channel or different control id"}
+{"addr": "004d8870", "name": "mus_register_song", "confidence": "low", "evidence": "strlen name, GlobalAlloc, copies fields into new node linked at DAT_004e7e98", "notes": "song table insertion"}
+{"addr": "004d8950", "name": "mus_unregister_song", "confidence": "medium", "evidence": "doubly-linked-list unlink from DAT_004e7e98/7e9c and free"}
+{"addr": "004d89e0", "name": "mus_free_all_songs", "confidence": "high", "evidence": "loops freeing song list head DAT_004e7e98"}
+{"addr": "004d8a00", "name": "mus_open_stream", "confidence": "medium", "evidence": "midiStreamOpen/MIDIHDR prepare logic, searches registered songs matching DAT_004e4440", "notes": "large; exact structure unverified"}
+{"addr": "004d8fa0", "name": "mixer_init", "confidence": "medium", "evidence": "mixerGetDevCapsA/mixerOpen then enumerates MIXERLINE controls to find volume control id", "notes": "one-time mixer setup"}
+{"addr": "004d9280", "name": "mixer_shutdown", "confidence": "high", "evidence": "mixerClose and zeroing of mixer globals"}
+{"addr": "004d94c0", "name": "mus_load_file", "confidence": "medium", "evidence": "file_raw_loader_ex whole-file load, LocalAlloc 0xc0 song struct, lstrcpyA name, GlobalAlloc buffer for data"}
+{"addr": "004d95f0", "name": "mus_free_file", "confidence": "high", "evidence": "GlobalUnlock+GlobalFree song data at +0x80 then LocalFree struct"}
+{"addr": "004d9630", "name": "mus_get_song_info", "confidence": "low", "evidence": "copies 4 dwords from song struct offsets 0x90-0x9c into out params", "notes": "probably length/time/division fields"}
+{"addr": "004d9660", "name": "midi_encode_events", "confidence": "low", "evidence": "bit-index table 1,2,4,...0x100; byte-shuffling event write with running-status logic", "notes": "MIDI event transcoder for streaming"}
+{"addr": "004d9920", "name": "midi_write_event", "confidence": "low", "evidence": "writes event header+data into stream buffer with delta encoding and XOR masking against song fields 0xb4/0xb8", "notes": "unverified; possible obfuscation or just varlen packing"}
+{"addr": "004d9a00", "name": "midi_stream_reset", "confidence": "low", "evidence": "fills 0x1e4-dword table with 0xffffffff then reinitializes channel state", "notes": "per-channel note/state tracking reset"}
+{"addr": "004d9ca0", "name": "mus_get_buffer_size", "confidence": "low", "evidence": "returns constant 0x5ad8", "notes": "probably max event buffer size"}
+{"addr": "004d9cb0", "name": "midi_parse_file", "confidence": "high", "evidence": "checks big-endian magic 0x6468544d = 'MThd' at start of loaded data, byte-swaps header fields", "notes": "standard MIDI file parser"}
+{"addr": "004da080", "name": "midi_process_events", "confidence": "low", "evidence": "iterates tracks at param+0xc0 reading varlen delta times via midi_read_varlen, state bits at +0x18", "notes": "the sequencer tick"}
+{"addr": "004da340", "name": "midi_read_varlen", "confidence": "high", "evidence": "classic MIDI variable-length quantity decode: accumulate <<7 | byte&0x7f while high bit set"}
+{"addr": "004da390", "name": "input_init", "confidence": "medium", "evidence": "zeroes input state block at DAT_004e85c0, then hides cursor fully with ShowCursor(0) loop", "notes": "called by sys input init"}
+{"addr": "004da3e0", "name": "cursor_hide", "confidence": "high", "evidence": "ShowCursor(0) loop until count negative; skipped when windowed flag set"}
+{"addr": "004da410", "name": "cursor_show", "confidence": "high", "evidence": "ShowCursor(1) loop until count non-negative"}
+{"addr": "004da430", "name": "input_set_callback", "confidence": "medium", "evidence": "stores param into DAT_004e85e8 which mouse_event_handler invokes"}
+{"addr": "004da440", "name": "input_mouse_event", "confidence": "medium", "evidence": "tracks mouse x/y from packed param, dispatches WM_MOUSEMOVE/button message ids 0x200-0x205 to callback DAT_004e85e8", "notes": "the WndProc mouse feed"}
+{"addr": "004da530", "name": "net_set_mode_flag", "confidence": "low", "evidence": "stores param into DAT_004e7f30 tested in net_open/net_session_config", "notes": "probably selects modem/lan mode"}
+{"addr": "004da540", "name": "net_select_protocol", "confidence": "medium", "evidence": "switches function-pointer table PTR_PTR_004e44cc between PTR_FUN_004e41d8 (param==1) and PTR_FUN_004e40c0, tears down active net first", "notes": "KEY: NETMGR protocol abstraction - DirectPlay vs sockets vtable"}
+{"addr": "004da580", "name": "net_api_00", "confidence": "low", "evidence": "10-param forward through protocol vtable slot +0x0", "notes": "session-add across both protocols (called from both enum callbacks)"}
+{"addr": "004da5d0", "name": "net_api_0c", "confidence": "low", "evidence": "forward through protocol vtable slot +0xc"}
+{"addr": "004da5f0", "name": "net_api_10", "confidence": "low", "evidence": "forward through protocol vtable slot +0x10"}
+{"addr": "004da620", "name": "net_api_18", "confidence": "low", "evidence": "forward through protocol vtable slot +0x18 when net active"}
+{"addr": "004da650", "name": "net_set_join_callback", "confidence": "medium", "evidence": "stores param into DAT_004e7f1c invoked on player-join in net_message_dispatch"}
+{"addr": "004da660", "name": "net_set_leave_callback", "confidence": "medium", "evidence": "stores param into DAT_004e7f20 invoked on player-leave in dispatchers"}
+{"addr": "004da670", "name": "net_api_20", "confidence": "low", "evidence": "forward through protocol vtable slot +0x20"}
+{"addr": "004da690", "name": "net_api_24", "confidence": "low", "evidence": "forward through protocol vtable slot +0x24"}
+{"addr": "004da6b0", "name": "net_api_28", "confidence": "low", "evidence": "forward through protocol vtable slot +0x28"}
+{"addr": "004da720", "name": "net_session_join_by_name", "confidence": "low", "evidence": "wraps 004da730 with extra arg 0", "notes": "unverified"}
+{"addr": "004da730", "name": "net_api_lookup_and_call", "confidence": "low", "evidence": "uses vtable slot+0x10 to find object then vtable slot+0x3c on result", "notes": "unverified"}
+{"addr": "004da770", "name": "net_api_3c", "confidence": "low", "evidence": "forward through protocol vtable slot +0x3c"}
+{"addr": "004da790", "name": "net_api_40", "confidence": "low", "evidence": "forward through protocol vtable slot +0x40"}
+{"addr": "004da7e0", "name": "net_api_48", "confidence": "low", "evidence": "forward through protocol vtable slot +0x48"}
+{"addr": "004da820", "name": "net_send_player_info", "confidence": "low", "evidence": "builds 8-byte message type 0x4001 with player id DAT_004e7ee8, sends via vtable", "notes": "keepalive/ident packet?"}
+{"addr": "004da880", "name": "net_api_60", "confidence": "low", "evidence": "forward through protocol vtable slot +0x60"}
+{"addr": "004da8a0", "name": "net_api_send", "confidence": "low", "evidence": "forward through protocol vtable slot +0x64; used for the 0x4001 message", "notes": "probably the send entry point"}
+{"addr": "004da8c0", "name": "net_api_68", "confidence": "low", "evidence": "forward through protocol vtable slot +0x68"}
+{"addr": "004da8e0", "name": "net_api_6c", "confidence": "low", "evidence": "forward through protocol vtable slot +0x6c"}
+{"addr": "004da5c0", "name": "thunk_net_session_free_all", "confidence": "high", "evidence": "thunk:true in metadata, target FUN_004d3750", "notes": "thunk"}
+{"addr": "004da610", "name": "thunk_net_session_reindex", "confidence": "high", "evidence": "thunk:true, target FUN_004d5880", "notes": "thunk"}
+{"addr": "004da640", "name": "thunk_net_shutdown", "confidence": "high", "evidence": "thunk:true, target FUN_004d3890", "notes": "thunk"}
+{"addr": "004da6d0", "name": "thunk_net_open_session_d", "confidence": "high", "evidence": "thunk:true, target FUN_004d3cb0", "notes": "thunk"}
+{"addr": "004da6e0", "name": "thunk_net_reset_connection", "confidence": "high", "evidence": "thunk:true, target FUN_004d3d80", "notes": "thunk"}
+{"addr": "004da6f0", "name": "thunk_net_session_free_all_2", "confidence": "high", "evidence": "thunk:true, target FUN_004d3750", "notes": "thunk"}
+{"addr": "004da700", "name": "thunk_net_enum_sessions", "confidence": "high", "evidence": "thunk:true, target FUN_004d3e70", "notes": "thunk"}
+{"addr": "004da710", "name": "thunk_net_enum_sessions_ex", "confidence": "high", "evidence": "thunk:true, target FUN_004d3f40", "notes": "thunk"}
+{"addr": "004da7d0", "name": "thunk_net_close", "confidence": "high", "evidence": "thunk:true, target FUN_004d4340", "notes": "thunk"}
+{"addr": "004da810", "name": "thunk_net_player_method24", "confidence": "high", "evidence": "thunk:true, target FUN_004d4430", "notes": "thunk"}
+{"addr": "004da870", "name": "thunk_net_receive", "confidence": "high", "evidence": "thunk:true, target FUN_004d4570", "notes": "thunk"}
+{"addr": "004da9f0", "name": "pff_close", "confidence": "high", "evidence": "closes archive file handle, frees entry table param[0x26] and the 0xb4-byte PFF struct"}
+{"addr": "004daa30", "name": "pff_find_entry", "confidence": "high", "evidence": "iterates entry table (stride 0x20, count at +0x8c) comparing filename at entry+0x10 with stricmp; sets +0xac not-found flag"}
+{"addr": "004daaa0", "name": "pff_exists", "confidence": "high", "evidence": "wraps pff_find_entry returning bool, sets +0xac=0 on found"}
+{"addr": "004dab50", "name": "pff_read_chunk", "confidence": "high", "evidence": "seeks archive file handle then file_read; advances position field param[0x28]"}
+{"addr": "004dab80", "name": "pff_seek", "confidence": "high", "evidence": "SEEK_SET/CUR/END modes computed relative to entry data offset entry+4 and size entry+8", "notes": "positions are entry-relative"}
+{"addr": "004dac10", "name": "pff_load", "confidence": "high", "evidence": "opens entry then reads entry+8 size bytes into buffer param", "notes": "whole-file archive load"}
+{"addr": "004dac70", "name": "pff_filesize", "confidence": "high", "evidence": "opens entry then seeks end returning entry-relative size"}
+{"addr": "004dad10", "name": "netsock_set_rcvbuf", "confidence": "medium", "evidence": "Ordinal_21 (setsockopt) on socket DAT_004e7f40 level 0xffff optname 0x1001", "notes": "WS2_32 ordinal imports; 0x1001=SO_RCVBUF"}
+{"addr": "004dad40", "name": "netsock_get_sockopt", "confidence": "low", "evidence": "Ordinal_7 (getsockopt) optname 0x1002 into 4-byte buffer", "notes": "unverified"}
+{"addr": "004dad80", "name": "netsock_set_sndbuf", "confidence": "medium", "evidence": "setsockopt optname 0x1002 pattern same as rcvbuf setter"}
+{"addr": "004dadb0", "name": "netsock_buffer_init", "confidence": "medium", "evidence": "sets sock buffer sizes to 0x10000, allocates packet buffer DAT_004e80e4 via crt_malloc", "notes": "error codes 0x271e-ish suggest WSA error mapping"}
+{"addr": "004dae20", "name": "netsock_create_socket", "confidence": "medium", "evidence": "Ordinal_23 (socket) family 2 type 2 (AF_INET/SOCK_DGRAM) into DAT_004e7f3c", "notes": "UDP networking"}
+{"addr": "004dae40", "name": "netsock_bind_socket", "confidence": "low", "evidence": "creates socket DAT_004e7f40, fills sockaddr_in structs (family 2) and binds", "notes": "unverified details"}
+{"addr": "004daf70", "name": "netsock_init", "confidence": "medium", "evidence": "Ordinal_115(0x101, &wsaData) = WSAStartup then socket setup and buffer init", "notes": "socket net layer entry"}
+{"addr": "004dafd0", "name": "netsock_resolve_host", "confidence": "low", "evidence": "Ordinal_10 then Ordinal_52 fallback reading hostent+0xc list", "notes": "gethostbyname/inet_addr pattern"}
+{"addr": "004db000", "name": "netsock_send_packet", "confidence": "low", "evidence": "copies data into packet buffer DAT_004e80e4 then socket send call", "notes": "unverified"}
+{"addr": "004db110", "name": "netsock_send_to", "confidence": "low", "evidence": "wraps netsock_send_packet swapping port field in DAT_004e80e0", "notes": "unverified"}
+{"addr": "004db150", "name": "netsock_send_copy", "confidence": "low", "evidence": "memcpy into packet buffer then send, error 0x2738 when oversize", "notes": "unverified"}
+{"addr": "004db1f0", "name": "netsock_send_to_copy", "confidence": "low", "evidence": "port-swapping wrapper over netsock_send_copy"}
+{"addr": "004db230", "name": "netsock_recv", "confidence": "low", "evidence": "Ordinal_17 (recvfrom) on socket into packet buffer, zeroes sender addr on error", "notes": "unverified"}
+{"addr": "004db310", "name": "netsock_shutdown", "confidence": "medium", "evidence": "Ordinal_3 (closesocket) on both sockets, Ordinal_116 (WSACleanup), frees packet buffer"}
+{"addr": "004db360", "name": "netsock_bytes_available", "confidence": "medium", "evidence": "Ordinal_12 (ioctlsocket) with command 0x4004667f = FIONREAD", "notes": "high confidence on ioctl, medium overall"}
+{"addr": "004db390", "name": "sys_set_shutdown_callback", "confidence": "medium", "evidence": "stores param into DAT_004e8570 invoked first in sys_shutdown"}
+{"addr": "004db3a0", "name": "sys_timer_shutdown", "confidence": "high", "evidence": "timeEndPeriod + timeKillEvent when timer active"}
+{"addr": "004db3e0", "name": "sys_shutdown", "confidence": "high", "evidence": "invokes shutdown callback, memory arena free, timer kill, sets shutdown flag DAT_004e856c"}
+{"addr": "004db410", "name": "win_syscommand_filter", "confidence": "medium", "evidence": "switch on WM_SYSCOMMAND command ids 0xf020/0xf040/0xf050/0xf100/0xf130/0xf140 (SC_MINIMIZE etc) gating on flags", "notes": "controls whether minimize/restore are allowed"}
+{"addr": "004dba30", "name": "win_hook_install", "confidence": "medium", "evidence": "swaps DAT_004e857c with param returning previous value", "notes": "used to install/remove update-completion hook"}
+{"addr": "004dbc90", "name": "sys_timer_tick", "confidence": "medium", "evidence": "64-bit tick accumulator DAT_004e8590/85ac advanced by precomputed increment DAT_004e8588/858c; bit-manipulation loop over arrays at 004c23a0/24a0", "notes": "the timeSetEvent callback; 33ms period; DAT_004e8590 is master millisecond clock read by MIDI timing"}
+{"addr": "004dbd20", "name": "sys_timer_init", "confidence": "high", "evidence": "timeGetDevCaps, timeBeginPeriod, timeSetEvent(0x21ms, callback FUN_004dbc90, TIME_PERIODIC); computes fixed-point increment from 33ms period", "notes": "33ms period ~30Hz master tick"}
+{"addr": "004dbde0", "name": "sys_pump_messages", "confidence": "high", "evidence": "PeekMessageA/TranslateMessage/DispatchMessageA loop; when queue empty calls aud_service FUN_004d3180 once per pump", "notes": "central idle pump; this is where audio streaming and yield happen"}
+{"addr": "004dbe60", "name": "sys_input_reset", "confidence": "low", "evidence": "hides cursor, snapshots timeGetTime into DAT_004e8598, sets three input globals 0/0x40/1", "notes": "unverified"}
+{"addr": "004dbea0", "name": "sys_quit", "confidence": "high", "evidence": "sys_shutdown, posts WM_CLOSE (0x10), DestroyWindow, then crt_exit(0)", "notes": "the clean quit path"}
+{"addr": "004dbef0", "name": "sys_set_var_a", "confidence": "low", "evidence": "stores param into DAT_004e8564", "notes": "config setter trio"}
+{"addr": "004dbf00", "name": "sys_set_var_b", "confidence": "low", "evidence": "stores param into DAT_004e8568"}
+{"addr": "004dbf10", "name": "sys_set_var_c", "confidence": "low", "evidence": "stores param into DAT_004e8560"}
+{"addr": "004dc330", "name": "win_set_cursor", "confidence": "high", "evidence": "LoadCursorA by resource id with fallback to IDC_ARROW-ish 0x7f03, SetClassLongA GCL_HCURSOR"}
+{"addr": "004dc4ce", "name": "sys_timer_cleanup_thunk", "confidence": "medium", "evidence": "single call to sys_timer_shutdown", "notes": "probably registered with atexit"}
+{"addr": "004dc4f6", "name": "win_message_loop_tail", "confidence": "low", "evidence": "posts WM_CLOSE then standard GetMessageA/TranslateMessage/DispatchMessageA loop with SEH frame restore at end", "notes": "tail of WinMain or window_create"}
+{"addr": "004dc560", "name": "imp_GetOpenFileNameA", "confidence": "high", "evidence": "named import thunk in metadata", "notes": "import forwarder"}
+{"addr": "004dc566", "name": "imp_DirectDrawCreate", "confidence": "high", "evidence": "named import thunk in metadata", "notes": "import forwarder"}
+{"addr": "004dc56c", "name": "imp_dplay_ordinal_1", "confidence": "high", "evidence": "named import thunk; used by net_lobby_helper", "notes": "DPLAYX ordinal import"}
+{"addr": "004dc572", "name": "imp_DirectPlayCreate", "confidence": "high", "evidence": "named import thunk Ordinal_4; used by net_init as DirectPlayCreate", "notes": "DPLAYX ordinal"}
+{"addr": "004dc578", "name": "imp_DirectSoundCreate", "confidence": "high", "evidence": "named import thunk in metadata"}
+{"addr": "004dc57e", "name": "imp_wsock_ordinal_7", "confidence": "high", "evidence": "named import thunk; used with getsockopt signature", "notes": "WS2_32 ordinal"}
+{"addr": "004dc584", "name": "imp_wsock_ordinal_111", "confidence": "high", "evidence": "named import thunk; used where WSAGetLastError expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc58a", "name": "imp_wsock_ordinal_21", "confidence": "high", "evidence": "named import thunk; used with setsockopt signature", "notes": "WS2_32 ordinal"}
+{"addr": "004dc590", "name": "imp_wsock_ordinal_23", "confidence": "high", "evidence": "named import thunk; used with socket() signature", "notes": "WS2_32 ordinal"}
+{"addr": "004dc596", "name": "imp_wsock_ordinal_115", "confidence": "high", "evidence": "named import thunk; used where WSAStartup expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc59c", "name": "imp_wsock_ordinal_2", "confidence": "high", "evidence": "named import thunk", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5a2", "name": "imp_wsock_ordinal_9", "confidence": "high", "evidence": "named import thunk", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5a8", "name": "imp_wsock_ordinal_12", "confidence": "high", "evidence": "named import thunk; used where ioctlsocket expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5ae", "name": "imp_wsock_ordinal_52", "confidence": "high", "evidence": "named import thunk; used in host resolution path", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5b4", "name": "imp_wsock_ordinal_10", "confidence": "high", "evidence": "named import thunk; used in host resolution path", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5ba", "name": "imp_wsock_ordinal_20", "confidence": "high", "evidence": "named import thunk", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5c0", "name": "imp_wsock_ordinal_17", "confidence": "high", "evidence": "named import thunk; used where recvfrom expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5c6", "name": "imp_wsock_ordinal_116", "confidence": "high", "evidence": "named import thunk; used where WSACleanup expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5cc", "name": "imp_wsock_ordinal_3", "confidence": "high", "evidence": "named import thunk; used where closesocket expected", "notes": "WS2_32 ordinal"}
+{"addr": "004dc5e0", "name": "crt_chdir", "confidence": "high", "evidence": "SetCurrentDirectoryA then GetCurrentDirectoryA and updates '=X:' per-drive environment variables - MSVC6 _chdir exactly"}
+{"addr": "004dc680", "name": "crt_sprintf", "confidence": "high", "evidence": "sets up pseudo-FILE with flag 0x42 (_IOWRT|_IOSTRG) and count 0x7fffffff then calls printf core FUN_004dd5b0; null-terminates", "notes": "MSVC6 sprintf; used by vendor code everywhere as string formatter"}
+{"addr": "004dc6f0", "name": "crt_makepath", "confidence": "high", "evidence": "assembles drive+colon, dir with trailing backslash fixup, fname, ext - MSVC6 _makepath"}
+{"addr": "004dc790", "name": "crt_splitpath", "confidence": "high", "evidence": "splits path into drive (param_1[1]==':' check), dir, fname, ext components - MSVC6 _splitpath"}
+{"addr": "004dc910", "name": "crt_free", "confidence": "high", "evidence": "checks small-block heap ownership via crt_sbh_find_block then crt_sbh_free_block else HeapFree(DAT_004eaa04) - MSVC6 free"}
+{"addr": "004dc960", "name": "crt_malloc", "confidence": "high", "evidence": "wraps crt_malloc_core with new-handler retry loop using DAT_004e8374 - MSVC6 malloc entry", "notes": "also used as MEMMGR backing allocator"}
+{"addr": "004dc980", "name": "crt_malloc_inner", "confidence": "high", "evidence": "size<0xffffffe1 check, zero-size becomes 1, retries through new handler FUN_004dedd0 - MSVC6 _malloc loop"}
+{"addr": "004dc9d0", "name": "crt_malloc_core", "confidence": "high", "evidence": "rounds size to 16, small sizes go to sbh allocator FUN_004dea10, else HeapAlloc(DAT_004eaa04) - MSVC6 allocation split"}
+{"addr": "004dca10", "name": "crt_fclose", "confidence": "high", "evidence": "flag checks 0x40/0x83, flush, close fd, free buffer, clear flags - MSVC6 fclose"}
+{"addr": "004dca90", "name": "crt_vfprintf", "confidence": "high", "evidence": "lock_file/unlock_file bracketing around printf core FUN_004dd5b0 - MSVC6 vfprintf"}
+{"addr": "004dcad0", "name": "crt_fopen", "confidence": "medium", "evidence": "allocates stream via crt_getstream then parses mode in crt_openfile FUN_004df180", "notes": "MSVC6 fopen shape"}
+{"addr": "004dcb00", "name": "crt_fopen_sh", "confidence": "low", "evidence": "calls crt_fopen inner with share mode 0x40", "notes": "possibly fopen with default sharing"}
+{"addr": "004dcb20", "name": "crt_memmove", "confidence": "high", "evidence": "overlap test with backward dword copy when dest>src, alignment fixups - classic MSVC6 memmove"}
+{"addr": "004dce60", "name": "crt_initterm_run", "confidence": "high", "evidence": "calls FUN_004dcf80 over two function-pointer ranges DAT_004e4008-4010 and 004e4000-4004 - MSVC _initterm for C initializers", "notes": "runs atexit-registered termination tables during exit"}
+{"addr": "004dce90", "name": "crt_exit", "confidence": "high", "evidence": "calls doexit with (code,0,0) - MSVC6 exit()"}
+{"addr": "004dceb0", "name": "crt__exit", "confidence": "high", "evidence": "Ghidra-matched 'Visual Studio 1998 Release' _exit; calls doexit with (code,1,0)"}
+{"addr": "004dced0", "name": "crt_doexit", "confidence": "high", "evidence": "walks atexit table backwards calling handlers, TerminateProcess guard on DAT_004e8140, then ExitProcess - MSVC6 doexit"}
+{"addr": "004dcf80", "name": "crt_initterm", "confidence": "high", "evidence": "iterates function pointer range calling each non-null entry - MSVC6 _initterm"}
+{"addr": "004dcfa0", "name": "crt_global_unwind2", "confidence": "high", "evidence": "named __global_unwind2 in binary; MSVC SEH unwinder"}
+{"addr": "004dcfe2", "name": "crt_local_unwind2", "confidence": "high", "evidence": "named __local_unwind2 in binary; MSVC SEH local unwind"}
+{"addr": "004dd076", "name": "crt_seh_capture_context", "confidence": "low", "evidence": "stores eax/ebp into exception context globals DAT_004e4ae4-e4aec", "notes": "part of CRT exception filtering"}
+{"addr": "004dd155", "name": "crt_seh_unwind_helper", "confidence": "low", "evidence": "single call to __local_unwind2 with frame fields +0x18/0x1c", "notes": "unwind callback"}
+{"addr": "004dd170", "name": "crt_entry", "confidence": "high", "evidence": "named 'entry' in binary; WinMainCRTStartup chain - calls WinMain(004dc380)", "notes": "already partially known; confirmed MSVC6 startup"}
+{"addr": "004dd310", "name": "crt_amsg_exit", "confidence": "high", "evidence": "named __amsg_exit in binary; runtime error then fast exit"}
+{"addr": "004dd340", "name": "crt_runtime_error_exit", "confidence": "medium", "evidence": "optionally outputs console error then crt_runtime_error_display(param) then ExitProcess(0xff)", "notes": "fatal CRT error path"}
+{"addr": "004dd370", "name": "crt_errno_lookup", "confidence": "low", "evidence": "searches paired table at DAT_004e4af8 for errno returning associated doserrno; range 0x12-0x25 maps to 0xd", "notes": "errno/doserrno translation"}
+{"addr": "004dd3e0", "name": "crt_ctype_convert_a", "confidence": "low", "evidence": "ctype table bit 0x20 test then index into conversion table DAT_004e8258; MBCS path via LCMapString wrapper for >0xff", "notes": "toupper or tolower - direction unverified; pair with 004e16b0"}
+{"addr": "004dd480", "name": "crt_flsbuf", "confidence": "low", "evidence": "FILE flag tests 0x82/0x40/1 then buffer flush/write logic", "notes": "MSVC6 _flsbuf shape; unverified"}
+{"addr": "004dd5b0", "name": "crt_output", "confidence": "high", "evidence": "huge format-string parser with arg fetching helpers - MSVC6 _output printf engine", "notes": "core of printf/sprintf/fprintf family"}
+{"addr": "004ddf40", "name": "crt_output_putc", "confidence": "medium", "evidence": "decrements count, writes char into stream buffer or flush, tracks error in out-param - _output's character emit helper"}
+{"addr": "004ddf90", "name": "crt_output_pad", "confidence": "low", "evidence": "loop emitting param_1 char param_2 times via crt_output_putc", "notes": "padding writer"}
+{"addr": "004ddfd0", "name": "crt_output_string", "confidence": "medium", "evidence": "loop emitting string chars via crt_output_putc"}
+{"addr": "004de010", "name": "crt_arg_read32", "confidence": "high", "evidence": "fetches 4 bytes advancing va pointer by 4 - printf core vararg fetch"}
+{"addr": "004de030", "name": "crt_arg_read64", "confidence": "high", "evidence": "fetches 8 bytes advancing va pointer by 8"}
+{"addr": "004de050", "name": "crt_arg_read16", "confidence": "medium", "evidence": "reads 2 bytes, advances va pointer by 4 (promoted int slot)"}
+{"addr": "004de070", "name": "crt_mbcs_prev_char", "confidence": "low", "evidence": "MBCS-aware backward step using ctype lead-byte bit 4", "notes": "used by splitpath; _mbsdec equivalent"}
+{"addr": "004de0e0", "name": "crt_setmbcp", "confidence": "medium", "evidence": "large codepage setup function with GetCPInfo-style branching", "notes": "MSVC6 _setmbcp shape"}
+{"addr": "004de2f0", "name": "crt_getcp", "confidence": "medium", "evidence": "special values -2/-3 return GetOEMCP()/GetACP() - MSVC6 __crtGetCP callers pattern", "notes": "unverified exact name"}
+{"addr": "004de340", "name": "crt_cp_to_lcid", "confidence": "medium", "evidence": "small switch mapping codepages 0x3a4/0x3a8/0x3b5/0x3b6 to LCIDs 0x411/0x804/0x412/0x404 (CJK)", "notes": "matches MSVC cptolid table entries"}
+{"addr": "004de3a0", "name": "crt_ctype_reset", "confidence": "medium", "evidence": "zeroes ctype table DAT_004e8150 (0x101 bytes) and resets MBCS globals", "notes": "C locale ctype init"}
+{"addr": "004de3e0", "name": "crt_ctype_init", "confidence": "medium", "evidence": "GetCPInfo then builds ctype classification tables in 256-entry buffers", "notes": "locale ctype setup"}
+{"addr": "004de5c0", "name": "crt_cp_reset_acp", "confidence": "low", "evidence": "calls crt_setmbcp(-3) i.e. reset to ACP"}
+{"addr": "004de5d0", "name": "crt_mbsncpy", "confidence": "medium", "evidence": "MBCS-aware strncpy: uses _strncpy when no MBCS codepage else per-byte loop checking lead bytes"}
+{"addr": "004de670", "name": "crt_heap_init", "confidence": "high", "evidence": "HeapCreate(1,0x1000,0) into DAT_004eaa04, then small-block heap init, HeapDestroy on failure - MSVC6 __heap_init"}
+{"addr": "004de6b0", "name": "crt_sbh_init", "confidence": "high", "evidence": "VirtualAlloc 0x400000 (4MB) reserved region plus 0x2020-byte header, first-in-list PTR_LOOP_004e4d68 - MSVC6 small-block heap creation"}
+{"addr": "004de820", "name": "crt_sbh_destroy", "confidence": "medium", "evidence": "VirtualFree(0x8000=MEM_RELEASE) region, unlinks heap node, HeapFree"}
+{"addr": "004de880", "name": "crt_sbh_decommit_pages", "confidence": "medium", "evidence": "scans page bitmaps for fully-free (0xf0) pages and VirtualFree MEM_DECOMMIT 0x1000 chunks", "notes": "MSVC6 __sbh_trim behavior"}
+{"addr": "004de950", "name": "crt_sbh_find_block", "confidence": "high", "evidence": "walks small-heap list checking pointer range, validates 16-byte alignment and page offset - MSVC6 __sbh_find_block"}
+{"addr": "004de9b0", "name": "crt_sbh_free_block", "confidence": "high", "evidence": "updates page allocation bitmap, frees block, triggers decommit scan after 0x20 pages - MSVC6 __sbh_free_block"}
+{"addr": "004dea10", "name": "crt_sbh_alloc_block", "confidence": "high", "evidence": "bit-scan over page allocation bitmaps in 0x1000-page chunks - MSVC6 __sbh_alloc_block", "notes": "small-block heap allocator core"}
+{"addr": "004dec50", "name": "crt_buf_append", "confidence": "low", "evidence": "copies bytes into struct with ptr/count fields clamping at end", "notes": "possibly sprintf string-buffer commit helper"}
+{"addr": "004dedd0", "name": "crt_callnewh", "confidence": "high", "evidence": "calls new-handler DAT_004e8378 if installed returning bool - MSVC6 _callnewh"}
+{"addr": "004dedf0", "name": "crt_close", "confidence": "high", "evidence": "fd validation against DAT_004eaa00 table limit, (fd&0x1f)*8 entry indexing, fd flag bit 1 check, CloseHandle - MSVC6 _close"}
+{"addr": "004deed0", "name": "crt_freebuf", "confidence": "high", "evidence": "frees FILE buffer when flags 0x83 and 0x8 both set, clears fields - MSVC6 _freebuf"}
+{"addr": "004def60", "name": "crt_flush", "confidence": "high", "evidence": "writes pending buffer via crt_write FUN_004e0210, resets ptr/count, updates flags - MSVC6 _flush"}
+{"addr": "004df060", "name": "crt_lock_file", "confidence": "medium", "evidence": "fd check then stdin/stdout index-specific locking - MSVC6 _lock_file shape"}
+{"addr": "004df120", "name": "crt_unlock_file", "confidence": "medium", "evidence": "mirror unlock with flush-when-flagged logic"}
+{"addr": "004df180", "name": "crt_openfile", "confidence": "medium", "evidence": "parses mode string first char 'a'/'r'/(w) into flags 0x109 etc - MSVC6 _openfile mode parsing"}
+{"addr": "004df350", "name": "crt_getstream", "confidence": "medium", "evidence": "scans stream table DAT_004e98d4 up to DAT_004ea8e0, crt_malloc 0x20 bytes for free slot - MSVC6 _getstream"}
+{"addr": "004df570", "name": "crt_isctype4", "confidence": "low", "evidence": "wrapper crt_isctype_core(x,0,4)", "notes": "tests ctype bit 4"}
+{"addr": "004df590", "name": "crt_isctype_core", "confidence": "medium", "evidence": "tests ctype table bits with MBCS second-table fallback - MSVC isctype helper"}
+{"addr": "004df5d0", "name": "crt_build_environ", "confidence": "low", "evidence": "iterates environment strings copying into allocated table", "notes": "unverified"}
+{"addr": "004df6c0", "name": "crt_setargv", "confidence": "high", "evidence": "GetModuleFileNameA then tokenizes command line into malloc'd argv - MSVC6 _setargv"}
+{"addr": "004df760", "name": "crt_parse_cmdline", "confidence": "high", "evidence": "quote-aware whitespace tokenizer counting args and copying - MSVC6 parse_cmdline"}
+{"addr": "004df970", "name": "crt_dup_environ_mb", "confidence": "low", "evidence": "MultiByteToWideChar/WideCharToMultiByte heavy environment block copying", "notes": "unverified; possibly wenv conversion"}
+{"addr": "004dfad0", "name": "crt_ioinit", "confidence": "high", "evidence": "allocates 0x100 fd table, inherits std handles from STARTUPINFOA, __amsg_exit(0x1b) on alloc failure - MSVC6 _ioinit"}
+{"addr": "004dfcd0", "name": "crt_exit_runterm", "confidence": "low", "evidence": "emits runtime errors 0xfc/0xff bracketing termination callback DAT_004e849c", "notes": "process-exit CRT teardown"}
+{"addr": "004dfd10", "name": "crt_runtime_error_display", "confidence": "high", "evidence": "references 'Runtime Error!\\n\\nProgram: ', '<program name unknown>', 'Microsoft Visual C++ Runtime Library', R6009 text; GetModuleFileName+write or MessageBox", "notes": "MSVC6 _NMSG_WRITE/runtime error box"}
+{"addr": "004dfef0", "name": "crt_lcmapstring", "confidence": "medium", "evidence": "probes LCMapStringW vs LCMapStringA availability caching result in DAT_004e84a4 then wide conversion - MSVC6 unicode-availability shim"}
+{"addr": "004e0120", "name": "crt_strnlen", "confidence": "medium", "evidence": "scans for NUL up to param_2 returning length or param_2 - strnlen shape"}
+{"addr": "004e0150", "name": "crt_lseek", "confidence": "high", "evidence": "fd table validation, handle fetch via crt_get_osfhandle, SetFilePointer - MSVC6 _lseek"}
+{"addr": "004e0210", "name": "crt_write", "confidence": "high", "evidence": "fd validation then 1028-byte translation buffer writing - MSVC6 _write with CRLF expansion"}
+{"addr": "004e0430", "name": "crt_alloc_stream_buffer", "confidence": "medium", "evidence": "crt_malloc 0x1000 for FILE buffer else falls back to unbuffered char-at-a-time mode flag 4 - MSVC6 stream buffer assignment"}
+{"addr": "004e0490", "name": "crt_fd_isdev", "confidence": "low", "evidence": "returns fd flags byte bit 0x40", "notes": "device/terminal test used by locking"}
+{"addr": "004e05a0", "name": "crt_wctomb", "confidence": "medium", "evidence": "wide char to multibyte with direct cast when <0x100 in C locale - MSVC6 wctomb shape"}
+{"addr": "004e0620", "name": "crt_aulldiv", "confidence": "high", "evidence": "64-bit unsigned division by repeated subtraction/shift - MSVC compiler runtime _aulldiv"}
+{"addr": "004e0690", "name": "crt_aullrem", "confidence": "high", "evidence": "64-bit unsigned remainder - MSVC compiler runtime _aullrem"}
+{"addr": "004e0710", "name": "crt_getstringtype", "confidence": "medium", "evidence": "probes GetStringTypeW vs GetStringTypeA caching in DAT_004e84d0 - unicode shim"}
+{"addr": "004e0850", "name": "crt_strncpy", "confidence": "high", "evidence": "named _strncpy in binary with library match"}
+{"addr": "004e0950", "name": "crt_lowio_table_grow", "confidence": "low", "evidence": "allocates 0x100-byte tables into fd array DAT_004ea900 slots", "notes": "part of lowio init/growth"}
+{"addr": "004e0a10", "name": "crt_set_osfhnd", "confidence": "medium", "evidence": "stores HANDLE into fd entry, mirrors into SetStdHandle for fds 0/1 - MSVC6 _set_osfhnd"}
+{"addr": "004e0ac0", "name": "crt_free_osfhnd", "confidence": "low", "evidence": "clears fd entry resetting std handle if console app", "notes": "unverified"}
+{"addr": "004e0b60", "name": "crt_get_osfhandle", "confidence": "high", "evidence": "returns HANDLE from fd entry validating flag bit 1, sets doserrno 9 EBADF on error - MSVC6 _get_osfhandle"}
+{"addr": "004e0c10", "name": "crt_open", "confidence": "high", "evidence": "SECURITY_ATTRIBUTES setup, mode/flags bit tests mapping to CreateFileA disposition - MSVC6 _open"}
+{"addr": "004e0fd0", "name": "crt_messagebox_loader", "confidence": "high", "evidence": "LoadLibraryA('user32.dll') + GetProcAddress caching of 'MessageBoxA','GetActiveWindow','GetLastActivePopup' then indirect call - MSVC6 __crtMessageBox"}
+{"addr": "004e1060", "name": "crt_calloc", "confidence": "medium", "evidence": "count*size product with 16-rounding and new-handler retry loop then zero fill - calloc shape", "notes": "zeroing assumed from calloc semantics, multiply confirmed"}
+{"addr": "004e1170", "name": "crt_amsg_exit_2", "confidence": "low", "evidence": "single call __amsg_exit(2)", "notes": "specific CRT init failure exit"}
+{"addr": "004e1180", "name": "crt_read", "confidence": "medium", "evidence": "stack-probed large frame (calls crt_chkstk), fd table validation, 1028-byte translation buffer - MSVC6 _read with CRLF collapse"}
+{"addr": "004e1300", "name": "crt_write_core", "confidence": "low", "evidence": "fd table validation then buffered byte loop with translation flags", "notes": "either read or write core helper; pair ambiguity with 004e0210"}
+{"addr": "004e1560", "name": "crt_setmode", "confidence": "high", "evidence": "fd flags byte manipulation for 0x8000/0x4000 (O_BINARY/O_TEXT), EINVAL 0x16 otherwise - MSVC6 _setmode"}
+{"addr": "004e15e0", "name": "crt_chkstk", "confidence": "high", "evidence": "touches stack pages descending in 0x1000 steps - the classic _chkstk stack probe"}
+{"addr": "004e1610", "name": "imp_RtlUnwind", "confidence": "high", "evidence": "named RtlUnwind import in metadata"}
+{"addr": "004e1620", "name": "crt_strcmpi", "confidence": "high", "evidence": "named __strcmpi in binary; used by pff_find_entry for case-insensitive name compare"}
+{"addr": "004e16b0", "name": "crt_ctype_convert_b", "confidence": "low", "evidence": "converts 0x41-0x5a by +0x20 in C locale else ctype table + LCMapString path", "notes": "toupper/tolower pair with 004dd3e0; this one uppercases->lowercases by ascii math, direction naming unverified"}
+{"addr": "004e17b0", "name": "crt_isctype_mb", "confidence": "low", "evidence": "ctype table lookup via PTR_DAT_004e7148 masked by param_2, MBCS lead-byte path for >0xff", "notes": "_isctype/mbctype family"}
+{"addr": "004d7680", "name": "imp_GetTickCount", "confidence": "high", "evidence": "named GetTickCount thunk in metadata", "notes": "import forwarder"}
+{"addr": "004d86f0", "name": "thunk_mus_pause", "confidence": "high", "evidence": "thunk:true, target FUN_004d8610", "notes": "thunk"}
+{"addr": "004d8700", "name": "thunk_mus_resume", "confidence": "high", "evidence": "thunk:true, target FUN_004d8680", "notes": "thunk"}

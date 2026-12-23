@@ -1,0 +1,326 @@
+//! Host-neutral deterministic mission construction.
+//!
+//! This crate is the single implementation both the interactive client
+//! (the interactive client and the dedicated server) call to build a
+//! mission world: it loads `.MIS`/terrain through an [`AssetSource`],
+//! applies explicit construction [`MissionBuildOptions`], and produces the
+//! deterministic [`cg_core::Sim`] plus the spawn metadata hosts need
+//! (STARTPOS table, player object ids, per-object type/model facts for
+//! render bindings).
+//!
+//! Everything here is presentation-free: no textures, cockpit art, HUD
+//! fonts, audio, windowing, or host configuration. Hosts resolve their own
+//! options (config file, lobby modifiers, CLI flags) and then perform
+//! presentation work on the returned [`MissionBuild`]. `cg-core` never sees
+//! asset IO; all file access stays behind [`AssetSource`] in this crate.
+//!
+//! Equivalence contract: for the same mission stem, player count,
+//! modifiers, and applied input schedule, every host must produce the same
+//! `Sim::digest()` sequence. `docs/specs/modern-multiplayer.md` documents
+//! the contract; the construction-parity tests pin it.
+
+mod player;
+mod spawn;
+mod world;
+
+pub use player::PlayerSpawnOutput;
+pub use spawn::{
+    spawn_mission_objects, type_collision_profile, type_model_vertical_extent,
+    MissionObjectSpawn, MissionStartSlot, MissionStartSlots, SpawnedMissionObjects,
+};
+pub use world::{
+    compile_mission_trigger_rules, compile_radar_objective_seeds, effective_mission_stores,
+    elev_scale, load_mission, load_mission_and_terrain, mission_waypoint_host_position,
+    player_placement_attitude,
+};
+
+use cg_asset::vfs::AssetSource;
+use cg_core::sim::{CollisionProfile, SimModifiers};
+use cg_core::Sim;
+use cg_render::Terrain;
+use std::rc::Rc;
+
+/// Construction-time options mirroring the deterministic inputs mission
+/// setup resolves on each host. These values are fixed before tick 0 and
+/// shared by the parity harness so every host's construction digests agree.
+#[derive(Debug, Clone)]
+pub struct MissionBuildOptions {
+    /// Active player count (1..=10) — the oracle's `DAT_0040eb48` analogue.
+    pub player_count: usize,
+    /// Workspace lane index passed to `init_player_slots`. The server always
+    /// uses 0; `digest()` does not hash lane identity, so this is
+    /// presentation-only on clients.
+    pub local_slot: usize,
+    /// Whether `init_player_slots` runs inside construction. Dedicated
+    /// servers always install lanes — even a one-player lobby steps through
+    /// `step_multiplayer`. Interactive single-player sessions leave this
+    /// false so their ordinary `step` path stays untouched; the multiplayer
+    /// client wrapper installs lanes for its solo-on-a-lobby case instead.
+    pub install_player_lanes: bool,
+    /// Resolved flight tuning (model + assists). The server pins the
+    /// authoritative profile for the epoch; the client resolves config +
+    /// CLI overrides.
+    pub flight_tuning: cg_core::FlightTuning,
+    /// START-locked gameplay tuning profile (`sim.tuning`); `None`
+    /// resolves to stock exactly like the legacy `unwrap_or_default`.
+    pub gameplay_tuning: Option<cg_core::sim::GameplayTuning>,
+    /// START-locked damage/ammo/invulnerability modifiers.
+    pub sim_modifiers: SimModifiers,
+    /// Lobby `ammo_multiplier` applied to mission-header stores.
+    pub ammo_multiplier: f64,
+    /// `modifiers.custom_flags["enhanced_rockets"]` resolved value.
+    pub enhanced_rockets: bool,
+    /// `modifiers.custom_flags["advanced_cannon"]` resolved value.
+    pub advanced_cannon: bool,
+    /// Mission-header stores are the defaults in multiplayer; this stays
+    /// `None` exactly as mission launch passes it.
+    pub preflight_stores: Option<cg_mission::LoadoutStores>,
+    /// `--collisions-off` analogue; authoritative lobbies always run with
+    /// collisions enabled, but the option keeps parity with the client
+    /// builder for equivalence tests.
+    pub collisions_enabled: bool,
+}
+
+impl Default for MissionBuildOptions {
+    fn default() -> Self {
+        MissionBuildOptions {
+            player_count: 1,
+            local_slot: 0,
+            install_player_lanes: true,
+            flight_tuning: cg_core::FlightTuning::oracle(),
+            gameplay_tuning: None,
+            sim_modifiers: SimModifiers::default(),
+            ammo_multiplier: 1.0,
+            enhanced_rockets: false,
+            advanced_cannon: false,
+            preflight_stores: None,
+            collisions_enabled: true,
+        }
+    }
+}
+
+/// The constructed mission world: the deterministic sim plus everything a
+/// host needs to finish presentation setup without re-running construction.
+pub struct MissionBuild {
+    /// The fully constructed simulation: objects, player slots, stores,
+    /// flight/terrain services, triggers, and objective lanes installed.
+    pub sim: Sim,
+    /// Terrain the sim samplers close over; hosts render from the same
+    /// instance the construction probes used.
+    pub terrain: Rc<Terrain>,
+    /// Mission master palette produced by the terrain load.
+    pub palette: Box<[[u8; 3]; 256]>,
+    /// Parsed mission document (`None` on the stem-terrain fallback path).
+    pub mission: Option<cg_mission::Mission>,
+    /// Mission-object spawn records + type table + STARTPOS slots.
+    pub spawns: SpawnedMissionObjects,
+    /// Player object handles in roster/lane order (slot 0 first).
+    pub player_object_ids: Vec<cg_core::ObjectId>,
+    /// Player-model collision profile for remote-player render bindings.
+    pub player_collision: Option<CollisionProfile>,
+    /// Parsed PLAYER.AI type for remote-player plot bindings.
+    pub player_objtype: Option<Rc<cg_mission::ObjectType>>,
+    /// Mission stem the world was built from.
+    pub stem: String,
+}
+
+/// Build the deterministic mission `Sim` and its spawn metadata from an
+/// asset source plus explicit options. This is the single construction
+/// implementation shared by the interactive client and the dedicated
+/// server; see the crate docs for the equivalence contract.
+pub fn build_mission(
+    assets: &mut dyn AssetSource,
+    stem: &str,
+    options: &MissionBuildOptions,
+) -> Result<MissionBuild, String> {
+    let (terrain, palette, mission) =
+        world::load_mission_and_terrain(assets, stem).ok_or_else(|| format!("{stem}: mission/terrain load failed"))?;
+    let scale = world::elev_scale(terrain.scale_bits() as i32);
+    let terrain = Rc::new(terrain);
+
+    let mut sim = Sim::new();
+    // Multiplayer hosts raise the oracle active-player count before POS
+    // loading - the spawn path below reads it to place the extra player
+    // helicopters and the oracle's multiplayer WING branches key off it.
+    sim.active_player_count = options.player_count as u32;
+    // `--collisions-off` analogue: collision damage and object-impact
+    // response are disabled for testing.
+    if !options.collisions_enabled {
+        sim.collisions_enabled = false;
+    }
+    sim.enhanced_rockets = options.enhanced_rockets;
+    sim.advanced_cannon = options.advanced_cannon;
+    sim.tuning = options.gameplay_tuning.clone().unwrap_or_default();
+
+    if let Some(mission) = mission.as_ref() {
+        sim.wind_segments = mission.wind_segments.clone();
+        // Mission-header stores are the defaults. A menu-launched mission
+        // carries the preflight screen's byte lanes forward and overwrites
+        // rockets/Stingers/Hellfires plus Show EFAMS here, before POS/object
+        // initialization (oracle mission-load copy at 00436930).
+        let (rockets, stingers, hellfires, show_efams) =
+            world::effective_mission_stores(&mission.header, options.preflight_stores);
+        // Show EFAMS - EFAMS Hellfires bypass the stores-rail gate and use
+        // the external part-18 attachments.
+        sim.efams = show_efams;
+        sim.mission_efams = show_efams;
+        // Mission-header copilot byte DAT_00436222 - zero enables the
+        // copilot voice reports; nonzero suppresses them.
+        sim.copilot_byte = mission.header.copilot_byte;
+        sim.player_theater = cg_mission::Theater::from_camo(&mission.header.terrain_camo)
+            .unwrap_or(cg_mission::Theater::Green);
+        // Lobby `ammo_multiplier` rescales the mission-table source counts
+        // before the dword/u8 split below, so every peer's runtime cells
+        // truncate exactly like an unmodified loadout.
+        let ammo_scale = |count: i64| -> i64 {
+            (count as f64 * options.ammo_multiplier)
+                .round()
+                .max(0.0) as i64
+        };
+        // The mission table keeps full dword counts for selection and FARP
+        // caps. Player control command 2 copies only cannon as a dword; all
+        // expendable non-cannon runtime cells are one byte truncations.
+        sim.weapon_capacity = cg_core::WeaponStores {
+            cannon: ammo_scale(mission.header.cannon_rounds as i64),
+            rockets: ammo_scale(rockets as i64),
+            stingers: ammo_scale(stingers as i64),
+            hellfires: ammo_scale(hellfires as i64),
+            artillery: ammo_scale(mission.header.artillery as i64),
+            wingmen: mission.header.wingmen as i64,
+            sidewinders: ammo_scale(mission.header.sidewinders as i64),
+        };
+        sim.weapons = cg_core::WeaponStores {
+            cannon: ammo_scale(mission.header.cannon_rounds as i64),
+            rockets: ammo_scale(rockets as i64) as u8 as i64,
+            stingers: ammo_scale(stingers as i64) as u8 as i64,
+            hellfires: ammo_scale(hellfires as i64) as u8 as i64,
+            artillery: ammo_scale(mission.header.artillery as i64) as u8 as i64,
+            wingmen: mission.header.wingmen as i64,
+            sidewinders: ammo_scale(mission.header.sidewinders as i64) as u8 as i64,
+        };
+        // The remaining lobby modifiers live inside the sim: damage scales
+        // and `invulnerable_players` scale hull pulses at the damage bodies,
+        // `infinite_ammo` freezes the store decrements. Identical on every
+        // peer, so digests stay aligned.
+        sim.modifiers = options.sim_modifiers.clone();
+        // The player group's finite-ammo percent scales the mission loadout
+        // once at construction - after the lobby `ammo_multiplier` so both
+        // deterministic factors compose. Byte-semantic lanes saturate at
+        // 255; the cannon dword and the wingman count are untouched by the
+        // byte clamp (wingmen are not ammunition and stay stock).
+        let player_tuning = sim.tuning.player;
+        if !player_tuning.is_stock() {
+            let scale_stores = |stores: &mut cg_core::WeaponStores| {
+                stores.cannon = player_tuning.scale_ammo_store(stores.cannon, false);
+                stores.rockets = player_tuning.scale_ammo_store(stores.rockets, true);
+                stores.stingers = player_tuning.scale_ammo_store(stores.stingers, true);
+                stores.hellfires = player_tuning.scale_ammo_store(stores.hellfires, true);
+                stores.artillery = player_tuning.scale_ammo_store(stores.artillery, true);
+                stores.sidewinders = player_tuning.scale_ammo_store(stores.sidewinders, true);
+            };
+            scale_stores(&mut sim.weapon_capacity);
+            scale_stores(&mut sim.weapons);
+        }
+        // Oracle init `004acd60`: initial selection is the first nonzero
+        // mission-loadout availability dword in cannon→rockets→Stinger→Hellfire
+        // order, even when that dword's low-byte runtime pool truncated to zero.
+        sim.selected_weapon = sim.weapon_capacity.oracle_initial_selection();
+        // Script waypoint coordinates are whole-cell torus values,
+        // converted exactly as the oracle parser does: <<19 into
+        // object-position units (position-units-spec). Trigger distance
+        // operands are object-position units too; every distance
+        // evaluation in the sim compares raw positions in the one shared
+        // unit system.
+        sim.player_waypoints = mission
+            .waypoints
+            .iter()
+            .map(|waypoint| world::mission_waypoint_host_position(waypoint.x, waypoint.y))
+            .collect();
+        sim.npc_waypoints = mission
+            .npc_waypoints
+            .iter()
+            .map(|(letter, points)| {
+                (
+                    *letter,
+                    points
+                        .iter()
+                        .map(|(x, z)| world::mission_waypoint_host_position(*x, *z))
+                        .collect(),
+                )
+            })
+            .collect();
+    }
+
+    // Mission placements load before the player: STARTPOS records are
+    // editor placeholders consumed by the later player spawn, matching the
+    // oracle's two-stage placement flow.
+    let spawns = spawn::spawn_mission_objects(assets, stem, mission.as_ref(), &mut sim, &terrain);
+    let players = player::spawn_player_objects(
+        assets,
+        mission.as_ref(),
+        &mut sim,
+        &terrain,
+        &spawns.startpos,
+        options.player_count,
+        options.local_slot,
+        options.install_player_lanes,
+        scale,
+    );
+
+    let sampler_terrain = terrain.clone();
+    let avoidance_terrain = terrain.clone();
+    let character_terrain = terrain.clone();
+    sim.flight = Some(cg_core::sim::FlightServices {
+        tuning: options.flight_tuning.clone(),
+        sin_table: cg_core::SinTable::new(),
+        // the oracle's bilinear world-unit sampler (flight spec §7) -
+        // nearest-cell sampling is wrong physics on slopes
+        // The flight model's centre/contact probe is the oracle's direct terrain-cell
+        // reader, not the bilinear rendering sampler.
+        terrain_height: Box::new(move |x: i32, z: i32| sampler_terrain.direct_height_world(x, z)),
+        // Terrain character lane: bytes >= 0xf0 are water/unlandable special
+        // cells for land-vs-water explosions and wreck persistence.
+        terrain_character: Some(Box::new(move |x: i32, z: i32| {
+            character_terrain.character_at(x >> 19, z >> 19)
+        })),
+    });
+    sim.terrain_avoidance_height = Some(Box::new(move |x: i32, z: i32| {
+        avoidance_terrain.avoidance_height_world(x, z)
+    }));
+    let contact_terrain = terrain.clone();
+    sim.ground_contact_height = Some(Box::new(move |x: i32, z: i32| {
+        contact_terrain.height_world(x, z)
+    }));
+
+    if let Some(mission) = mission.as_ref() {
+        // trigger_compile_all performs exactly two passes over one continuous
+        // rule ordinal stream: the mission's first trigger section, then the
+        // executable's built-in wingman/alert stream at 00462c1d. Later
+        // IF-led mission sections are unreachable oracle data, not additional
+        // trigger passes.
+        let (rules, mission_rule_count) = world::compile_mission_trigger_rules(mission);
+        // The persistent pre-WIN objective-table compiler state is derived
+        // from mission actions only. Embedded PLAY/SQUAK actions must not
+        // consume those lanes before radar seed construction.
+        let radar_objective_seeds =
+            world::compile_radar_objective_seeds(&rules[..mission_rule_count], &sim);
+        // The seed table is also the initial value of the oracle's mutable
+        // objective lanes. Kill bookkeeping decrements those lanes in cg-core.
+        sim.install_objective_lanes(radar_objective_seeds);
+        if !rules.is_empty() {
+            sim.triggers = Some(cg_mission::TriggerRuntime::new(rules));
+        }
+    }
+
+    Ok(MissionBuild {
+        sim,
+        terrain,
+        palette,
+        mission,
+        spawns,
+        player_object_ids: players.object_ids,
+        player_collision: players.collision,
+        player_objtype: players.objtype,
+        stem: stem.to_string(),
+    })
+}

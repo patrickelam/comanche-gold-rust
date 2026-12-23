@@ -1,0 +1,345 @@
+use super::*;
+
+impl GameApp {
+    pub(crate) fn preflight_stores(&self) -> Option<cg_mission::LoadoutStores> {
+        self.preflight
+            .as_ref()
+            .map(|preflight| preflight.loadout.stores())
+    }
+
+    /// Decode the `.ORD`-named overview-map PCX and nearest-remap it into
+    /// the shared menu palette. The oracle negotiates the artwork palette
+    /// per screen; the shared-cube palette is the host approximation, so a
+    /// missing image or absent file-local palette is simply an unpainted map.
+    /// Negotiation remap table for one preflight artwork file. Registered
+    /// images use the usage-slot remap the oracle rebuilds at commit;
+    /// unregistered images fall back to a fresh nearest-match table.
+    pub(crate) fn preflight_remap_table(
+        &self,
+        name: &str,
+        local_palette: &[[u8; 3]; 256],
+    ) -> [u8; 256] {
+        if let Some(usage) = self
+            .visuals_preflight
+            .palette_usages
+            .iter()
+            .find(|usage| usage.name == name)
+        {
+            return usage.remap;
+        }
+        let mut table = cg_render::palette_remap_table(local_palette, &self.visuals_preflight.palette);
+        table[0] = 0;
+        table
+    }
+
+    pub(crate) fn load_map_art(&mut self, name: &str) -> Option<MapArt> {
+        let asset_bytes = self.assets.extract(name).ok()??;
+        let image = decode_indexed_artwork(&asset_bytes).ok()?.image;
+        let pixels = if let Some(local_palette) = image.palette.as_ref() {
+            let table = self.preflight_remap_table(name, local_palette);
+            cg_render::remap_pixels(&image.pixels, &table)
+        } else {
+            image.pixels.clone()
+        };
+        // The oracle runs every registered preflight image through the
+        // `004528e0` filtered scaler at map-screen init; for the 1024²
+        // overview map the 2-step window produces the 512² pan plane the
+        // viewport blit wraps through.
+        let blend = cg_render::build_palette_blend_table(&self.visuals_preflight.palette);
+        let plane = crate::cockpit_light::scale_normal_filtered(
+            &pixels, image.width, image.height, 512, 512, &blend,
+        );
+        Some(MapArt {
+            width: image.width,
+            height: image.height,
+            pixels,
+            plane: Some(plane),
+        })
+    }
+
+    /// Load one full-screen 640×480-design indexed artwork file at the
+    /// frontend's native 640×480 surface. Like the menu backdrop path this
+    /// accepts both LZP1 and raw PCX containers and remaps into the
+    /// negotiated preflight palette. Artwork already at 640×480 (CC_SCRN5,
+    /// BUTTNS, COM3_LDN) passes through the remap untouched; smaller sources
+    /// scale up with the oracle palette-pair filtered scaler.
+    pub(crate) fn load_fullscreen_art(&mut self, name: &str) -> Option<MapArt> {
+        let asset_bytes = self.assets.extract(name).ok()??;
+        let image = decode_indexed_artwork(&asset_bytes).ok()?.image;
+        let remapped = if let Some(local_palette) = image.palette.as_ref() {
+            let table = self.preflight_remap_table(name, local_palette);
+            cg_render::remap_pixels(&image.pixels, &table)
+        } else {
+            image.pixels.clone()
+        };
+        let blend = cg_render::build_palette_blend_table(&self.visuals_preflight.palette);
+        let pixels = if image.width == 640 && image.height == 480 {
+            remapped
+        } else {
+            crate::cockpit_light::scale_normal_filtered(
+                &remapped,
+                image.width,
+                image.height,
+                640,
+                480,
+                &blend,
+            )
+        };
+        Some(MapArt {
+            width: 640,
+            height: 480,
+            pixels,
+            plane: None,
+        })
+    }
+
+    /// Oracle mission-token activation tail: load the preflight resources
+    /// and enter the briefing → map → loadout → loading screen sequence.
+    /// `return_record` is the script menu ESC on the first briefing page
+    /// falls back to (the prototype tree uses its own parent chain).
+    pub(crate) fn enter_preflight(&mut self, return_record: Option<String>) {
+        let token = self.mission_token.clone();
+        self.enter_preflight_for_token(&token, return_record);
+    }
+
+    pub(crate) fn enter_preflight_for_token(&mut self, token: &str, return_record: Option<String>) {
+        self.preflight = load_preflight(&mut self.assets, token);
+        let ord_record = self
+            .preflight
+            .as_ref()
+            .and_then(|preflight| preflight.ord.clone());
+        let loading_text = load_inf(&mut self.assets, &token)
+            .map(|inf_record| inf_record.loading_text)
+            .unwrap_or_default();
+        // The per-mission overview map joins the preflight palette
+        // negotiation before any artwork remaps into it, mirroring the
+        // oracle's per-screen working-palette build.
+        if let Some(ord_entry) = ord_record.as_ref() {
+            if let Ok(Some(bytes)) = self.assets.extract(&ord_entry.map_image) {
+                if let Ok(art) = decode_indexed_artwork(&bytes) {
+                    self.visuals_preflight
+                        .prepend_palette_source(image_palette_usage(&ord_entry.map_image, &art));
+                }
+            }
+        }
+        let map_art = ord_record
+            .as_ref()
+            .and_then(|ord_entry| self.load_map_art(&ord_entry.map_image.clone()));
+        let screen_art = self.load_fullscreen_art("CC_SCRN5.PCX");
+        // Oracle loadout redraw `004bd65a` blit A copies the negotiated-
+        // remap COM3_LDN rectangle (80,49,476,403) through `00451b0c` -
+        // same-coords, no plane wrap or span masking.
+        let loadout_art = self.load_fullscreen_art("COM3_LDN.PCX");
+        let buttons_art = self.load_fullscreen_art("BUTTNS.PCX");
+        let mut flow = PreflightFlow::new(ord_record.as_ref(), loading_text, map_art);
+        flow.screen_art = screen_art;
+        flow.loadout_art = loadout_art;
+        flow.buttons_art = buttons_art;
+        // The loading page's backdrop is the transition loader's static
+        // CMOFLUF2 splash, already remapped into `visuals_loading`'s palette
+        // by the script-art path. It is not a rendered preview of the
+        // mission world.
+        flow.loading_backdrop = self
+            .visuals_loading
+            .script_art
+            .as_ref()
+            .and_then(|art| art.backdrop.as_ref())
+            .filter(|sprite| sprite.width == 640 && sprite.height == 480)
+            .map(|sprite| sprite.pixels.clone());
+        flow.free_pan = self.menu_map_free_pan;
+        self.preflight_flow = Some(flow);
+        self.preflight_tick_phase = false;
+        self.preflight_pending_events.clear();
+        self.preflight_pending_mouse = cg_shell::MouseState::default();
+        self.pending_launch = None;
+        self.preflight_return = return_record;
+        self.preflight_token = token.to_string();
+        self.preflight_mp_loadout = false;
+        self.screen = MenuScreen::Preflight;
+        self.selected = 0;
+        self.notice = None;
+    }
+
+    /// Feed one input frame to the preflight screen sequence. Returns the
+    /// update_menu contract: (keep_running, launch_mission). The mouse
+    /// state drives the oracle control-record hit rectangles.
+    ///
+    /// The oracle modal loop iterates once per ~33 ms redraw+dispatch pass
+    /// while the shell delivers 60 Hz quanta, so the flow is fed on every
+    /// second quantum - the pan countdown, press latch, and page stepping
+    /// all tick inside that pass and would run 2× fast at the raw quantum
+    /// rate. Input arriving on the skipped quanta is buffered and merged
+    /// into the next iteration in arrival order.
+    pub(crate) fn update_preflight(
+        &mut self,
+        input: &InputState,
+        mouse: &cg_shell::MouseState,
+    ) -> (bool, bool) {
+        self.preflight_tick_phase = !self.preflight_tick_phase;
+        self.preflight_pending_mouse.press_edges |= mouse.press_edges;
+        self.preflight_pending_mouse.release_edges |= mouse.release_edges;
+        self.preflight_pending_mouse.wheel.0 += mouse.wheel.0;
+        self.preflight_pending_mouse.wheel.1 += mouse.wheel.1;
+        if !self.preflight_tick_phase {
+            self.preflight_pending_events
+                .extend(input.events.iter().copied());
+            return (true, false);
+        }
+        let mut events = std::mem::take(&mut self.preflight_pending_events);
+        events.extend(input.events.iter().copied());
+        let mut merged_input = input.clone();
+        merged_input.events = events;
+        // Briefing paging answers PgUp/PgDn (the «/» records), but pad menu
+        // navigation - D-pad and stick alike - arrives as arrow-key edges.
+        // Rewrite the vertical arrows into the paging keys on this page so
+        // the pad scrolls the briefing text; the arrows have no other
+        // briefing control, so keyboard arrows gain the same paging.
+        if matches!(
+            self.preflight_flow.as_ref().map(|flow| flow.page),
+            Some(crate::preflight_screens::PreflightPage::Briefing)
+        ) {
+            for event in merged_input.events.iter_mut() {
+                if *event == Key::ArrowUp {
+                    *event = Key::PageUp;
+                } else if *event == Key::ArrowDown {
+                    *event = Key::PageDown;
+                }
+            }
+        }
+        // Analog-stick map pan: the oracle predates gamepads, so held stick
+        // deflection expresses the same arrow keys the map edge strips
+        // answer - one nudge per modal tick while deflected, scrolling
+        // smoothly, then the usual recenter glide on release. Scoped to
+        // the map page so stick-Y's menu edge cannot double-fire paging.
+        if matches!(
+            self.preflight_flow.as_ref().map(|flow| flow.page),
+            Some(crate::preflight_screens::PreflightPage::Map)
+        ) {
+            match input::menu_stick_pan_dir(&input.gamepad, &self.gamepad_settings) {
+                (dx, 0) if dx > 0 => merged_input.events.push(Key::ArrowRight),
+                (dx, 0) if dx < 0 => merged_input.events.push(Key::ArrowLeft),
+                (0, dy) if dy > 0 => merged_input.events.push(Key::ArrowUp),
+                (0, dy) if dy < 0 => merged_input.events.push(Key::ArrowDown),
+                _ => {}
+            }
+        }
+        let mut merged_mouse = *mouse;
+        merged_mouse.press_edges |= self.preflight_pending_mouse.press_edges;
+        merged_mouse.release_edges |= self.preflight_pending_mouse.release_edges;
+        // pending_mouse already absorbed this quantum's wheel above.
+        merged_mouse.wheel = self.preflight_pending_mouse.wheel;
+        self.preflight_pending_mouse = cg_shell::MouseState::default();
+        let outcome = {
+            // Disjoint field borrows: the flow mutates loadout while
+            // reading the immutable record tables for pan/pick/selection.
+            let (jim, loadout) = match self.preflight.as_mut() {
+                Some(preflight) => (preflight.jim.as_ref(), Some(&mut preflight.loadout)),
+                None => (None, None),
+            };
+            match self.preflight_flow.as_mut() {
+                Some(flow) => flow.update(loadout, jim, &merged_input, &merged_mouse),
+                None => {
+                    if input::action_edge(&merged_input, &self.keybinds, MENU_ACCEPT) {
+                        PreflightOutcome::Launch
+                    } else if input::action_edge(&merged_input, &self.keybinds, MENU_BACK) {
+                        PreflightOutcome::ExitPreflight
+                    } else {
+                        PreflightOutcome::None
+                    }
+                }
+            }
+        };
+        // Build the launch session underneath the static loading splash so
+        // the countdown does not pay the construction cost on its final tick.
+        if outcome == PreflightOutcome::None
+            && !self.preflight_mp_loadout
+            && self.pending_launch.is_none()
+            && self
+                .preflight_flow
+                .as_ref()
+                .is_some_and(|flow| flow.page == crate::preflight_screens::PreflightPage::Loading)
+        {
+            self.build_pending_launch();
+        }
+        match outcome {
+            PreflightOutcome::Launch => {
+                self.preflight_pending_events.clear();
+                if self.preflight_mp_loadout {
+                    self.exit_mp_loadout_preflight(true);
+                    (true, false)
+                } else {
+                    (true, true)
+                }
+            }
+            PreflightOutcome::ExitPreflight => {
+                self.preflight_pending_events.clear();
+                self.pending_launch = None;
+                if self.preflight_mp_loadout {
+                    self.exit_mp_loadout_preflight(false);
+                } else {
+                    self.back();
+                }
+                (true, false)
+            }
+            PreflightOutcome::None => (true, false),
+        }
+    }
+
+    /// Build the mission session when the preflight flow reaches the
+    /// loading page. The oracle's transition loader has already installed
+    /// the static CMOFLUF2 splash before mission data reads begin, so no
+    /// world-preview session is needed here.
+    pub(crate) fn build_pending_launch(&mut self) {
+        let (width, height) = mission_resolution(None);
+        let token = self.preflight_token.clone();
+        let stores = self.preflight_stores();
+        let (mut session, palette) = build_mission_session_sized_with_loadout(
+            &mut self.assets,
+            &token,
+            width,
+            height,
+            stores,
+        );
+        session.renderer_mode = configured_renderer();
+        session.apply_preference_block(&self.save_files.prefs);
+        // Oracle `|$@` debrief title expansion: the selected career pilot.
+        session.pilot_name = self
+            .save_files
+            .career
+            .pilot_name(self.save_files.career.selected_pilot as usize);
+        self.pending_launch = Some((session, palette));
+    }
+
+    pub(crate) fn draw_preflight(&self, out: &mut [u8]) {
+        out.fill(0);
+        let Some(flow) = self.preflight_flow.as_ref() else {
+            fill_rect(out, 640, 480, 0, 0, 640, 480, 6);
+            draw_centered(out, 640, 480, "PREFLIGHT DATA UNAVAILABLE", 232, 1, 1);
+            return;
+        };
+        let loadout = self.preflight.as_ref().map(|preflight| &preflight.loadout);
+        let ord = self
+            .preflight
+            .as_ref()
+            .and_then(|preflight| preflight.ord.as_ref());
+        let jim = self
+            .preflight
+            .as_ref()
+            .and_then(|preflight| preflight.jim.as_ref());
+        let visuals = if flow.page == crate::preflight_screens::PreflightPage::Loading {
+            &self.visuals_loading
+        } else {
+            &self.visuals_preflight
+        };
+        flow.render(
+            loadout,
+            ord,
+            jim,
+            &self.preflight_token,
+            out,
+            &visuals.chrome,
+            &self.menu_fonts,
+            &visuals.text_ramps,
+        );
+    }
+}

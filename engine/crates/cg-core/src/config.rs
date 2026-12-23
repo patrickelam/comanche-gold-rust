@@ -1,0 +1,727 @@
+//! Configuration loading - tuning and keybinds as data, never compiled-in
+//! constants. Per the architecture's configurable-difficulty principle:
+//! balance values live in loadable documents; the defaults are the
+//! original game's values.
+//!
+//! Format is deliberately trivial: `key = value` lines, `#` comments,
+//! sections as `[section]`. No external dependencies - the format is ours,
+//! small, and exact. Menu editors use the same document model through the
+//! preserving `update_text` transform rather than a parallel settings store.
+
+use std::collections::HashMap;
+
+/// A parsed config document: section → key → value string.
+pub struct Config {
+    values: HashMap<String, HashMap<String, String>>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Config {
+        let mut values: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = match raw.find('#') {
+                Some(i) => &raw[..i],
+                None => raw,
+            }
+            .trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+            if let Some(eq) = line.find('=') {
+                let key = line[..eq].trim().to_string();
+                let val = line[eq + 1..].trim().to_string();
+                values
+                    .entry(section.clone())
+                    .or_default()
+                    .insert(key, val);
+            }
+        }
+        Config { values }
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.values.get(section)?.get(key).map(|s| s.as_str())
+    }
+
+    /// Integer value with default - tuning lookups never fail hard;
+    /// missing keys fall back to compiled-in ORACLE defaults, which are
+    /// the documented original-game values.
+    pub fn int_or(&self, section: &str, key: &str, default: i32) -> i32 {
+        self.get(section, key)
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(default)
+    }
+
+    /// Boolean value with default - true/yes/1/on count as true.
+    pub fn bool_or(&self, section: &str, key: &str, default: bool) -> bool {
+        match self.get(section, key) {
+            Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"),
+            None => default,
+        }
+    }
+
+    pub fn get_or<'a>(&'a self, section: &str, key: &str, default: &'a str) -> &'a str {
+        self.get(section, key).unwrap_or(default)
+    }
+}
+
+/// Apply `section/key = value` edits to config text while preserving all
+/// unrelated lines, ordering, comments, and section structure. Existing keys
+/// are edited in place, keeping inline comments and the whitespace before
+/// them. Missing keys are appended to the end of their existing section when
+/// possible; missing sections are appended to the document. Every duplicate
+/// occurrence of a key is rewritten to the same value, because
+/// `Config::parse` otherwise lets the last duplicate win over the edit.
+///
+/// This is deliberately a pure text transform: host code owns file IO and
+/// cg-core remains a deterministic parser/serializer model.
+pub fn update_text(text: &str, edits: &[(&str, &str, &str)]) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut replaced = vec![false; edits.len()];
+    let mut rewritten = String::with_capacity(text.len() + 128);
+    let mut section = String::new();
+
+    for raw in text.split_inclusive('\n') {
+        let (body, ending) = if let Some(body) = raw.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = raw.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (raw, "")
+        };
+        let code_end = body.find('#').unwrap_or(body.len());
+        let code = body[..code_end].trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            section = code[1..code.len() - 1].trim().to_string();
+            rewritten.push_str(raw);
+            continue;
+        }
+        let mut edited_line = false;
+        if let Some(eq) = body[..code_end].find('=') {
+            let key = body[..eq].trim();
+            for (index, (edit_section, edit_key, value)) in edits.iter().enumerate() {
+                if *edit_section != section || *edit_key != key {
+                    continue;
+                }
+                let mut prefix_end = eq + 1;
+                while prefix_end < code_end && body.as_bytes()[prefix_end].is_ascii_whitespace() {
+                    prefix_end += 1;
+                }
+                let mut suffix_start = code_end;
+                while suffix_start > prefix_end && body.as_bytes()[suffix_start - 1].is_ascii_whitespace() {
+                    suffix_start -= 1;
+                }
+                rewritten.push_str(&body[..prefix_end]);
+                rewritten.push_str(value);
+                rewritten.push_str(&body[suffix_start..]);
+                rewritten.push_str(ending);
+                replaced[index] = true;
+                edited_line = true;
+                break;
+            }
+        }
+        if !edited_line {
+            rewritten.push_str(raw);
+        }
+    }
+
+    fn flush_section(
+        out: &mut String,
+        section: &str,
+        edits: &[(&str, &str, &str)],
+        replaced: &mut [bool],
+        newline: &str,
+    ) {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        for (index, (edit_section, key, value)) in edits.iter().enumerate() {
+            if !replaced[index] && *edit_section == section {
+                out.push_str(key);
+                out.push_str(" = ");
+                out.push_str(value);
+                out.push_str(newline);
+                replaced[index] = true;
+            }
+        }
+    }
+
+    // Insert missing keys into their existing sections. Scanning the already
+    // rewritten text keeps replacements stable and preserves every unrelated
+    // byte; insertion happens immediately before the next section header.
+    let mut final_text = String::with_capacity(rewritten.len() + 256);
+    // The unsectioned prefix is the parser's empty-string root section. It
+    // exists conceptually even when the document starts with a header.
+    let mut current_section: Option<String> = Some(String::new());
+    let mut seen_sections = std::collections::HashSet::new();
+    seen_sections.insert(String::new());
+    for raw in rewritten.split_inclusive('\n') {
+        let body = raw.trim_end_matches(|ch| ch == '\r' || ch == '\n');
+        let code_end = body.find('#').unwrap_or(body.len());
+        let code = body[..code_end].trim();
+        let is_section = code.starts_with('[') && code.ends_with(']');
+        if is_section {
+            if let Some(previous) = current_section.as_deref() {
+                flush_section(&mut final_text, previous, edits, &mut replaced, newline);
+            }
+            let name = code[1..code.len() - 1].trim().to_string();
+            seen_sections.insert(name.clone());
+            current_section = Some(name);
+        }
+        final_text.push_str(raw);
+    }
+    if let Some(previous) = current_section.as_deref() {
+        flush_section(&mut final_text, previous, edits, &mut replaced, newline);
+    } else {
+        flush_section(&mut final_text, "", edits, &mut replaced, newline);
+    }
+
+    // Sections absent from the original document are appended in edit order.
+    for (index, (section, key, value)) in edits.iter().enumerate() {
+        if replaced[index] {
+            continue;
+        }
+        if !final_text.is_empty() && !final_text.ends_with('\n') {
+            final_text.push_str(newline);
+        }
+        if !seen_sections.contains(*section) {
+            if !final_text.is_empty() {
+                final_text.push_str(newline);
+            }
+            final_text.push('[');
+            final_text.push_str(section);
+            final_text.push(']');
+            final_text.push_str(newline);
+            seen_sections.insert((*section).to_string());
+        }
+        final_text.push_str(key);
+        final_text.push_str(" = ");
+        final_text.push_str(value);
+        final_text.push_str(newline);
+        replaced[index] = true;
+    }
+    final_text
+}
+
+/// Easy/Advanced flight-model selector - the oracle menu variable `I`
+/// (`DAT_00412634`). Both modes run the same caseD physics integrator;
+/// the selector changes input-layer processing, damping response, and
+/// whether pilot assists are forced on or optional. Spec:
+/// `docs/specs/flight-controls-spec.md` §9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightModel {
+    /// Menu value 0: stronger damping response, byte6 assist bits
+    /// 0x20/0x40 forced on, overtorque collective cap unconditional.
+    Easy,
+    /// Menu value 1: gentler damping response (control byte 7 bit 0x08),
+    /// assists strictly optional per the configuration bits.
+    Advanced,
+}
+
+impl FlightModel {
+    pub fn parse(text: &str) -> Option<FlightModel> {
+        match text.to_ascii_lowercase().as_str() {
+            "easy" | "0" => Some(FlightModel::Easy),
+            "advanced" | "1" => Some(FlightModel::Advanced),
+            _ => None,
+        }
+    }
+}
+
+/// The five configurable pilot-assist bits - the oracle's configuration
+/// byte `DAT_0041263c` / menu variable `Q`. These are INPUT-layer
+/// processing options, not physics switches: they reshape the control
+/// bytes before the shared caseD integrator consumes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PilotAssists {
+    /// Q.0 / bit 0x01: control[2] = clamp(control[2] + control[0], ±0x7f).
+    pub fantail_mix_cyclic: bool,
+    /// Q.1 / bit 0x02: cyclic bytes scaled to 3/8 unless Right Shift
+    /// momentarily reverses the state.
+    pub limit_cyclic_range: bool,
+    /// Q.3 / bit 0x08: cap collective at 0xcc when stress >= 0x190.
+    /// In Easy mode the cap applies unconditionally regardless of this bit.
+    pub limit_collective_overtorque: bool,
+    /// Q.4 / bit 0x10: centred-stick horizontal damping assist (byte6 0x40).
+    pub hover_hold: bool,
+    /// Q.5 / bit 0x20: collective commands target altitude (byte6 0x20).
+    pub vertical_stabilizer: bool,
+}
+
+impl PilotAssists {
+    /// The oracle `EASY` menu token executes `or byte [cfg], 0x3b` -
+    /// exactly these five bits together.
+    pub const EASY_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5);
+
+    pub fn bits(&self) -> u32 {
+        (self.fantail_mix_cyclic as u32)
+            | (self.limit_cyclic_range as u32) << 1
+            | (self.limit_collective_overtorque as u32) << 3
+            | (self.hover_hold as u32) << 4
+            | (self.vertical_stabilizer as u32) << 5
+    }
+
+    pub fn from_bits(bits: u32) -> PilotAssists {
+        PilotAssists {
+            fantail_mix_cyclic: bits & 1 != 0,
+            limit_cyclic_range: bits & (1 << 1) != 0,
+            limit_collective_overtorque: bits & (1 << 3) != 0,
+            hover_hold: bits & (1 << 4) != 0,
+            vertical_stabilizer: bits & (1 << 5) != 0,
+        }
+    }
+
+    /// Oracle defaults: every assist off except the Vertical Stabilizer,
+    /// matching the long-standing shipped tuning default.
+    pub fn oracle() -> PilotAssists {
+        PilotAssists {
+            fantail_mix_cyclic: false,
+            limit_cyclic_range: false,
+            limit_collective_overtorque: false,
+            hover_hold: false,
+            vertical_stabilizer: true,
+        }
+    }
+
+    pub fn from_config(config: Option<&Config>) -> PilotAssists {
+        let mut a = Self::oracle();
+        if let Some(c) = config {
+            a.fantail_mix_cyclic =
+                c.bool_or("assist", "fantail_mix_cyclic", a.fantail_mix_cyclic);
+            a.limit_cyclic_range =
+                c.bool_or("assist", "limit_cyclic_range", a.limit_cyclic_range);
+            a.limit_collective_overtorque = c.bool_or(
+                "assist",
+                "limit_collective_overtorque",
+                a.limit_collective_overtorque,
+            );
+            // Legacy [flight] keys are honoured as fallbacks so existing
+            // config files keep their meaning.
+            a.hover_hold = c.bool_or(
+                "assist",
+                "hover_hold",
+                c.bool_or("flight", "hover_hold", a.hover_hold),
+            );
+            a.vertical_stabilizer = c.bool_or(
+                "assist",
+                "vertical_stabilizer",
+                c.bool_or("flight", "vertical_stabilizer", a.vertical_stabilizer),
+            );
+        }
+        a
+    }
+}
+
+/// Flight tuning - the oracle's control-unit magnitudes as DATA. Defaults
+/// are the decoded original values (flight-model-spec §4/§5); the config
+/// file can override every one. Units are documented per field.
+#[derive(Debug, Clone, Copy)]
+pub struct FlightTuning {
+    /// Collective magnitude at full input, thrust units per tick (oracle
+    /// 0x1800).
+    pub collective_full: i32,
+    /// Cyclic magnitude at full input (oracle 0x300 key / 0x1800 stick).
+    pub cyclic_full: i32,
+    /// Attitude integration rate per control unit (oracle 0x80000).
+    pub attitude_rate: i32,
+    /// Roll absolute scaling (oracle 0x200000).
+    pub roll_scale: i32,
+    /// Gravity constant - thrust units per tick subtracted from vertical
+    /// velocity. Zero until the oracle value is decoded (spec §10.5);
+    /// the config can supply a value, and the decode will pin the default.
+    pub gravity: i32,
+    /// Easy/Advanced selector - oracle menu variable `I`. Its static
+    /// default in the oracle is zero (Easy).
+    pub flight_model: FlightModel,
+    /// The five configurable input-layer assist bits - oracle menu
+    /// variable `Q`. Easy mode forces the byte6 stabilizer bits on top
+    /// of these; see helicopter_dynamics::process_controls.
+    pub assists: PilotAssists,
+}
+
+impl FlightTuning {
+    /// Oracle defaults - the original game's values exactly as decoded.
+    pub fn oracle() -> Self {
+        FlightTuning {
+            collective_full: 6_144,
+            cyclic_full: 768,
+            attitude_rate: 1 << 19,
+            roll_scale: 1 << 21,
+            gravity: 0,
+            flight_model: FlightModel::Easy,
+            assists: PilotAssists::oracle(),
+        }
+    }
+
+    pub fn from_config(config: Option<&Config>) -> Self {
+        let mut t = Self::oracle();
+        if let Some(c) = config {
+            t.collective_full = c.int_or("flight", "collective_full", t.collective_full);
+            t.cyclic_full = c.int_or("flight", "cyclic_full", t.cyclic_full);
+            t.attitude_rate = c.int_or("flight", "attitude_rate", t.attitude_rate);
+            t.roll_scale = c.int_or("flight", "roll_scale", t.roll_scale);
+            t.gravity = c.int_or("flight", "gravity", t.gravity);
+            if let Some(model) = c.get("flight", "flight_model").and_then(FlightModel::parse) {
+                t.flight_model = model;
+            }
+            t.assists = PilotAssists::from_config(config);
+        }
+        t
+    }
+}
+
+/// One configurable input action. `default` and `oracle` are comma-separated
+/// binding lists. A binding is either a key name (`Down`, `A`, `F1`) or a
+/// chord (`Alt+E`, `Ctrl+F1`); the input crate owns translation to host key
+/// codes so cg-core remains presentation-independent.
+#[derive(Debug, Clone, Copy)]
+pub struct KeybindSpec {
+    pub action: &'static str,
+    pub section: &'static str,
+    pub default: &'static str,
+    pub oracle: &'static str,
+}
+
+pub const CYCLIC_FORWARD: &str = "cyclic_forward";
+pub const CYCLIC_AFT: &str = "cyclic_aft";
+pub const CYCLIC_LEFT: &str = "cyclic_left";
+pub const CYCLIC_RIGHT: &str = "cyclic_right";
+pub const PEDAL_LEFT: &str = "pedal_left";
+pub const PEDAL_RIGHT: &str = "pedal_right";
+pub const CYCLIC_LIMIT_OVERRIDE: &str = "cyclic_limit_override";
+pub const FIRE: &str = "fire";
+pub const TARGET_CYCLE: &str = "target_cycle";
+pub const TARGET_BREAK: &str = "target_break";
+pub const MENU_UP: &str = "menu_up";
+pub const MENU_DOWN: &str = "menu_down";
+pub const MENU_LEFT: &str = "menu_left";
+pub const MENU_RIGHT: &str = "menu_right";
+pub const MENU_ACCEPT: &str = "menu_accept";
+pub const MENU_BACK: &str = "menu_back";
+pub const MISSION_EXIT: &str = "mission_exit";
+pub const MISSION_END: &str = "mission_end";
+pub const DEBRIEF_RESTART: &str = "debrief_restart";
+pub const DEBRIEF_EXIT: &str = "debrief_exit";
+pub const DEBRIEF_PLAYBACK: &str = "debrief_playback";
+pub const MP_RESPAWN: &str = "mp_respawn";
+pub const TEAM_MATE_ORDERS: &str = "team_mate_orders";
+pub const CHAT_CHEAT: &str = "chat_cheat";
+pub const SIM_PAUSE: &str = "sim_pause";
+pub const ALTITUDE_LOCK_ENTRY: &str = "altitude_lock_entry";
+pub const MENU_DECREMENT: &str = "menu_decrement";
+pub const MENU_INCREMENT: &str = "menu_increment";
+
+/// Every bindable input action in the game. The shipped config contains one
+/// explicitly labeled entry for each row; missing entries fall back to these
+/// oracle-derived defaults. Keeping the table as data is also the regression
+/// audit: input dispatch is not allowed to invent additional physical-key
+/// paths outside these actions.
+pub const KEYBIND_SPECS: &[KeybindSpec] = &[
+    // Cyclic - the oracle's arrows/numpad layout, including diagonal keys
+    // feeding both axes.
+    KeybindSpec { action: CYCLIC_FORWARD, section: "cyclic", default: "Up,Numpad8,Numpad9,Numpad7", oracle: "Up,Numpad8,Numpad9,Numpad7" },
+    KeybindSpec { action: CYCLIC_AFT, section: "cyclic", default: "Down,Numpad2,Numpad3,Numpad1", oracle: "Down,Numpad2,Numpad3,Numpad1" },
+    KeybindSpec { action: CYCLIC_LEFT, section: "cyclic", default: "Left,Numpad4,Numpad7,Numpad1", oracle: "Left,Numpad4,Numpad7,Numpad1" },
+    KeybindSpec { action: CYCLIC_RIGHT, section: "cyclic", default: "Right,Numpad6,Numpad9,Numpad3", oracle: "Right,Numpad6,Numpad9,Numpad3" },
+    KeybindSpec { action: CYCLIC_LIMIT_OVERRIDE, section: "cyclic", default: "RightShift", oracle: "RightShift" },
+
+    // Fantail pedals - positive is S/nose-right in the oracle control byte.
+    KeybindSpec { action: PEDAL_LEFT, section: "pedals", default: "A,Numpad0", oracle: "A,Numpad0" },
+    KeybindSpec { action: PEDAL_RIGHT, section: "pedals", default: "S,NumpadDecimal", oracle: "S,NumpadDecimal" },
+
+    // Persistent collective detents plus the momentary endpoint overrides.
+    KeybindSpec { action: "collective_preset_0", section: "collective", default: "Backquote,NumLock", oracle: "Backquote,NumLock" },
+    KeybindSpec { action: "collective_preset_10", section: "collective", default: "1", oracle: "1" },
+    KeybindSpec { action: "collective_preset_20", section: "collective", default: "2", oracle: "2" },
+    KeybindSpec { action: "collective_preset_30", section: "collective", default: "3", oracle: "3" },
+    KeybindSpec { action: "collective_preset_40", section: "collective", default: "4", oracle: "4" },
+    KeybindSpec { action: "collective_preset_50", section: "collective", default: "5", oracle: "5" },
+    KeybindSpec { action: "collective_normal_detent", section: "collective", default: "NumpadMultiply", oracle: "NumpadMultiply" },
+    KeybindSpec { action: "collective_preset_60", section: "collective", default: "6", oracle: "6" },
+    KeybindSpec { action: "collective_preset_70", section: "collective", default: "7", oracle: "7" },
+    KeybindSpec { action: "collective_preset_80", section: "collective", default: "8", oracle: "8" },
+    KeybindSpec { action: "collective_preset_90", section: "collective", default: "9", oracle: "9" },
+    KeybindSpec { action: "collective_preset_100", section: "collective", default: "0,NumpadDivide", oracle: "0,NumpadDivide" },
+    KeybindSpec { action: "collective_momentary_up", section: "collective", default: "Equal,NumpadAdd", oracle: "Equal,NumpadAdd" },
+    KeybindSpec { action: "collective_momentary_down", section: "collective", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
+
+    // Flight-system and actuator keys. The rotor, gear, and bay actions are
+    // edge-triggered actuator pulses; the airframe owns their travel state.
+    KeybindSpec { action: "landing_gear", section: "flight-system", default: "G", oracle: "G" },
+    KeybindSpec { action: "bay_doors", section: "flight-system", default: "F,Backslash", oracle: "F,Backslash" },
+    KeybindSpec { action: "rotor_engine", section: "flight-system", default: "Alt+E", oracle: "Alt+E" },
+    KeybindSpec { action: "hover_hold_toggle", section: "flight-system", default: "J", oracle: "J" },
+    KeybindSpec { action: "altitude_lock_set", section: "flight-system", default: "K", oracle: "K" },
+    KeybindSpec { action: "altitude_lock_toggle", section: "flight-system", default: "L", oracle: "L" },
+    KeybindSpec { action: ALTITUDE_LOCK_ENTRY, section: "flight-system", default: "Alt+K,Alt+L", oracle: "Alt+K,Alt+L" },
+
+    // Weapons.
+    KeybindSpec { action: FIRE, section: "weapons", default: "Space,Numpad5", oracle: "Space,Numpad5" },
+    KeybindSpec { action: "select_cannon", section: "weapons", default: "Z", oracle: "Z" },
+    KeybindSpec { action: "select_rockets", section: "weapons", default: "X", oracle: "X" },
+    KeybindSpec { action: "select_stingers", section: "weapons", default: "C", oracle: "C" },
+    KeybindSpec { action: "select_hellfires", section: "weapons", default: "V", oracle: "V" },
+    KeybindSpec { action: "select_artillery", section: "weapons", default: "B", oracle: "B" },
+    KeybindSpec { action: "select_wingman", section: "weapons", default: "N", oracle: "N" },
+    KeybindSpec { action: "weapon_cycle_previous", section: "weapons", default: "BracketLeft", oracle: "BracketLeft" },
+    KeybindSpec { action: "weapon_cycle_next", section: "weapons", default: "BracketRight", oracle: "BracketRight" },
+
+    // Targeting and navigation.
+    KeybindSpec { action: TARGET_CYCLE, section: "targeting", default: "Enter,CapsLock", oracle: "Enter,CapsLock" },
+    KeybindSpec { action: TARGET_BREAK, section: "targeting", default: "Backspace", oracle: "Backspace" },
+    KeybindSpec { action: "target_hold", section: "targeting", default: "Tab", oracle: "Tab" },
+    KeybindSpec { action: "target_memory_mode", section: "targeting", default: "Ctrl+Tab,Alt+Tab", oracle: "Ctrl+Tab,Alt+Tab" },
+    KeybindSpec { action: "target_mode_toggle", section: "targeting", default: "Q", oracle: "Q" },
+    KeybindSpec { action: "waypoint_cycle", section: "targeting", default: "W", oracle: "W" },
+    KeybindSpec { action: "target_memory_heading", section: "targeting", default: "O", oracle: "O" },
+    KeybindSpec { action: "target_memory_priority", section: "targeting", default: "P", oracle: "P" },
+    KeybindSpec { action: "object_view_cycle", section: "targeting", default: "U", oracle: "U" },
+
+    // Camera table row 0x00..0x0b - the oracle's unmodified F-key row.
+    KeybindSpec { action: "camera_mode_0", section: "camera", default: "F1", oracle: "F1" },
+    KeybindSpec { action: "camera_mode_1", section: "camera", default: "F2", oracle: "F2" },
+    KeybindSpec { action: "camera_mode_2", section: "camera", default: "F3", oracle: "F3" },
+    KeybindSpec { action: "camera_mode_3", section: "camera", default: "F4", oracle: "F4" },
+    KeybindSpec { action: "camera_mode_4", section: "camera", default: "F5", oracle: "F5" },
+    KeybindSpec { action: "camera_mode_5", section: "camera", default: "F6", oracle: "F6" },
+    KeybindSpec { action: "camera_mode_6", section: "camera", default: "F7", oracle: "F7" },
+    KeybindSpec { action: "camera_mode_7", section: "camera", default: "F8", oracle: "F8" },
+    KeybindSpec { action: "camera_mode_8", section: "camera", default: "F9", oracle: "F9" },
+    KeybindSpec { action: "camera_mode_9", section: "camera", default: "F10", oracle: "F10" },
+    KeybindSpec { action: "camera_mode_10", section: "camera", default: "F11", oracle: "F11" },
+    KeybindSpec { action: "camera_mode_11", section: "camera", default: "F12", oracle: "F12" },
+    // Camera table row 0x0c..0x17 - the oracle's Alt/Ctrl-modified row.
+    KeybindSpec { action: "camera_mode_12", section: "camera", default: "Alt+F1,Ctrl+F1", oracle: "Alt+F1,Ctrl+F1" },
+    KeybindSpec { action: "camera_mode_13", section: "camera", default: "Alt+F2,Ctrl+F2", oracle: "Alt+F2,Ctrl+F2" },
+    KeybindSpec { action: "camera_mode_14", section: "camera", default: "Alt+F3,Ctrl+F3", oracle: "Alt+F3,Ctrl+F3" },
+    KeybindSpec { action: "camera_mode_15", section: "camera", default: "Alt+F4,Ctrl+F4", oracle: "Alt+F4,Ctrl+F4" },
+    KeybindSpec { action: "camera_mode_16", section: "camera", default: "Alt+F5,Ctrl+F5", oracle: "Alt+F5,Ctrl+F5" },
+    KeybindSpec { action: "camera_mode_17", section: "camera", default: "Alt+F6,Ctrl+F6", oracle: "Alt+F6,Ctrl+F6" },
+    KeybindSpec { action: "camera_mode_18", section: "camera", default: "Alt+F7,Ctrl+F7", oracle: "Alt+F7,Ctrl+F7" },
+    KeybindSpec { action: "camera_mode_19", section: "camera", default: "Alt+F8,Ctrl+F8", oracle: "Alt+F8,Ctrl+F8" },
+    KeybindSpec { action: "camera_mode_20", section: "camera", default: "Alt+F9,Ctrl+F9", oracle: "Alt+F9,Ctrl+F9" },
+    KeybindSpec { action: "camera_mode_21", section: "camera", default: "Alt+F10,Ctrl+F10", oracle: "Alt+F10,Ctrl+F10" },
+    KeybindSpec { action: "camera_mode_22", section: "camera", default: "Alt+F11,Ctrl+F11", oracle: "Alt+F11,Ctrl+F11" },
+    KeybindSpec { action: "camera_mode_23", section: "camera", default: "Alt+F12,Ctrl+F12", oracle: "Alt+F12,Ctrl+F12" },
+
+    // Freelook and zoom.
+    KeybindSpec { action: "freelook_left", section: "freelook", default: "Home", oracle: "Home" },
+    KeybindSpec { action: "freelook_right", section: "freelook", default: "End", oracle: "End" },
+    KeybindSpec { action: "freelook_pitch_down", section: "freelook", default: "Delete", oracle: "Delete" },
+    KeybindSpec { action: "freelook_pitch_up", section: "freelook", default: "PageDown", oracle: "PageDown" },
+    KeybindSpec { action: "freelook_recenter", section: "freelook", default: "Insert,PageUp", oracle: "Insert,PageUp" },
+    KeybindSpec { action: "optical_zoom_in", section: "zoom", default: "Semicolon", oracle: "Semicolon" },
+    KeybindSpec { action: "optical_zoom_out", section: "zoom", default: "Quote", oracle: "Quote" },
+    KeybindSpec { action: "zoom_fine", section: "zoom", default: "RightShift", oracle: "RightShift" },
+    KeybindSpec { action: "mfd_zoom_in", section: "zoom", default: "Period", oracle: "Period" },
+    KeybindSpec { action: "mfd_zoom_out", section: "zoom", default: "Comma", oracle: "Comma" },
+
+    // HUD, map, and help.
+    KeybindSpec { action: "hud_detail", section: "hud", default: "D", oracle: "D" },
+    KeybindSpec { action: "hud_color", section: "hud", default: "H", oracle: "H" },
+    KeybindSpec { action: "map_detail", section: "hud", default: "I", oracle: "I" },
+    KeybindSpec { action: "help_overlay", section: "hud", default: "Slash", oracle: "Slash" },
+
+    // In-flight team-mate orders modal. The oracle M-scan handler opens the
+    // `>MATE` FONTMGR record; the digit keys are captured inside that modal
+    // and are not separately bindable actions.
+    KeybindSpec { action: TEAM_MATE_ORDERS, section: "team-mate", default: "M", oracle: "M" },
+
+    // Menu shell and mission exit.
+    KeybindSpec { action: MENU_UP, section: "menu", default: "Up", oracle: "Up" },
+    KeybindSpec { action: MENU_DOWN, section: "menu", default: "Down", oracle: "Down" },
+    KeybindSpec { action: MENU_LEFT, section: "menu", default: "Left", oracle: "Left" },
+    KeybindSpec { action: MENU_RIGHT, section: "menu", default: "Right", oracle: "Right" },
+    KeybindSpec { action: MENU_ACCEPT, section: "menu", default: "Enter", oracle: "Enter" },
+    KeybindSpec { action: MENU_BACK, section: "menu", default: "Escape", oracle: "Escape" },
+    // BAR0 options rows: oracle decrement/increment keys for cyclic values.
+    KeybindSpec { action: MENU_DECREMENT, section: "menu", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
+    KeybindSpec { action: MENU_INCREMENT, section: "menu", default: "Equal,NumpadAdd", oracle: "Equal,NumpadAdd" },
+    KeybindSpec { action: MISSION_EXIT, section: "menu", default: "Escape", oracle: "Escape" },
+    // Oracle pause key ( Pause / NumLock-adjacent hardware key).
+    KeybindSpec { action: SIM_PAUSE, section: "menu", default: "Pause", oracle: "Pause" },
+    // Oracle chat/cheat line key.
+    KeybindSpec { action: CHAT_CHEAT, section: "menu", default: "R", oracle: "R" },
+    // Oracle end-of-mission keys. Unmodified scan 0x12 (E) injects pending
+    // command 0x0f only while a win/lose latch is nonzero. In the resulting
+    // debrief the digit row is scanned by physical scancode: digit 1 restarts,
+    // digit 2 emits exit command 0x0e, and digit 3 enters playback.
+    KeybindSpec { action: MISSION_END, section: "menu", default: "E", oracle: "E" },
+    KeybindSpec { action: DEBRIEF_RESTART, section: "menu", default: "1", oracle: "1" },
+    KeybindSpec { action: DEBRIEF_EXIT, section: "menu", default: "2", oracle: "2" },
+    KeybindSpec { action: DEBRIEF_PLAYBACK, section: "menu", default: "3", oracle: "3" },
+    // Multiplayer-only respawn request under the `manual_respawn` death
+    // policy - packed as control command 0x04 on the dead lane's record.
+    KeybindSpec { action: MP_RESPAWN, section: "menu", default: "T", oracle: "T" },
+];
+
+fn parse_binding_list(value: &str) -> Vec<String> {
+    if matches!(value.trim().to_ascii_lowercase().as_str(), "" | "none" | "unbound") {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Complete input binding table plus user axis-inversion preferences. Every
+/// gameplay, camera, HUD, weapon, targeting, collective, and menu input is
+/// represented here; runtime dispatch must consume actions from this table
+/// rather than hard-coded physical keys.
+#[derive(Debug, Clone)]
+pub struct Keybinds {
+    bindings: HashMap<String, Vec<String>>,
+    /// Reverse longitudinal cyclic after the semantic input is formed and
+    /// before conversion into oracle control bytes. Oracle default false: Up
+    /// is forward/nose-down and Down is aft/nose-up.
+    pub invert_pitch: bool,
+    /// Reverse lateral cyclic. Oracle default false.
+    pub invert_roll: bool,
+    /// Reverse pedal direction. Oracle default false: A is nose-left and S
+    /// is nose-right.
+    pub invert_yaw: bool,
+}
+
+impl Keybinds {
+    pub fn defaults() -> Self {
+        let bindings = KEYBIND_SPECS
+            .iter()
+            .map(|spec| (spec.action.to_string(), parse_binding_list(spec.default)))
+            .collect();
+        Keybinds {
+            bindings,
+            invert_pitch: false,
+            invert_roll: false,
+            invert_yaw: false,
+        }
+    }
+
+    pub fn from_config(config: Option<&Config>) -> Self {
+        let mut k = Self::defaults();
+        if let Some(c) = config {
+            for spec in KEYBIND_SPECS {
+                if let Some(value) = c.get(spec.section, spec.action) {
+                    k.bindings
+                        .insert(spec.action.to_string(), parse_binding_list(value));
+                }
+            }
+            k.invert_pitch = c.bool_or("axes", "invert_pitch", k.invert_pitch);
+            k.invert_roll = c.bool_or("axes", "invert_roll", k.invert_roll);
+            k.invert_yaw = c.bool_or("axes", "invert_yaw", k.invert_yaw);
+        }
+        k
+    }
+
+    pub fn keys(&self, action: &str) -> &[String] {
+        self.bindings.get(action).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Canonical comma-separated binding text for config serialization.
+    pub fn binding_text(&self, action: &str) -> String {
+        let keys = self.keys(action);
+        if keys.is_empty() {
+            "unbound".to_string()
+        } else {
+            keys.join(",")
+        }
+    }
+
+    pub fn spec(action: &str) -> Option<&'static KeybindSpec> {
+        KEYBIND_SPECS.iter().find(|spec| spec.action == action)
+    }
+
+    pub fn set_keys(&mut self, action: &str, keys: &[&str]) {
+        self.bindings.insert(
+            action.to_string(),
+            keys.iter().map(|key| (*key).to_string()).collect(),
+        );
+    }
+
+    pub fn action_names() -> impl Iterator<Item = &'static str> {
+        KEYBIND_SPECS.iter().map(|spec| spec.action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sections_and_comments() {
+        let c = Config::parse("[flight]\ngravity = 512 # per tick\n\n[keys]\nforward = KeyI\n");
+        assert_eq!(c.int_or("flight", "gravity", 0), 512);
+        assert_eq!(c.get_or("keys", "forward", "KeyW"), "KeyI");
+    }
+
+    #[test]
+    fn missing_keys_fall_back_to_oracle_defaults() {
+        let t = FlightTuning::from_config(None);
+        assert_eq!(t.collective_full, 0x1800);
+        let partial = Config::parse("[flight]\ngravity = 100\n");
+        let t2 = FlightTuning::from_config(Some(&partial));
+        assert_eq!(t2.gravity, 100);
+        assert_eq!(t2.collective_full, 0x1800, "unlisted keys keep oracle default");
+    }
+
+    #[test]
+    fn update_text_rewrites_values_without_losing_comments_or_unknown_lines() {
+        let source = "# heading\n[video]\nresolution = 1280x800       # internal size\ncustom = keep\n\n[axes]\ninvert_pitch = false\n";
+        let edited = update_text(
+            source,
+            &[
+                ("video", "resolution", "1900x1200"),
+                ("axes", "invert_pitch", "true"),
+                ("axes", "invert_roll", "true"),
+            ],
+        );
+        assert!(edited.contains("# heading"));
+        assert!(edited.contains("resolution = 1900x1200       # internal size"));
+        assert!(edited.contains("custom = keep"));
+        assert!(edited.contains("invert_pitch = true"));
+        assert!(edited.contains("invert_roll = true"));
+        let parsed = Config::parse(&edited);
+        assert_eq!(parsed.get("video", "resolution"), Some("1900x1200"));
+        assert_eq!(parsed.get("axes", "invert_roll"), Some("true"));
+    }
+
+    #[test]
+    fn update_text_rewrites_every_duplicate_so_the_parser_cannot_revive_a_stale_value() {
+        let edited = update_text(
+            "[axes]\ninvert_pitch = false\ninvert_pitch = false # user override\n",
+            &[("axes", "invert_pitch", "true")],
+        );
+        assert!(edited.contains("invert_pitch = true\n"));
+        assert!(edited.contains("invert_pitch = true # user override"));
+        assert_eq!(Config::parse(&edited).get("axes", "invert_pitch"), Some("true"));
+    }
+
+    #[test]
+    fn update_text_inserts_missing_root_keys_without_inventing_an_empty_section_header() {
+        let edited = update_text("rooted = keep\n[video]\nresolution = 640x480\n", &[("", "root_new", "1")]);
+        assert!(edited.contains("rooted = keep\nroot_new = 1\n[video]"));
+        assert!(!edited.contains("[]"));
+        assert_eq!(Config::parse(&edited).get("", "root_new"), Some("1"));
+    }
+
+    #[test]
+    fn update_text_separates_insertions_from_a_final_line_without_newline() {
+        let edited = update_text("[video]\nresolution = 640x480", &[("video", "gamma", "2")]);
+        assert!(edited.contains("resolution = 640x480\ngamma = 2\n"));
+        assert_eq!(Config::parse(&edited).get("video", "gamma"), Some("2"));
+    }
+
+    #[test]
+    fn update_text_appends_missing_sections() {
+        let edited = update_text("[video]\nresolution = 640x480\n", &[("axes", "invert_yaw", "true")]);
+        assert!(edited.contains("[video]\nresolution = 640x480\n"));
+        assert!(edited.contains("[axes]\ninvert_yaw = true\n"));
+    }
+}

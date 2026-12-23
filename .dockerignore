@@ -1,0 +1,60 @@
+# Docker builds use the repository root as their context because cg-server
+# path-depends on engine crates. Keep copyrighted data, machine-local state,
+# secrets, and regenerable output out of the context entirely — even though
+# the Dockerfile only copies selected source directories.
+
+# VCS and agent/machine-local configuration
+.git
+.gitea
+.devin
+.claude
+.vscode
+
+# Reverse-engineering workspaces and copyrighted game material
+maintainer
+game
+goldens
+analysis
+server/assets
+**/WC3.exe
+**/WC3.EXE
+**/wc3.exe
+**/RESOURCE.RES
+**/*.pff
+**/*.PFF
+**/*.kdv
+**/*.KDV
+**/*.sf2
+**/*.SF2
+**/*.dls
+**/*.DLS
+**/*.wav
+**/*.WAV
+**/*.pcx
+**/*.PCX
+**/*.3do
+**/*.3DO
+
+# Generated/build output
+build
+target*
+**/target
+**/node_modules
+server/web/dist
+work
+tooling
+
+# Python/OS noise
+**/__pycache__
+**/*.pyc
+.DS_Store
+nul
+NUL
+
+# Local secrets and user-specific runtime configuration
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.local.json
+engine/comanche.cfg

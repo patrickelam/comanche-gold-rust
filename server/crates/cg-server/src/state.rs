@@ -104,7 +104,8 @@ impl AppState {
                 let catalog = vault.build_catalog();
                 *self.vault.lock().unwrap() = Some(vault);
                 *self.catalog.lock().unwrap() = catalog;
-                *self.asset_dir.lock().unwrap() = Some(dir);
+                *self.asset_dir.lock().unwrap() = Some(dir.clone());
+                self.lobbies.set_asset_dir(dir);
             }
         }
     }

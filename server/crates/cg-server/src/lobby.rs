@@ -232,8 +232,11 @@ pub struct Lobby {
     /// order alone cannot prove which occupant of a lane is current.
     lifecycle_seq: AtomicU64,
     /// Directory containing the retail archives the epoch's `Vfs`
-    /// mounts (same resolution the asset vault uses).
-    asset_dir: std::path::PathBuf,
+    /// mounts (same resolution the asset vault uses). Shared with the
+    /// manager so an asset upload after startup reaches lobbies that
+    /// already exist; an empty path means authoritative lobbies cannot
+    /// build a sim and fail at START.
+    asset_dir: Arc<RwLock<std::path::PathBuf>>,
     /// Epoch construction/execution implementation inherited from the manager.
     epoch_spawner: Arc<EpochSpawner>,
     /// Weak self-reference so `start` can hand the epoch bridge task an
@@ -1228,7 +1231,7 @@ impl Lobby {
             self.advanced_cannon(),
         );
         let config = EpochAssetConfig {
-            asset_dir: self.asset_dir.clone(),
+            asset_dir: self.asset_dir.read().unwrap().clone(),
             mission_bytes: self.mission_bytes.lock().unwrap().clone(),
             mission_ref: self.mission_ref(),
             epoch,
@@ -1699,10 +1702,11 @@ pub struct LobbyManager {
     /// player is gone or the address no longer matches.
     udp_bindings: Mutex<HashMap<SocketAddr, (u32, u8)>>,
     /// Directory containing the retail archives (`Cgold.pff` etc.) that
-    /// authoritative epochs mount into their private `Vfs`. Copied onto
-    /// each lobby at creation; empty path means authoritative lobbies
-    /// cannot build a sim and fail at START.
-    asset_dir: RwLock<std::path::PathBuf>,
+    /// authoritative epochs mount into their private `Vfs`. Shared with
+    /// every lobby so `set_asset_dir` updates existing lobbies too;
+    /// empty path means authoritative lobbies cannot build a sim and
+    /// fail at START.
+    asset_dir: Arc<RwLock<std::path::PathBuf>>,
     /// Epoch construction/execution implementation copied onto each lobby.
     epoch_spawner: Arc<EpochSpawner>,
 }
@@ -1723,14 +1727,16 @@ impl LobbyManager {
             events,
             udp: Arc::new(RwLock::new(None)),
             udp_bindings: Mutex::new(HashMap::new()),
-            asset_dir: RwLock::new(std::path::PathBuf::new()),
+            asset_dir: Arc::new(RwLock::new(std::path::PathBuf::new())),
             epoch_spawner,
         })
     }
 
     /// Install the retail-asset directory authoritative epochs mount.
-    /// Called by `AppState` once the asset vault resolves its directory;
-    /// lobbies created afterwards inherit it.
+    /// Called by `AppState` once the asset vault resolves its directory —
+    /// at startup and again after a setup upload — and shared with every
+    /// lobby, so lobbies created before the assets arrived still build
+    /// epochs against the resolved directory.
     pub fn set_asset_dir(&self, dir: std::path::PathBuf) {
         *self.asset_dir.write().unwrap() = dir;
     }
@@ -1795,7 +1801,7 @@ impl LobbyManager {
                 (Some(salt.clone()), Some(crate::security::sha256_hex(format!("{salt}{password}").as_bytes())))
             })
             .unwrap_or((None, None));
-        let asset_dir = self.asset_dir.read().unwrap().clone();
+        let asset_dir = self.asset_dir.clone();
         let lobby = Arc::new_cyclic(|me| Lobby {
             id: lobby_id,
             name: Mutex::new(name),

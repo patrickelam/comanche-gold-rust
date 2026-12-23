@@ -3706,14 +3706,27 @@ impl FrameSource for MissionSession {
                 ),
                 _ => false,
             };
-            let target_high_priority_enemy = target_lock
-                .as_ref()
-                .map(|(_, object)| {
+            // Oracle 004b16cc §4.3/§4.4 emphasis gates key on the HUD
+            // subject's locked target: the player lane's circular-scan lock
+            // or the AI subject's owner-target lane.
+            let subject_target_id = if hud_subject_ai.is_some() {
+                hud_subject_ai.and_then(|ai| ai.target)
+            } else {
+                mission_view.current_target
+            };
+            let subject_target = subject_target_id
+                .and_then(|id| mission_view.object_by_generation(id))
+                .map(|entry| &entry.object);
+            let target_high_priority_enemy = subject_target
+                .map(|object| {
                     object.flags & cg_core::object_flags::GOOD_TEAM_BAD_TARGET != 0
                         && object.flags & cg_core::object_flags::BAD_TEAM_GOOD_TARGET == 0
                         && object.is_high_priority_target()
                 })
                 .unwrap_or(false);
+            let target_mission_tracked = subject_target
+                .and_then(|object| object.unit)
+                .is_some_and(|unit| mission_view.objective_lane(unit) != 0);
 
             // The owner-target link lane test keys on the true player slot
             // (`sim.current_target` is player-interface state); the radar
@@ -3953,7 +3966,7 @@ impl FrameSource for MissionSession {
                 target_visible: subject_target_visible,
                 target_in_envelope,
                 target_high_priority_enemy,
-                target_mission_tracked: false,
+                target_mission_tracked,
                 detail: self.hud_detail,
                 hellfire_range_bar,
                 hover_hold_active,

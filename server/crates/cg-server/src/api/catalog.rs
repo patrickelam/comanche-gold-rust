@@ -136,6 +136,43 @@ pub(super) async fn unit_preview(
     }
 }
 
+/// Retail moving-map object glyph — the `HUD*.FNT` font character the
+/// oracle draws per object at `object_class + 1`, rendered
+/// white-on-transparent so the client tints it per team pen. `{code}` is
+/// the decimal glyph character; a `.png` suffix is stripped if sent.
+pub(super) async fn map_glyph(State(state): State<S>, AxumPath(code): AxumPath<String>) -> Response {
+    let digits: String = code
+        .chars()
+        .filter(|ch| ch.is_ascii_digit())
+        .collect();
+    let parsed: u32 = digits.parse().unwrap_or(0);
+    if parsed == 0 || parsed > 32 {
+        return err(StatusCode::NOT_FOUND, "glyph not found");
+    }
+    let png = state.with_vault(|vault| {
+        for font_name in cg_mission_edit::map_glyph::GLYPH_FONT_CANDIDATES {
+            let Some(font_bytes) = vault.extract(font_name).ok().flatten() else {
+                continue;
+            };
+            if let Ok(png) = cg_mission_edit::map_glyph::render_map_glyph_png(&font_bytes, parsed as u8) {
+                return Some(png);
+            }
+        }
+        None
+    });
+    match png.flatten() {
+        Some(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/png".to_string()),
+                (header::CACHE_CONTROL, "max-age=3600".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => err(StatusCode::NOT_FOUND, "glyph not found"),
+    }
+}
+
 /// Retail editor map icons — RGBA PNGs composed from the `Editor.exe`
 /// bitmap/mask resources into `<data_dir>/editor-icons/*.png` by
 /// `work/compose_editor_icons.py` (runtime assets, not committed). The

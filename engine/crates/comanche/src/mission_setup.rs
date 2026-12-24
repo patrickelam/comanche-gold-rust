@@ -278,7 +278,14 @@ pub(crate) fn load_object_model(
     };
     for face in &mut parsed.faces {
         if face.texture.is_empty() {
-            face.flat_color = nearest_palette_index(face.rgb, palette);
+            // Oracle texture-cache registration sends flat-face RGB through
+            // the same mission adaptation filter as indexed-image palettes
+            // before resolving it into the master palette. Without this the
+            // neutral grays used by weapon pylons/stores stay gray in night
+            // missions instead of acquiring the mission's green color cast.
+            let (brightness, saturation, rgb) = palette_adaptation;
+            let adapted = cg_render::adapt_color(face.rgb, brightness, saturation, rgb);
+            face.flat_color = nearest_palette_index(adapted, palette);
         } else if face.texture_pixels.is_none() {
             *textured_faces += 1;
             let resolved = (|| {
@@ -1894,9 +1901,9 @@ fn build_mission_session_inner(
         fps_frames: 0,
         fps_value: 0,
         renderer_mode: crate::cli_config::RendererMode::Cpu,
-        gpu_anti_aliasing: config
-            .as_ref()
-            .is_some_and(|config| config.bool_or("enhancements", config_store::GPU_ANTI_ALIASING_KEY, false)),
+        gpu_msaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_msaa,
+        gpu_fxaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_fxaa,
+        gpu_capabilities: cg_shell::GpuDisplayCapabilities::default(),
         gpu_renderer: None,
         gpu_fallback_reported: false,
         presentation_time_pause_pending: false,

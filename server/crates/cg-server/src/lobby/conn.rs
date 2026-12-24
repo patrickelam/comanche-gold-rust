@@ -4,11 +4,161 @@
 //! routes through `Lobby`'s public and crate-private methods unchanged.
 
 use super::*;
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Datagrams larger than this are malformed — hot-path frames are tens
 /// of bytes; the ceiling only guards the parse.
 const UDP_MAX_DATAGRAM: usize = 2048;
+const MAX_ACTIVE_TCP_CONNECTIONS: usize = 256;
+const MAX_ACTIVE_TCP_CONNECTIONS_PER_IP: usize = 12;
+const MAX_TCP_CONNECTS_PER_IP_PER_MINUTE: usize = 30;
+const CONNECTION_RATE_TABLE_CAP: usize = 8192;
+
+/// Admission control for the public game TCP listener. The RAII permit
+/// releases active-connection counts even when the task exits through a
+/// protocol error, while the connect-rate window intentionally survives
+/// disconnects so connect/close churn cannot reset it.
+pub(super) struct ConnectionLimiter {
+    inner: Mutex<ConnectionLimiterState>,
+}
+
+#[derive(Default)]
+struct ConnectionLimiterState {
+    active_total: usize,
+    active_per_ip: HashMap<IpAddr, usize>,
+    recent_per_ip: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+pub(super) struct ConnectionPermit {
+    limiter: Arc<ConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl Default for ConnectionLimiter {
+    fn default() -> Self {
+        ConnectionLimiter {
+            inner: Mutex::new(ConnectionLimiterState::default()),
+        }
+    }
+}
+
+impl ConnectionLimiter {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionPermit> {
+        let now = Instant::now();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.active_total >= MAX_ACTIVE_TCP_CONNECTIONS {
+                return None;
+            }
+            if inner.active_per_ip.get(&ip).copied().unwrap_or(0) >= MAX_ACTIVE_TCP_CONNECTIONS_PER_IP {
+                return None;
+            }
+            if inner.recent_per_ip.len() >= CONNECTION_RATE_TABLE_CAP && !inner.recent_per_ip.contains_key(&ip) {
+                inner.recent_per_ip.retain(|_, recent| {
+                    while recent.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+                        recent.pop_front();
+                    }
+                    !recent.is_empty()
+                });
+                if inner.recent_per_ip.len() >= CONNECTION_RATE_TABLE_CAP && !inner.recent_per_ip.contains_key(&ip) {
+                    return None;
+                }
+            }
+            let recent = inner.recent_per_ip.entry(ip).or_default();
+            while recent.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+                recent.pop_front();
+            }
+            if recent.len() >= MAX_TCP_CONNECTS_PER_IP_PER_MINUTE {
+                return None;
+            }
+            recent.push_back(now);
+            inner.active_total += 1;
+            *inner.active_per_ip.entry(ip).or_insert(0) += 1;
+        }
+        Some(ConnectionPermit {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut inner = self.limiter.inner.lock().unwrap();
+        inner.active_total = inner.active_total.saturating_sub(1);
+        if let Some(count) = inner.active_per_ip.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.active_per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Fixed-window UDP admission control. Normal state input is tens of small
+/// datagrams per second; these caps are intentionally generous for players
+/// behind shared NAT while still dropping high-rate junk before route lookup.
+pub(super) struct UdpRateLimiter {
+    inner: Mutex<UdpRateLimiterState>,
+}
+
+struct UdpRateLimiterState {
+    per_ip: HashMap<IpAddr, (Instant, u16)>,
+    global: (Instant, u16),
+}
+
+impl Default for UdpRateLimiterState {
+    fn default() -> Self {
+        UdpRateLimiterState {
+            per_ip: HashMap::new(),
+            global: (Instant::now(), 0),
+        }
+    }
+}
+
+impl Default for UdpRateLimiter {
+    fn default() -> Self {
+        UdpRateLimiter {
+            inner: Mutex::new(UdpRateLimiterState::default()),
+        }
+    }
+}
+
+impl UdpRateLimiter {
+    const PER_IP_PER_SECOND: u16 = 512;
+    const GLOBAL_PER_SECOND: u16 = 8192;
+    const TABLE_CAP: usize = 8192;
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        if now.duration_since(inner.global.0) >= Duration::from_secs(1) {
+            inner.global = (now, 0);
+        }
+        if inner.global.1 >= Self::GLOBAL_PER_SECOND {
+            return false;
+        }
+        if inner.per_ip.len() >= Self::TABLE_CAP && !inner.per_ip.contains_key(&ip) {
+            inner.per_ip.retain(|_, (window_start, _)| now.duration_since(*window_start) < Duration::from_secs(2));
+            if inner.per_ip.len() >= Self::TABLE_CAP && !inner.per_ip.contains_key(&ip) {
+                return false;
+            }
+        }
+        let entry = inner.per_ip.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 0);
+        }
+        if entry.1 >= Self::PER_IP_PER_SECOND {
+            return false;
+        }
+        entry.1 += 1;
+        inner.global.1 += 1;
+        true
+    }
+}
 
 /// TCP accept loop for the game port. Each connection must open with a
 /// JOIN frame within a short deadline; afterwards the socket is driven by
@@ -16,13 +166,19 @@ const UDP_MAX_DATAGRAM: usize = 2048;
 pub async fn serve_game(listener: TcpListener, mgr: Arc<LobbyManager>) {
     loop {
         match listener.accept().await {
-            Ok((stream, _addr)) => {
+            Ok((mut stream, addr)) => {
+                let Some(permit) = mgr.connection_limiter.try_acquire(addr.ip()) else {
+                    let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "too many connections"}));
+                    let _ = proto::write_frame(&mut stream, &reject).await;
+                    continue;
+                };
                 let mgr = mgr.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = connection_task(stream, mgr).await;
                 });
             }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
 }
@@ -44,14 +200,18 @@ impl Drop for JoinedSeat {
 }
 
 async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::Result<()> {
+    let peer_ip = stream.peer_addr().map(|addr| addr.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
     let (mut rd, mut wr) = stream.into_split();
 
-    // Pre-join phase: the client may request the lobby list any number of
-    // times before sending JOIN. Each LOBBY_LIST_REQ is answered with a
-    // LOBBY_LIST snapshot; the first JOIN ends the phase. Idle deadline
-    // keeps half-open connections from lingering.
-    let join_req: JoinRequest = loop {
-        let first = tokio::time::timeout(std::time::Duration::from_secs(15), proto::read_frame(&mut rd)).await;
+    // Pre-join phase: browsing is useful, but it must not become a way to
+    // hold sockets or harvest large live snapshots. The deadline is absolute
+    // (list polling does not extend it), list responses use a compact summary,
+    // and one connection may browse only a few times before joining/leaving.
+    let prejoin_deadline = Instant::now() + Duration::from_secs(15);
+    let mut lobby_list_requests = 0u8;
+    let (join_req, join_payload): (JoinRequest, Vec<u8>) = loop {
+        let remaining = prejoin_deadline.saturating_duration_since(Instant::now());
+        let first = tokio::time::timeout(remaining, proto::read_frame(&mut rd)).await;
         let frame = match first {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => {
@@ -69,19 +229,28 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
         };
         match frame.ty {
             ty::LOBBY_LIST_REQ => {
-                let mut lobbies = mgr.list_json();
-                lobbies.sort_by_key(|lobby_json| lobby_json["lobby_id"].as_u64().unwrap_or(0));
-                let _ = proto::write_frame(&mut wr, &Frame::json(ty::LOBBY_LIST, &serde_json::json!({"lobbies": lobbies}))).await;
-            }
-            ty::JOIN => match frame.parse_json() {
-                Ok(req) => break req,
-                Err(err) => {
-                    crate::logging::log(&format!("connection rejected: bad JOIN json: {err}"));
-                    let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "bad JOIN"}));
+                lobby_list_requests = lobby_list_requests.saturating_add(1);
+                if lobby_list_requests > 4 {
+                    let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "too many lobby list requests"}));
                     let _ = proto::write_frame(&mut wr, &reject).await;
                     return Ok(());
                 }
-            },
+                let mut lobbies = mgr.list_summary_json();
+                lobbies.sort_by_key(|lobby_json| lobby_json["lobby_id"].as_u64().unwrap_or(0));
+                let _ = proto::write_frame(&mut wr, &Frame::json(ty::LOBBY_LIST, &serde_json::json!({"lobbies": lobbies}))).await;
+            }
+            ty::JOIN => {
+                let payload = frame.payload.clone();
+                match frame.parse_json() {
+                    Ok(req) => break (req, payload),
+                    Err(err) => {
+                        crate::logging::log(&format!("connection rejected: bad JOIN json: {err}"));
+                        let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "bad JOIN"}));
+                        let _ = proto::write_frame(&mut wr, &reject).await;
+                        return Ok(());
+                    }
+                }
+            }
             _ => {
                 crate::logging::log("connection rejected: first frame was not JOIN");
                 let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "first frame must be JOIN or LOBBY_LIST_REQ"}));
@@ -101,8 +270,82 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
         return Ok(());
     };
 
+    // Password-protected lobbies authenticate with a nonce-bound proof of
+    // the salted verifier. The verifier hash never leaves the server, and the
+    // proof commits to the exact JOIN serialization, so neither a passive
+    // observer nor a replayed response can recover or reuse the password.
+    let mut password_authenticated = false;
+    if lobby.has_join_password() {
+        let reason = if !join_req.password.is_empty() {
+            Some("plaintext join passwords are not accepted".to_string())
+        } else if !join_req
+            .capabilities
+            .iter()
+            .any(|capability| capability == proto::CAPABILITY_JOIN_AUTH)
+        {
+            Some(format!(
+                "client lacks the {} capability (update the game client)",
+                proto::CAPABILITY_JOIN_AUTH
+            ))
+        } else if let Err(reason) = lobby.check_join_password_throttle(peer_ip) {
+            Some(reason)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            crate::logging::log(&format!(
+                "join rejected: player {:?} → lobby {:?} (#{}): {reason}",
+                join_req.player_name, lobby.name(), lobby.id
+            ));
+            let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": reason}));
+            let _ = proto::write_frame(&mut wr, &reject).await;
+            return Ok(());
+        }
+
+        let Some(challenge) = lobby.join_challenge(&join_payload) else {
+            let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "join challenge unavailable"}));
+            let _ = proto::write_frame(&mut wr, &reject).await;
+            return Ok(());
+        };
+        proto::write_frame(&mut wr, &Frame::json(ty::JOIN_CHALLENGE, &challenge)).await?;
+        let remaining = prejoin_deadline.saturating_duration_since(Instant::now());
+        let auth_frame = match tokio::time::timeout(remaining, proto::read_frame(&mut rd)).await {
+            Ok(Ok(Some(frame))) if frame.ty == ty::JOIN_AUTH => frame,
+            Ok(Ok(Some(_))) => {
+                let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "expected JOIN_AUTH"}));
+                let _ = proto::write_frame(&mut wr, &reject).await;
+                return Ok(());
+            }
+            _ => {
+                let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "join authentication timed out"}));
+                let _ = proto::write_frame(&mut wr, &reject).await;
+                return Ok(());
+            }
+        };
+        let auth = match auth_frame.parse_json::<proto::JoinAuth>() {
+            Ok(auth) => auth,
+            Err(_) => {
+                let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "bad JOIN_AUTH"}));
+                let _ = proto::write_frame(&mut wr, &reject).await;
+                return Ok(());
+            }
+        };
+        if !lobby.join_auth_ok(&challenge, &auth.response) {
+            lobby.record_join_password_failure(peer_ip);
+            crate::logging::log(&format!(
+                "join rejected: player {:?} → lobby {:?} (#{}): bad join password",
+                join_req.player_name, lobby.name(), lobby.id
+            ));
+            let reject = Frame::json(ty::JOIN_REJECT, &serde_json::json!({"reason": "bad join password"}));
+            let _ = proto::write_frame(&mut wr, &reject).await;
+            return Ok(());
+        }
+        lobby.record_join_password_success(peer_ip);
+        password_authenticated = true;
+    }
+
     let (tx, mut rx) = mpsc::channel::<Frame>(crate::lobby::PLAYER_QUEUE_CAP);
-    let accept = match lobby.join(&join_req, tx) {
+    let accept = match lobby.join(&join_req, tx, peer_ip, password_authenticated) {
         Ok(accept) => accept,
         Err(reason) => {
             crate::logging::log(&format!(
@@ -126,8 +369,14 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
     let client_mission_sha = join_req.mission_sha256.to_ascii_lowercase();
     let server_mission_sha = lobby.mission_sha256.lock().unwrap().clone();
     if client_mission_sha != server_mission_sha {
-        match proto::read_frame(&mut rd).await? {
-            Some(f) if f.ty == ty::MISSION_REQUEST => {
+        let first_after_join = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut rd)).await;
+        match first_after_join {
+            Ok(Ok(Some(f))) if f.ty == ty::MISSION_REQUEST => {
+                if !lobby.note_mission_download(slot) {
+                    let close = Frame::json(ty::CLOSE, &serde_json::json!({"message": "mission download rate limit exceeded"}));
+                    let _ = proto::write_frame(&mut wr, &close).await;
+                    return Ok(());
+                }
                 let bytes = lobby.mission_bytes.lock().unwrap().clone();
                 for (chunk_index, chunk) in bytes.chunks(CHUNK).enumerate() {
                     let mut payload = Vec::with_capacity(4 + chunk.len());
@@ -141,16 +390,27 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
                 done_payload.extend_from_slice(crate::hex::hex_decode(&sha).unwrap_or_default().as_slice());
                 proto::write_frame(&mut wr, &Frame { ty: ty::MISSION_DONE, payload: done_payload }).await?;
             }
-            Some(frame) => {
+            Ok(Ok(Some(frame))) => {
                 if !handle_client_frame(&lobby_clone, slot, &frame) {
                     return Ok(());
                 }
             }
-            None => return Ok(()),
+            Ok(Ok(None)) => return Ok(()),
+            _ => {
+                let close = Frame::json(ty::CLOSE, &serde_json::json!({"message": "mission synchronization request timed out"}));
+                let _ = proto::write_frame(&mut wr, &close).await;
+                return Ok(());
+            }
         }
     }
 
-    // Main loop: inbound socket frames vs. outbound lobby pushes.
+    // Main loop: inbound socket frames vs. outbound lobby pushes. Joined
+    // players may legitimately wait silently for a long time, so the idle
+    // window is deliberately hours rather than seconds — its purpose is to
+    // reclaim abandoned seats, not enforce gameplay activity.
+    const JOINED_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+    let idle_timer = tokio::time::sleep(JOINED_IDLE_TIMEOUT);
+    tokio::pin!(idle_timer);
     let lobby_clone = lobby.clone();
     loop {
         tokio::select! {
@@ -159,6 +419,7 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
                     Ok(Some(frame)) => frame,
                     _ => break,
                 };
+                idle_timer.as_mut().reset(tokio::time::Instant::now() + JOINED_IDLE_TIMEOUT);
                 if !handle_client_frame(&lobby_clone, slot, &frame) {
                     break;
                 }
@@ -168,6 +429,11 @@ async fn connection_task(stream: TcpStream, mgr: Arc<LobbyManager>) -> std::io::
                     Some(frame) => proto::write_frame(&mut wr, &frame).await?,
                     None => break,
                 }
+            }
+            _ = &mut idle_timer => {
+                let close = Frame::json(ty::CLOSE, &serde_json::json!({"message": "idle timeout"}));
+                let _ = proto::write_frame(&mut wr, &close).await;
+                break;
             }
         }
     }
@@ -189,7 +455,7 @@ pub async fn serve_udp(socket: Arc<UdpSocket>, mgr: Arc<LobbyManager>) {
                 continue;
             }
         };
-        if datagram_len < 3 {
+        if datagram_len < 3 || !mgr.udp_rate_limiter.allow(peer_addr.ip()) {
             continue;
         }
         let payload_len = u16::from_le_bytes([packet_buffer[0], packet_buffer[1]]) as usize;
@@ -337,6 +603,17 @@ fn handle_client_frame(lobby: &Arc<Lobby>, slot: u8, frame: &Frame) -> bool {
             true
         }
         ty::CHAT => {
+            let text = match lobby.accept_chat(slot, &frame.payload) {
+                Ok(text) => text,
+                Err(error) => {
+                    crate::logging::log(&format!(
+                        "lobby {:?} (#{}): slot {slot} chat rejected: {error}",
+                        lobby.name(),
+                        lobby.id
+                    ));
+                    return true;
+                }
+            };
             let name = lobby.players.lock().unwrap()[slot as usize]
                 .as_ref()
                 .map(|player| player.name.clone())
@@ -346,15 +623,19 @@ fn handle_client_frame(lobby: &Arc<Lobby>, slot: u8, frame: &Frame) -> bool {
                 lobby.name(),
                 lobby.id,
                 name,
-                String::from_utf8_lossy(&frame.payload)
+                text
             ));
-            let mut payload = Vec::with_capacity(frame.payload.len() + 1);
+            let mut payload = Vec::with_capacity(text.len() + 1);
             payload.push(slot);
-            payload.extend_from_slice(&frame.payload);
+            payload.extend_from_slice(text.as_bytes());
             lobby.broadcast(&Frame { ty: ty::CHAT, payload }, None);
             true
         }
         ty::EXIT => false,
+        ty::MISSION_EXIT => {
+            lobby.note_mission_exit(slot);
+            true
+        }
         _ => true,
     }
 }

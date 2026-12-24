@@ -216,6 +216,13 @@ thin-client wire family. A joiner lacking either MUST be rejected rather
 than seated without launch permission, and `start()` re-checks the
 roster so no path can lock an incompatible peer into the epoch.
 
+`"join_auth"` is conditional protocol support: it is required only when
+the target lobby has a `join_password`. Such clients MUST leave the
+legacy `JOIN.password` field empty and complete the nonce-bound
+`JOIN_CHALLENGE`/`JOIN_AUTH` proof specified in
+`modern-multiplayer.md`; the password itself MUST NOT be serialized into
+a JOIN frame or any later lobby frame.
+
 A lobby with `enhanced_rockets` or `advanced_cannon` enabled, a
 non-stock `gameplay_tuning` profile, or any selected player loadout
 MUST reject joiners lacking the corresponding optional capability

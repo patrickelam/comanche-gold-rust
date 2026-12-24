@@ -891,6 +891,35 @@ pub fn parse_pad_buttons(text: &str) -> u32 {
     mask
 }
 
+/// Build the shell-level gamepad host configuration from `[gamepad]`.
+/// `sdl_mappings` accepts SDL GameControllerDB-style lines separated by
+/// `||` because a single INI value cannot contain newlines. `device`
+/// accepts the probe's numeric id, a case-insensitive device-name
+/// substring, or a 32-digit UUID without hyphens.
+pub fn gamepad_host_config(
+    config: Option<&cg_core::Config>,
+) -> cg_shell::GamepadHostConfig {
+    let mut host = cg_shell::GamepadHostConfig::default();
+    let Some(config) = config else {
+        return host;
+    };
+    if let Some(value) = config.get("gamepad", "sdl_mappings") {
+        host.sdl_mappings = value
+            .split("||")
+            .map(str::trim)
+            .filter(|mapping| !mapping.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    if let Some(value) = config.get("gamepad", "device") {
+        let device = value.trim();
+        if !device.is_empty() {
+            host.device = Some(device.to_string());
+        }
+    }
+    host
+}
+
 /// Short user-facing names for a configured pad-button bitmask, ordered by
 /// the canonical `GamepadState` bit layout. Multi-button chords are shown as
 /// alternatives (`A/B`) because the bindings are bitmasks, not chords.
@@ -3151,6 +3180,22 @@ mod tests {
             ..GamepadSettings::default()
         };
         assert_eq!(menu_stick_pan_dir(&state(0.9, 0.9), &none), (0, 0));
+    }
+
+    #[test]
+    fn gamepad_host_config_parses_sdl_mappings_and_device() {
+        let config = Config::parse(
+            "[gamepad]\n\
+             device = My HOTAS\n\
+             sdl_mappings = 03000000deadbeef,My HOTAS,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,|| \
+             03000000deadbeef,My HOTAS,a:b0,b:b1,platform:Mac OS X,\n",
+        );
+        let host = gamepad_host_config(Some(&config));
+        assert_eq!(host.device.as_deref(), Some("My HOTAS"));
+        assert_eq!(host.sdl_mappings.len(), 2);
+        assert!(host.sdl_mappings[0].contains("leftx:a0"));
+        assert!(host.sdl_mappings[1].contains("platform:Mac OS X"));
+        assert_eq!(gamepad_host_config(None).sdl_mappings, Vec::<String>::new());
     }
 
     #[test]

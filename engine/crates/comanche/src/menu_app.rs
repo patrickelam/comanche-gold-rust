@@ -971,6 +971,9 @@ struct GameApp {
     /// frontend consumes only its menu-navigation fields; flight axes and
     /// weapon buttons stay mission-side.
     gamepad_settings: input::GamepadSettings,
+    /// Shell-side device/SDL mapping configuration for joysticks and HOTAS
+    /// devices that need physical-element translation before sampling.
+    gamepad_host_config: cg_shell::GamepadHostConfig,
     /// Quantized direction of the configured menu axis on the previous
     /// menu frame, for edge-without-repeat stick navigation.
     menu_axis_dir: i8,
@@ -1148,6 +1151,10 @@ struct GameApp {
     /// to comanche.cfg; mission setup re-reads the file at launch, so this
     /// copy only drives the menu rows' displayed state.
     enhancements: config_store::EnhancementSettings,
+    /// Adapter/surface sample-count capabilities reported by the shell. The
+    /// frontend uses them to hide unsupported MSAA choices and forwards them
+    /// into mission sessions as they run.
+    gpu_capabilities: cg_shell::GpuDisplayCapabilities,
     /// `[video] show_fps` as edited on the Options → Video page. Persisted
     /// to comanche.cfg; mission setup ORs it with the `--fps` flag.
     show_fps: bool,
@@ -1585,6 +1592,7 @@ impl GameApp {
         let config = config_store::load_config();
         let keybinds = Keybinds::from_config(config.as_ref());
         let gamepad_settings = input::GamepadSettings::from_config(config.as_ref());
+        let gamepad_host_config = input::gamepad_host_config(config.as_ref());
         let flight_tuning = FlightTuning::from_config(config.as_ref());
         let enhancements = config_store::EnhancementSettings::from_config(config.as_ref());
         let show_fps = config
@@ -1639,6 +1647,7 @@ impl GameApp {
             selected: 0,
             keybinds,
             gamepad_settings,
+            gamepad_host_config,
             menu_axis_dir: 0,
             menu_map_free_pan: config
                 .as_ref()
@@ -1692,6 +1701,7 @@ impl GameApp {
             host_config_return: None,
             keybinds_return: MenuScreen::HostConfig,
             enhancements,
+            gpu_capabilities: cg_shell::GpuDisplayCapabilities::default(),
             show_fps,
             gameplay_tuning: config_store::tuning_from_config(config.as_ref()),
             notice: None,

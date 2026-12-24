@@ -855,11 +855,20 @@ pub(super) fn object_view_plane_scale(zoom_scalar: u32, roll: u32) -> i32 {
 /// LOD/cull distances, and object fog range. The table is the single
 /// source of truth shared by the config parser, the Options slider, and
 /// the replay flag.
-pub(crate) const RENDER_DISTANCE_LEVEL_COUNT: usize = 7;
+pub(crate) const RENDER_DISTANCE_LEVEL_COUNT: usize = 9;
 /// Rational `(num, den)` range multiplier per level: 1.0x, 1.25x, 1.5x,
-/// 2.0x, 3.0x, 4.0x, 5.0x.
-pub(crate) const RENDER_DISTANCE_SCALE: [(u64, u64); RENDER_DISTANCE_LEVEL_COUNT] =
-    [(1, 1), (5, 4), (3, 2), (2, 1), (3, 1), (4, 1), (5, 1)];
+/// 2.0x, 3.0x, 4.0x, 5.0x, 7.5x, 10.0x.
+pub(crate) const RENDER_DISTANCE_SCALE: [(u64, u64); RENDER_DISTANCE_LEVEL_COUNT] = [
+    (1, 1),
+    (5, 4),
+    (3, 2),
+    (2, 1),
+    (3, 1),
+    (4, 1),
+    (5, 1),
+    (15, 2),
+    (10, 1),
+];
 /// Level corresponding to the original boolean enhanced-distance preset.
 /// This remains fixed as new high-end levels are added.
 pub(crate) const RENDER_DISTANCE_LEGACY_TRUE_LEVEL: u8 = 3;
@@ -874,7 +883,9 @@ pub(crate) fn render_distance_level_label(level: u8) -> &'static str {
         3 => "2X",
         4 => "3X",
         5 => "4X",
-        _ => "5X",
+        6 => "5X",
+        7 => "7.5X",
+        _ => "10X",
     }
 }
 
@@ -1610,7 +1621,8 @@ pub(super) fn render_object_binding(
 #[cfg(test)]
 mod tests {
     use super::{
-        animation_registers, coma_rotor_blur_selected, visual_rotor_angle, ObjectRenderBinding,
+        animation_registers, coma_rotor_blur_selected, cycle_render_distance_level,
+        render_distance_level_label, visual_rotor_angle, ObjectRangeScale, ObjectRenderBinding,
     };
 
     fn animated_binding(move_control: Option<i32>) -> ObjectRenderBinding {
@@ -1634,6 +1646,28 @@ mod tests {
             lod_extra: Vec::new(),
             live_template: None,
         }
+    }
+
+    #[test]
+    fn render_distance_levels_preserve_existing_indexes_and_reach_10x() {
+        assert_eq!(render_distance_level_label(6), "5X");
+        assert_eq!(render_distance_level_label(7), "7.5X");
+        assert_eq!(render_distance_level_label(8), "10X");
+        assert_eq!(
+            ObjectRangeScale::for_level(6),
+            ObjectRangeScale { num: 5, den: 1 }
+        );
+        assert_eq!(
+            ObjectRangeScale::for_level(7),
+            ObjectRangeScale { num: 15, den: 2 }
+        );
+        assert_eq!(
+            ObjectRangeScale::for_level(8),
+            ObjectRangeScale { num: 10, den: 1 }
+        );
+        assert_eq!(cycle_render_distance_level(7, true), 8);
+        assert_eq!(cycle_render_distance_level(8, true), 0);
+        assert_eq!(cycle_render_distance_level(0, false), 8);
     }
 
     #[test]

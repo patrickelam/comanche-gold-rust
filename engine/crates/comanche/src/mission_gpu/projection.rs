@@ -119,8 +119,37 @@ pub(crate) struct ObjectCorner {
     pub(crate) shade_row: f32,
 }
 
-pub(crate) fn clip_object_triangle_near(corners: [ObjectCorner; 3]) -> Vec<ObjectCorner> {
-    let mut clipped = Vec::with_capacity(6);
+const EMPTY_OBJECT_CORNER: ObjectCorner = ObjectCorner {
+    position: [0.0; 3],
+    uv: [0.0; 2],
+    shade_row: 0.0,
+};
+
+pub(crate) struct ClippedObjectTriangle {
+    corners: [ObjectCorner; 4],
+    len: usize,
+}
+
+impl ClippedObjectTriangle {
+    fn new() -> Self {
+        Self {
+            corners: [EMPTY_OBJECT_CORNER; 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, corner: ObjectCorner) {
+        self.corners[self.len] = corner;
+        self.len += 1;
+    }
+
+    pub(crate) fn as_slice(&self) -> &[ObjectCorner] {
+        &self.corners[..self.len]
+    }
+}
+
+pub(crate) fn clip_object_triangle_near(corners: [ObjectCorner; 3]) -> ClippedObjectTriangle {
+    let mut clipped = ClippedObjectTriangle::new();
     for corner_index in 0..3 {
         let current = corners[corner_index];
         let previous = corners[(corner_index + 2) % 3];

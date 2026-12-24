@@ -24,6 +24,7 @@ pub enum SerializeError {
     InvalidStem(String),
     MissingField(String),
     NonOracleText { field: String, character: char },
+    ResourceLimit(String),
     Io(std::io::Error),
 }
 
@@ -35,6 +36,7 @@ impl std::fmt::Display for SerializeError {
             SerializeError::NonOracleText { field, character } => {
                 write!(f, "{field} cannot encode character U+{:04X} as oracle byte text", *character as u32)
             }
+            SerializeError::ResourceLimit(field) => write!(f, "mission exceeds resource limit: {field}"),
             SerializeError::Io(err) => write!(f, "io error: {err}"),
         }
     }
@@ -57,6 +59,83 @@ pub fn check_stem(stem: &str) -> Result<String, SerializeError> {
     } else {
         Err(SerializeError::InvalidStem(stem.to_string()))
     }
+}
+
+/// Resource ceilings for editable mission documents. They are deliberately
+/// far above retail mission sizes; their purpose is to stop tiny JSON or
+/// repeated authenticated edits from expanding into unbounded memory/disk
+/// output, especially `.POS` gate separators encoded as compact integers.
+pub const MAX_MISSION_PLACEMENTS: usize = 4096;
+pub const MAX_POS_GATE_TIER: u32 = 64;
+pub const MAX_POS_TRAILING_SEPARATORS: u32 = 64;
+pub const MAX_AI_TYPES: usize = 256;
+pub const MAX_PLAYER_WAYPOINTS: usize = 1024;
+pub const MAX_NPC_ROUTE_POINTS_TOTAL: usize = 4096;
+pub const MAX_WIND_SEGMENTS: usize = 1024;
+pub const MAX_TRIGGER_LINES_TOTAL: usize = 8192;
+pub const MAX_JIM_RECORDS_TOTAL: usize = 4096;
+pub const MAX_TEXT_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+fn check_count(field: &str, count: usize, max: usize) -> Result<(), SerializeError> {
+    if count > max {
+        return Err(SerializeError::ResourceLimit(format!("{field} count {count} exceeds {max}")));
+    }
+    Ok(())
+}
+
+/// Validate document resource bounds before serialization or persistence.
+/// This is not semantic mission validation; it only rejects shapes whose
+/// serialized output or in-memory expansion is unreasonable for the server.
+pub fn validate_document_bounds(doc: &MissionDocument) -> Result<(), SerializeError> {
+    check_count("placements", doc.placements.len(), MAX_MISSION_PLACEMENTS)?;
+    check_count("ai_types", doc.ai_types.len(), MAX_AI_TYPES)?;
+    check_count("player_waypoints", doc.player_waypoints.len(), MAX_PLAYER_WAYPOINTS)?;
+    check_count("wind_segments", doc.wind_segments.len(), MAX_WIND_SEGMENTS)?;
+    check_count(
+        "jim_records",
+        doc.overview.jim_waypoint_records.len() + doc.overview.jim_objective_records.len(),
+        MAX_JIM_RECORDS_TOTAL,
+    )?;
+    check_count(
+        "npc_route_points",
+        doc.npc_routes.iter().map(|route| route.points.len()).sum(),
+        MAX_NPC_ROUTE_POINTS_TOTAL,
+    )?;
+    check_count(
+        "trigger_lines",
+        doc.trigger_sections.iter().map(Vec::len).sum(),
+        MAX_TRIGGER_LINES_TOTAL,
+    )?;
+    for placement in &doc.placements {
+        if placement.tier > MAX_POS_GATE_TIER {
+            return Err(SerializeError::ResourceLimit(format!(
+                "placement tier {} exceeds {MAX_POS_GATE_TIER}",
+                placement.tier
+            )));
+        }
+    }
+    if doc.trailing_separators > MAX_POS_TRAILING_SEPARATORS {
+        return Err(SerializeError::ResourceLimit(format!(
+            "trailing separators {} exceed {MAX_POS_TRAILING_SEPARATORS}",
+            doc.trailing_separators
+        )));
+    }
+    let text_bytes = doc
+        .briefing
+        .loading_text
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        + doc.briefing.rm_text.values().map(String::len).sum::<usize>()
+        + doc.overview.ord_briefing.len()
+        + doc.overview.objectives.iter().map(String::len).sum::<usize>()
+        + doc.overview.waypoint_captions.iter().map(String::len).sum::<usize>();
+    if text_bytes > MAX_TEXT_PAYLOAD_BYTES {
+        return Err(SerializeError::ResourceLimit(format!(
+            "text payload {text_bytes} bytes exceeds {MAX_TEXT_PAYLOAD_BYTES}"
+        )));
+    }
+    Ok(())
 }
 
 /// Encode oracle plaintext back to bytes. This is the exact inverse of
@@ -291,6 +370,7 @@ pub struct MissionBundle {
 /// and `.ORD` are optional in the oracle load path and are only emitted
 /// when the document carries content for them.
 pub fn bundle_files(doc: &MissionDocument) -> Result<MissionBundle, SerializeError> {
+    validate_document_bounds(doc)?;
     let stem = check_stem(&doc.stem)?;
     let mut files = vec![
         (format!("{stem}.MIS"), serialize_mis_bytes(doc)?),

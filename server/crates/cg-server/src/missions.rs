@@ -61,6 +61,30 @@ pub struct MissionStore {
     saved: std::collections::BTreeSet<StoreId>,
 }
 
+/// Storage ceilings for the custom mission store. These are far beyond
+/// normal community use but prevent an authenticated client or automation
+/// from turning the editor into an unbounded disk/memory sink.
+const MAX_MISSION_COUNT: usize = 256;
+const MAX_MISSION_DOC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MISSION_STORE_JSON_BYTES: usize = 128 * 1024 * 1024;
+
+fn invalid_input(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
+}
+
+fn validate_doc_for_store(doc: &MissionDocument) -> std::io::Result<usize> {
+    cg_mission_edit::validate_document_bounds(doc).map_err(|error| invalid_input(error.to_string()))?;
+    let serialized = serde_json::to_vec(doc)
+        .map_err(|error| invalid_input(format!("mission document cannot serialize: {error}")))?;
+    if serialized.len() > MAX_MISSION_DOC_BYTES {
+        return Err(invalid_input(format!(
+            "mission document is {} bytes (limit {MAX_MISSION_DOC_BYTES})",
+            serialized.len()
+        )));
+    }
+    Ok(serialized.len())
+}
+
 fn slugify(stem: &str) -> String {
     let slug: String = stem
         .to_ascii_lowercase()
@@ -126,8 +150,37 @@ impl MissionStore {
         self.docs.contains_key(store_id)
     }
 
+    fn stored_json_bytes_excluding(&self, replacing: Option<&StoreId>) -> usize {
+        self.docs
+            .iter()
+            .filter(|(store_id, _)| Some(*store_id) != replacing)
+            .map(|(_, doc)| serde_json::to_vec(doc).map_or(0, |bytes| bytes.len()))
+            .sum()
+    }
+
+    fn check_store_capacity(
+        &self,
+        replacing: Option<&StoreId>,
+        doc_bytes: usize,
+    ) -> std::io::Result<()> {
+        let total = self.stored_json_bytes_excluding(replacing) + doc_bytes;
+        if total > MAX_MISSION_STORE_JSON_BYTES {
+            return Err(invalid_input(format!(
+                "custom mission store would use {total} bytes of JSON (limit {MAX_MISSION_STORE_JSON_BYTES})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Insert a document; returns the assigned unique id.
     pub fn insert(&mut self, doc: MissionDocument) -> std::io::Result<StoreId> {
+        let doc_bytes = validate_doc_for_store(&doc)?;
+        if self.docs.len() >= MAX_MISSION_COUNT {
+            return Err(invalid_input(format!(
+                "custom mission count limit {MAX_MISSION_COUNT} reached"
+            )));
+        }
+        self.check_store_capacity(None, doc_bytes)?;
         let base = slugify(&doc.stem);
         let mut candidate = base.clone();
         let mut suffix = 2u32;
@@ -145,6 +198,8 @@ impl MissionStore {
     /// Replace a document (id stays; stem may change — the directory name
     /// remains the id so URLs stay stable).
     pub fn put(&mut self, store_id: &StoreId, doc: MissionDocument) -> std::io::Result<()> {
+        let doc_bytes = validate_doc_for_store(&doc)?;
+        self.check_store_capacity(Some(store_id), doc_bytes)?;
         self.persist_doc(store_id, &doc)?;
         self.docs.insert(store_id.clone(), doc);
         Ok(())
@@ -179,6 +234,7 @@ impl MissionStore {
     }
 
     fn persist_doc(&self, store_id: &StoreId, doc: &MissionDocument) -> std::io::Result<()> {
+        validate_doc_for_store(doc)?;
         let dir = self.dir.join(store_id.as_str());
         std::fs::create_dir_all(&dir)?;
         std::fs::write(

@@ -38,7 +38,7 @@ pub(crate) struct ReplayOptions {
     /// Replay defaults to the stock rendering path regardless of the local
     /// `comanche.cfg` `[enhancements]` settings; these are the only way a
     /// recording replay renders the extended-range presentation. Holds the
-    /// preset level (0-6) applied to BOTH channels; the bare flag selects
+    /// preset level (0-8) applied to BOTH channels; the bare flag selects
     /// level 3, the 2x preset. `enhanced_terrain`/`enhanced_objects` are
     /// optional per-channel overrides for exercising one side alone.
     pub(crate) enhanced_render: u8,
@@ -175,7 +175,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
         if let Some(value) = arg.strip_prefix("--enhanced-render=") {
             options.enhanced_render = value
                 .parse::<u8>()
-                .map_err(|_| "--enhanced-render expects a level 0-6".to_string())?
+                .map_err(|_| "--enhanced-render expects a level 0-8".to_string())?
                 .min(crate::mission_objects::RENDER_DISTANCE_LEVEL_COUNT as u8 - 1);
             index += 1;
             continue;
@@ -193,7 +193,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
                 *slot = Some(
                     value
                         .parse::<u8>()
-                        .map_err(|_| format!("{flag} expects a level 0-6"))?
+                        .map_err(|_| format!("{flag} expects a level 0-8"))?
                         .min(crate::mission_objects::RENDER_DISTANCE_LEVEL_COUNT as u8 - 1),
                 );
                 index += 1;

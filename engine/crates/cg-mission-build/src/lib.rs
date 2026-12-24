@@ -308,7 +308,37 @@ pub fn build_mission(
         // objective lanes. Kill bookkeeping decrements those lanes in cg-core.
         sim.install_objective_lanes(radar_objective_seeds);
         if !rules.is_empty() {
-            sim.triggers = Some(cg_mission::TriggerRuntime::new(rules));
+            let mut runtime = cg_mission::TriggerRuntime::new(rules);
+            // Measure every PLAY asset once at build time so the trigger
+            // runtime can write the deterministic voice-serialization
+            // deadline at emission. This is the only voice-clock input
+            // available to hosts without an audio output path (dedicated
+            // servers); interactive hosts additionally report wall-clock
+            // mixer state on top of the same deadlines.
+            let mut durations = std::collections::HashMap::new();
+            for rule in &runtime.rules {
+                for action in &rule.actions {
+                    // Every verb that emits through the serialized trigger
+                    // voice channel: PLAY directly, PEND at its fire phase,
+                    // SQUA on its cooldown repeat.
+                    let asset = match action {
+                        cg_mission::Verb::Play { asset }
+                        | cg_mission::Verb::Squa { asset, .. }
+                        | cg_mission::Verb::Pend { asset, .. } => asset,
+                        _ => continue,
+                    };
+                    if durations.contains_key(&asset.0) {
+                        continue;
+                    }
+                    if let Ok(Some(bytes)) = assets.extract(&asset.as_str_lossy()) {
+                        if let Some(ticks) = cg_asset::duration_ticks(&bytes) {
+                            durations.insert(asset.0, ticks);
+                        }
+                    }
+                }
+            }
+            runtime.install_sound_durations(durations);
+            sim.triggers = Some(runtime);
         }
     }
 

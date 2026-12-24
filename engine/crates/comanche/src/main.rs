@@ -8,6 +8,7 @@
 //!   flyover [pff] [stem]           legacy interactive terrain viewer form
 //!   menu [pff]                     menu shell; also the bare invocation
 //!   debug-flight [stem]            headless flight-state diagnostic
+//!   gamepad-probe [seconds]        list joystick/HOTAS axes and buttons
 //!
 //! `--config PATH` is global and may appear anywhere in the invocation.
 //!
@@ -61,6 +62,20 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let args = config_store::args_without_config_override(&raw_args);
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("menu");
+    if cmd == "gamepad-probe" {
+        let seconds = match args.get(2) {
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(seconds) => Some(seconds),
+                Err(_) => {
+                    eprintln!("gamepad-probe: seconds must be a non-negative integer");
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
+        cg_shell::probe_gamepads(seconds.map(std::time::Duration::from_secs));
+        return;
+    }
     let pff_path = cli_config::positional_archive_path(&args)
         .unwrap_or_else(cli_config::default_pff_path);
     let stem = args

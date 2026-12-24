@@ -8,3 +8,4 @@ license.workspace = true
 pixels = "0.15.0"
 winit = "0.30.12"
 gilrs = "0.11.0"
+gilrs-core = "0.6.8"

@@ -2,7 +2,7 @@
 //! enforcement, MCP create→place→validate→save end-to-end, lobby lifecycle,
 //! mission synchronization, and state-sync capability gates.
 
-use cg_server::missions::StoreId;
+use cg_server::missions::{MissionStore, StoreId};
 use cg_server::proto::{self, Frame, JoinRequest, ty};
 use cg_server::{AppState, LobbyManager, ServerConfig, build_router, serve_game};
 use serde_json::{Value, json};
@@ -22,13 +22,14 @@ fn temp_data_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn test_state(tag: &str) -> Arc<AppState> {
+fn test_state_with_secure_cookies(tag: &str, secure_cookies: bool) -> Arc<AppState> {
     let mut state = AppState::init(ServerConfig {
         assets_dir: None,
         data_dir: temp_data_dir(tag),
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        secure_cookies,
     });
     let lobbies = test_lobby_manager();
     if let Some(dir) = state.asset_dir.lock().unwrap().clone() {
@@ -38,11 +39,21 @@ fn test_state(tag: &str) -> Arc<AppState> {
     state
 }
 
+fn test_state(tag: &str) -> Arc<AppState> {
+    test_state_with_secure_cookies(tag, false)
+}
+
 /// Spawn the axum app on an ephemeral port; returns the base URL.
 async fn spawn_http(state: Arc<AppState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(axum::serve(listener, build_router(state)).into_future());
+    tokio::spawn(
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
     format!("127.0.0.1:{port}")
 }
 
@@ -85,6 +96,7 @@ struct Http {
 
 struct HttpResp {
     status: u16,
+    head: String,
     body: String,
     set_cookie: Option<String>,
 }
@@ -95,6 +107,17 @@ impl Http {
     }
 
     fn request(&mut self, method: &str, path: &str, body: Option<(String, Vec<u8>)>, bearer: Option<&str>) -> HttpResp {
+        self.request_with_headers(method, path, body, bearer, &[])
+    }
+
+    fn request_with_headers(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<(String, Vec<u8>)>,
+        bearer: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> HttpResp {
         let mut stream = TcpStream::connect(&self.host).unwrap();
         stream.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
         let mut request_head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", self.host);
@@ -103,6 +126,9 @@ impl Http {
         }
         if let Some(token) = bearer {
             request_head += &format!("Authorization: Bearer {token}\r\n");
+        }
+        for (name, value) in extra_headers {
+            request_head += &format!("{name}: {value}\r\n");
         }
         let body_bytes = body.as_ref().map(|(_, bytes)| bytes.clone()).unwrap_or_default();
         if let Some((content_type, _)) = &body {
@@ -127,7 +153,7 @@ impl Http {
             .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
             .and_then(|line| line.split_once('='))
             .map(|(_, cookie_value)| cookie_value.split(';').next().unwrap_or("").trim().to_string());
-        HttpResp { status, body: body.to_string(), set_cookie }
+        HttpResp { status, head: head.to_string(), body: body.to_string(), set_cookie }
     }
 
     fn get(&mut self, path: &str) -> HttpResp {
@@ -206,12 +232,16 @@ fn create_http_lobby(http: &mut Http, name: &str, mission_ref: &str, min_players
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_login_and_cookie_auth() {
     let state = test_state("auth");
+    *state.asset_dir.lock().unwrap() = Some(PathBuf::from("/private-assets"));
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
 
-    // Health is public; protected routes demand a session.
+    // Health is public; protected routes demand a session. Public setup
+    // status does not disclose the host asset path.
     assert_eq!(http.get("/api/health").status, 200);
     assert_eq!(http.get("/api/missions").status, 428); // setup incomplete
+    let status: Value = serde_json::from_str(&http.get("/api/setup/status").body).unwrap();
+    assert!(status["asset_dir"].is_null(), "{status}");
 
     // First-run setup.
     let response = http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
@@ -230,10 +260,79 @@ async fn setup_login_and_cookie_auth() {
 
     assert_eq!(http.get("/api/auth/me").status, 200);
     assert_eq!(http.get("/api/missions").status, 200);
+    let status: Value = serde_json::from_str(&http.get("/api/setup/status").body).unwrap();
+    assert_eq!(status["asset_dir"], "/private-assets", "{status}");
+
+    // Security audit entries carry peer metadata for network-originated auth actions.
+    let audit: Value = serde_json::from_str(&http.get("/api/audit").body).unwrap();
+    assert!(
+        audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["action"] == "login"
+                && entry["detail"] == "admin login failed"
+                && entry["remote_addr"].as_str().unwrap_or("").starts_with("127.0.0.1:")
+        }),
+        "{audit}"
+    );
+    assert!(
+        audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["action"] == "login"
+                && entry["detail"] == "admin login succeeded"
+                && entry["remote_addr"].as_str().unwrap_or("").starts_with("127.0.0.1:")
+        }),
+        "{audit}"
+    );
 
     // Logout invalidates.
     assert_eq!(http.request("POST", "/api/auth/logout", None, None).status, 200);
     assert_eq!(http.get("/api/missions").status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_security_headers_and_origin_guard() {
+    let state = test_state("web-security");
+    let host = spawn_http(state).await;
+    let mut http = Http::new(&host);
+
+    let response = http.get("/api/health");
+    assert_eq!(response.status, 200);
+    let head = response.head.to_ascii_lowercase();
+    assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+    assert!(head.contains("referrer-policy: no-referrer"), "{head}");
+    assert!(head.contains("x-frame-options: deny"), "{head}");
+    assert!(head.contains("content-security-policy:"), "{head}");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+
+    let body = Some(("application/json".to_string(), json!({"password": "s3cret-password"}).to_string().into_bytes()));
+    let hostile = http.request_with_headers(
+        "POST",
+        "/api/setup",
+        body.clone(),
+        None,
+        &[("Origin", "https://attacker.example")],
+    );
+    assert_eq!(hostile.status, 403, "{}", hostile.body);
+    let same_origin = http.request_with_headers(
+        "POST",
+        "/api/setup",
+        body,
+        None,
+        &[("Origin", &format!("http://{host}"))],
+    );
+    assert_eq!(same_origin.status, 200, "{}", same_origin.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secure_cookie_mode_marks_cookies_and_sends_hsts() {
+    let state = test_state_with_secure_cookies("secure-cookies", true);
+    let host = spawn_http(state).await;
+    let mut http = Http::new(&host);
+    assert_eq!(http.post_json("/api/setup", &json!({"password": "s3cret-password"})).status, 200);
+    let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let head = response.head.to_ascii_lowercase();
+    assert!(head.contains("cg_session="), "{head}");
+    assert!(head.contains("; secure"), "{head}");
+    assert!(head.contains("strict-transport-security: max-age=31536000"), "{head}");
 }
 
 /// RETAIL WRITE PROTECTION contract: it must be impossible — at the type
@@ -341,6 +440,26 @@ async fn retail_missions_are_write_proof() {
     assert!(dirs.contains(&new_id));
 }
 
+#[test]
+fn mission_store_enforces_count_and_document_bounds() {
+    let dir = temp_data_dir("mission-store-limits");
+    let mut store = MissionStore::load(&dir).unwrap();
+    let blank = || cg_mission_edit::MissionDocument {
+        stem: "TEST01".into(),
+        ..Default::default()
+    };
+    for _ in 0..256 {
+        store.insert(blank()).expect("mission within count quota");
+    }
+    let count_error = store.insert(blank()).expect_err("mission count quota");
+    assert!(count_error.to_string().contains("count limit"), "{count_error}");
+
+    let mut exploding = blank();
+    exploding.trailing_separators = 1_000_000;
+    let bounds_error = store.insert(exploding).expect_err("separator expansion rejected");
+    assert!(bounds_error.to_string().contains("trailing separators"), "{bounds_error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bearer_scope_enforcement() {
     let state = test_state("scopes");
@@ -394,6 +513,25 @@ async fn mcp_bearer_scope_enforcement() {
         Some(&write_tok),
     );
     assert_eq!(denied.status, 401);
+
+    let audit: Value = serde_json::from_str(&http.get("/api/audit").body).unwrap();
+    assert!(
+        audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["action"] == "token_create"
+                && entry["subject"] == token_id.to_string()
+                && entry["detail"].as_str().unwrap_or("").contains("writer")
+                && entry["remote_addr"].as_str().unwrap_or("").starts_with("127.0.0.1:")
+        }),
+        "{audit}"
+    );
+    assert!(
+        audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["action"] == "token_revoke"
+                && entry["subject"] == token_id.to_string()
+                && entry["remote_addr"].as_str().unwrap_or("").starts_with("127.0.0.1:")
+        }),
+        "{audit}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -447,6 +585,17 @@ async fn mcp_create_place_validate_save_e2e() {
     // delete_unit cleans up.
     let response = http.mcp(&token, &rpc_tool(6, "delete_unit", json!({"mission_id": mission_id, "placement_id": placement_id})));
     assert_eq!(tool_json(&response)["diff"]["op"], "delete_unit");
+
+    // Mutating MCP calls record the authorization scope used for the action.
+    let audit: Value = serde_json::from_str(&http.get("/api/audit").body).unwrap();
+    assert!(
+        audit["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["action"] == "delete_unit"
+                && entry["scope"] == "editor:write"
+                && entry["remote_addr"].as_str().unwrap_or("").starts_with("127.0.0.1:")
+        }),
+        "{audit}"
+    );
 }
 
 // ---- game protocol ------------------------------------------------------
@@ -475,6 +624,7 @@ impl Bot {
                 "advanced_cannon".to_string(),
                 proto::CAPABILITY_MISSION_SYNC.to_string(),
                 proto::CAPABILITY_MULTIPLAYER.to_string(),
+                proto::CAPABILITY_JOIN_AUTH.to_string(),
             ],
         )
         .await
@@ -514,13 +664,43 @@ impl Bot {
             version: proto::PROTO_VERSION,
             lobby_id,
             player_name: name.to_string(),
-            password: password.to_string(),
+            // Passwords are never serialized into JOIN. When the server
+            // challenges, the password is used only in the local proof below.
+            password: String::new(),
             mission_sha256: "skip".to_string(),
             capabilities: capabilities.to_vec(),
             codec_version,
         };
-        proto::write_frame(&mut writer, &Frame::json(ty::JOIN, &join)).await.map_err(|err| err.to_string())?;
-        let frame = proto::read_frame(&mut reader).await.map_err(|err| err.to_string())?.ok_or("eof")?;
+        let join_frame = Frame::json(ty::JOIN, &join);
+        let join_sha256 = cg_server::security::sha256_hex(&join_frame.payload);
+        proto::write_frame(&mut writer, &join_frame).await.map_err(|err| err.to_string())?;
+        let mut frame = proto::read_frame(&mut reader).await.map_err(|err| err.to_string())?.ok_or("eof")?;
+        if frame.ty == ty::JOIN_CHALLENGE {
+            let challenge: proto::JoinChallenge = frame.parse_json().map_err(|err| err)?;
+            if challenge.scheme != proto::JOIN_AUTH_SCHEME {
+                return Err(format!("unsupported join auth scheme {:?}", challenge.scheme));
+            }
+            if challenge.join_sha256 != join_sha256 {
+                return Err("join challenge transcript hash mismatch".to_string());
+            }
+            let salted = format!("{}{}", challenge.password_salt, password);
+            let password_hash = cg_server::security::sha256_hex(salted.as_bytes());
+            let proof_input = format!(
+                "{}|{}|{}|{}",
+                proto::JOIN_AUTH_SCHEME,
+                challenge.nonce,
+                challenge.join_sha256,
+                password_hash
+            );
+            let response = cg_server::security::sha256_hex(proof_input.as_bytes());
+            proto::write_frame(
+                &mut writer,
+                &Frame::json(ty::JOIN_AUTH, &proto::JoinAuth { response }),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            frame = proto::read_frame(&mut reader).await.map_err(|err| err.to_string())?.ok_or("eof")?;
+        }
         match frame.ty {
             ty::JOIN_ACCEPT => {
                 let accept: proto::JoinAccept = frame.parse_json().map_err(|err| err)?;
@@ -808,9 +988,137 @@ async fn lobby_password_accept_reject() {
     let empty = Bot::join(&addr, 1, "intruder2", "").await;
     assert!(empty.is_err());
 
-    // Correct password accepted.
+    // A legacy client that serializes the password into JOIN is rejected
+    // before any challenge is issued; passwords must never cross the wire.
+    let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let plaintext_join = JoinRequest {
+        version: proto::PROTO_VERSION,
+        lobby_id: 1,
+        player_name: "legacy".into(),
+        password: "hunter2".into(),
+        mission_sha256: "skip".into(),
+        capabilities: vec![
+            proto::CAPABILITY_MISSION_SYNC.to_string(),
+            proto::CAPABILITY_MULTIPLAYER.to_string(),
+            proto::CAPABILITY_JOIN_AUTH.to_string(),
+        ],
+        codec_version: proto::CODEC_VERSION,
+    };
+    proto::write_frame(&mut writer, &Frame::json(ty::JOIN, &plaintext_join)).await.unwrap();
+    let frame = proto::read_frame(&mut reader).await.unwrap().unwrap();
+    assert_eq!(frame.ty, ty::JOIN_REJECT);
+    let reject: Value = frame.parse_json().unwrap();
+    assert_eq!(reject["reason"], "plaintext join passwords are not accepted");
+
+    // Correct password accepted through the nonce-bound proof.
     let good = Bot::join(&addr, 1, "friend", "hunter2").await;
     assert!(good.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lobby_password_failures_are_throttled() {
+    let mgr = test_lobby_manager();
+    let addr = spawn_game(mgr.clone()).await;
+    mgr.create(test_lobby_spec("throttled-secret", 1, 4, Some("hunter2"))).unwrap();
+
+    for _ in 0..5 {
+        assert!(Bot::join(&addr, 1, "intruder", "wrong").await.is_err());
+    }
+    let throttled = Bot::join(&addr, 1, "friend", "hunter2")
+        .await
+        .err()
+        .expect("correct password must remain throttled after repeated failures");
+    assert!(throttled.contains("too many bad join passwords"), "{throttled}");
+    assert_eq!(mgr.get(1).unwrap().player_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_players_limits_available_seats() {
+    let mgr = test_lobby_manager();
+    let addr = spawn_game(mgr.clone()).await;
+    mgr.create(test_lobby_spec("one-seat", 1, 1, None)).unwrap();
+
+    let _first = Bot::join(&addr, 1, "first", "").await.expect("first join");
+    let second = Bot::join(&addr, 1, "second", "")
+        .await
+        .err()
+        .expect("second join must exceed max_players");
+    assert!(second.contains("lobby full"), "{second}");
+    assert_eq!(mgr.get(1).unwrap().player_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kicked_peer_gets_rejoin_cooldown_and_bad_slot_kick_is_safe() {
+    let mgr = test_lobby_manager();
+    let addr = spawn_game(mgr.clone()).await;
+    let lobby = mgr.create(test_lobby_spec("kicks", 1, 4, None)).unwrap();
+
+    assert!(!lobby.kick(9), "empty in-range slot cannot be kicked");
+    assert!(!lobby.kick(250), "out-of-range slot must not panic");
+    let bot = Bot::join(&addr, 1, "trouble", "").await.expect("join");
+    assert!(lobby.kick(bot.slot));
+    let rejoin = Bot::join(&addr, 1, "trouble", "")
+        .await
+        .err()
+        .expect("kicked peer must not instantly rejoin");
+    assert!(rejoin.contains("wait before rejoining"), "{rejoin}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_is_validated_and_rate_limited() {
+    let mgr = test_lobby_manager();
+    let addr = spawn_game(mgr.clone()).await;
+    mgr.create(test_lobby_spec("chat", 1, 4, None)).unwrap();
+    let mut alice = Bot::join(&addr, 1, "alice", "").await.expect("alice join");
+    let mut bob = Bot::join(&addr, 1, "bob", "").await.expect("bob join");
+
+    alice.send_frame(ty::CHAT, b"hello".to_vec()).await;
+    let first = bob.wait_for(2000, |frame| frame.ty == ty::CHAT).await.expect("first chat");
+    assert_eq!(first.payload, [vec![alice.slot], b"hello".to_vec()].concat());
+
+    alice.send_frame(ty::CHAT, b"bad\x1bmessage".to_vec()).await;
+    assert!(bob.wait_for(150, |frame| frame.ty == ty::CHAT).await.is_none(), "control chat must not broadcast");
+
+    for index in 0..5 {
+        alice.send_frame(ty::CHAT, format!("burst{index}").into_bytes()).await;
+    }
+    // The initial hello consumed one slot in the five-second window, so only
+    // three burst messages may broadcast; the rest are dropped server-side.
+    for _ in 0..3 {
+        assert!(bob.wait_for(1000, |frame| frame.ty == ty::CHAT).await.is_some(), "allowed burst chat missing");
+    }
+    assert!(bob.wait_for(250, |frame| frame.ty == ty::CHAT).await.is_none(), "rate-limited chat broadcast");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prejoin_lobby_list_is_compact_and_bounded() {
+    let mgr = test_lobby_manager();
+    let addr = spawn_game(mgr.clone()).await;
+    mgr.create(test_lobby_spec("browse", 1, 4, None)).unwrap();
+
+    let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    proto::write_frame(&mut writer, &Frame { ty: ty::LOBBY_LIST_REQ, payload: Vec::new() }).await.unwrap();
+    let frame = proto::read_frame(&mut reader).await.unwrap().unwrap();
+    assert_eq!(frame.ty, ty::LOBBY_LIST);
+    let list: Value = frame.parse_json().unwrap();
+    let lobby = &list["lobbies"][0];
+    assert_eq!(lobby["name"], "browse");
+    for key in ["positions", "entities", "modern_stats", "outbound_drops"] {
+        assert!(lobby.get(key).is_none(), "prejoin summary leaks {key}: {lobby}");
+    }
+
+    let mut rejected = None;
+    for _ in 0..4 {
+        proto::write_frame(&mut writer, &Frame { ty: ty::LOBBY_LIST_REQ, payload: Vec::new() }).await.unwrap();
+        let frame = proto::read_frame(&mut reader).await.unwrap().unwrap();
+        if frame.ty == ty::JOIN_REJECT {
+            rejected = Some(frame.parse_json::<Value>().unwrap()["reason"].as_str().unwrap_or("").to_string());
+            break;
+        }
+    }
+    assert_eq!(rejected.as_deref(), Some("too many lobby list requests"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1102,6 +1410,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        secure_cookies: false,
     });
     let (_host, mut http) = admin_http(state.clone()).await;
     let mission_id = create_custom_mission(&mut http, "defaults", "Defaults");
@@ -1172,6 +1481,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        secure_cookies: false,
     });
     let defaults = reloaded.lobby_defaults();
     assert_eq!(defaults.mode, "melee");
@@ -1702,7 +2012,7 @@ async fn retail_mission_swap_resyncs_connected_client() {
     };
     retail_doc.ai_types.push("PLAYER".into());
     let resource = cg_mission_edit::export_pff(&retail_doc).unwrap();
-    let empty = cg_mission_edit::pff_write::build_pff(&[]).unwrap();
+    let empty = cg_mission_edit::pff_write::build_pff(&[("DUMMY.TXT", b"")]).unwrap();
     for (name, bytes) in [("cgold", empty), ("resource", resource)] {
         let response = http.request(
             "POST",

@@ -2,7 +2,7 @@ use cg_render::Terrain;
 use cg_shell::wgpu;
 use cg_shell::GpuWorldViewport;
 
-use super::object::{push_object_vertices, vertex_bytes};
+use super::object::push_object_vertices;
 use super::projection::camera_basis;
 use super::renderer::GpuWorldRenderer;
 use super::uniforms::uniform_bytes;
@@ -74,6 +74,7 @@ impl GpuWorldRenderer {
                 viewport.surface_width, viewport.surface_height,
             ));
         }
+        self.ensure_world_texture(device, viewport.surface_width, viewport.surface_height);
         self.ensure_msaa(device, viewport.surface_width, viewport.surface_height);
         self.ensure_depth(device, viewport.surface_width, viewport.surface_height);
         self.ensure_clouds(device, queue, clouds);
@@ -107,8 +108,6 @@ impl GpuWorldRenderer {
             ),
         );
 
-        let mut opaque_vertices = Vec::new();
-        let mut translucent_vertices = Vec::new();
         push_object_vertices(
             scene,
             palette,
@@ -119,13 +118,14 @@ impl GpuWorldRenderer {
             viewport.source_height as f32,
             &mut self.object_atlas,
             queue,
-            &mut opaque_vertices,
-            &mut translucent_vertices,
+            &mut self.object_scratch,
+            &mut self.object_opaque_bytes,
+            &mut self.object_translucent_bytes,
         );
-        let opaque_count = opaque_vertices.len() as u32;
-        let translucent_count = translucent_vertices.len() as u32;
-        let vertex_bytes = vertex_bytes(&opaque_vertices, &translucent_vertices);
-        let required_capacity = vertex_bytes.len().max(INITIAL_VERTEX_CAPACITY);
+        let opaque_count = (self.object_opaque_bytes.len() / 60) as u32;
+        let translucent_count = (self.object_translucent_bytes.len() / 60) as u32;
+        let required_capacity = (self.object_opaque_bytes.len() + self.object_translucent_bytes.len())
+            .max(INITIAL_VERTEX_CAPACITY);
         let vertex_slot = if tads_slot {
             &mut self.tads_vertex_buffer
         } else {
@@ -147,8 +147,15 @@ impl GpuWorldRenderer {
         let Some((vertex_buffer, _)) = vertex_slot.as_ref() else {
             return Err("GPU object vertex buffer was not created".to_string());
         };
-        if !vertex_bytes.is_empty() {
-            queue.write_buffer(vertex_buffer, 0, &vertex_bytes);
+        if !self.object_opaque_bytes.is_empty() {
+            queue.write_buffer(vertex_buffer, 0, &self.object_opaque_bytes);
+        }
+        if !self.object_translucent_bytes.is_empty() {
+            queue.write_buffer(
+                vertex_buffer,
+                self.object_opaque_bytes.len() as u64,
+                &self.object_translucent_bytes,
+            );
         }
         let bind_group_slot = if tads_slot {
             &self.tads_bind_group
@@ -161,12 +168,20 @@ impl GpuWorldRenderer {
         let Some((_, depth_view, _, _)) = self.depth_texture.as_ref() else {
             return Err("GPU depth target was not created".to_string());
         };
+        let scene_target = if self.fxaa_enabled {
+            let Some((_, world_view, _, _, _)) = self.world_texture.as_ref() else {
+                return Err("GPU postprocess world target was not created".to_string());
+            };
+            world_view
+        } else {
+            target
+        };
         let color_view = self
             .msaa_texture
             .as_ref()
             .map(|(_, view, _, _)| view)
-            .unwrap_or(target);
-        let resolve_target = (self.sample_count != 1).then_some(target);
+            .unwrap_or(scene_target);
+        let resolve_target = (self.sample_count != 1).then_some(scene_target);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("comanche_gpu_world_pass"),
@@ -185,8 +200,8 @@ impl GpuWorldRenderer {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -216,8 +231,10 @@ impl GpuWorldRenderer {
                 pass.draw(opaque_count..opaque_count + translucent_count, 0..1);
             }
         }
-        pass.set_pipeline(&self.cloud_pipeline);
-        pass.draw(0..3, 0..1);
+        if clouds.is_some_and(|clouds| clouds.altitude != 0 && !clouds.mips.is_empty()) {
+            pass.set_pipeline(&self.cloud_pipeline);
+            pass.draw(0..3, 0..1);
+        }
         Ok(())
     }
 }

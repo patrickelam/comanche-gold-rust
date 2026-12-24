@@ -309,8 +309,91 @@ pub(crate) const OBJECT_DISTANCE_KEY: &str = "object_distance";
 /// Experimental hardware world-renderer toggle. This is presentation-only:
 /// CPU remains the canonical/headless renderer and the default.
 pub(crate) const GPU_RENDERER_KEY: &str = "gpu_renderer";
-/// Optional 4x MSAA for the experimental hardware world renderer.
+/// Legacy boolean 4x MSAA toggle for the experimental hardware world
+/// renderer. New configs use `gpu_msaa`; this key remains a read-only
+/// migration source.
 pub(crate) const GPU_ANTI_ALIASING_KEY: &str = "gpu_anti_aliasing";
+/// Hardware world-renderer MSAA mode: `off`, `2x`, or `4x`.
+pub(crate) const GPU_MSAA_KEY: &str = "gpu_msaa";
+/// Hardware world-renderer FXAA post-process toggle.
+pub(crate) const GPU_FXAA_KEY: &str = "gpu_fxaa";
+
+/// User-selectable MSAA mode for the hardware world renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuMsaaMode {
+    Off,
+    X2,
+    X4,
+}
+
+impl GpuMsaaMode {
+    pub(crate) fn sample_count(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::X2 => "2X",
+            Self::X4 => "4X",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "1" | "1x" | "false" | "no" => Some(Self::Off),
+            "2" | "2x" => Some(Self::X2),
+            "4" | "4x" | "on" | "true" | "yes" => Some(Self::X4),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::X2 => "2x",
+            Self::X4 => "4x",
+        }
+    }
+
+    /// Runtime fallback for a hand-edited or migrated mode unsupported by the
+    /// active presentation format: choose the nearest lower supported mode.
+    pub(crate) fn supported_fallback(self, supports_2x: bool, supports_4x: bool) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::X2 if supports_2x => Self::X2,
+            Self::X2 => Self::Off,
+            Self::X4 if supports_4x => Self::X4,
+            Self::X4 if supports_2x => Self::X2,
+            Self::X4 => Self::Off,
+        }
+    }
+
+    /// Cycle through the modes available on the active presentation format.
+    /// Unsupported sample counts are skipped rather than displayed.
+    pub(crate) fn cycle(self, forward: bool, supports_2x: bool, supports_4x: bool) -> Self {
+        let mut modes = Vec::with_capacity(3);
+        modes.push(Self::Off);
+        if supports_2x {
+            modes.push(Self::X2);
+        }
+        if supports_4x {
+            modes.push(Self::X4);
+        }
+        let current = self.supported_fallback(supports_2x, supports_4x);
+        let index = modes
+            .iter()
+            .position(|mode| *mode == current)
+            .unwrap_or(0) as i32;
+        let count = modes.len() as i32;
+        let next = if forward { index + 1 } else { index - 1 }.rem_euclid(count);
+        modes[next as usize]
+    }
+}
 
 /// Effective `[enhancements]` settings as the Options screen edits them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,8 +407,10 @@ pub(crate) struct EnhancementSettings {
     pub object_distance_level: u8,
     /// Experimental hardware world renderer. Off by default.
     pub gpu_renderer: bool,
-    /// 4x MSAA in the hardware world renderer. Off by default.
-    pub gpu_anti_aliasing: bool,
+    /// MSAA mode in the hardware world renderer. Off by default.
+    pub gpu_msaa: GpuMsaaMode,
+    /// FXAA post-process in the hardware world renderer. Off by default.
+    pub gpu_fxaa: bool,
 }
 
 impl EnhancementSettings {
@@ -337,7 +422,8 @@ impl EnhancementSettings {
             terrain_distance_level: 0,
             object_distance_level: 0,
             gpu_renderer: false,
-            gpu_anti_aliasing: false,
+            gpu_msaa: GpuMsaaMode::Off,
+            gpu_fxaa: false,
         }
     }
 
@@ -368,7 +454,15 @@ impl EnhancementSettings {
             terrain_distance_level: channel(TERRAIN_DISTANCE_KEY),
             object_distance_level: channel(OBJECT_DISTANCE_KEY),
             gpu_renderer: config.bool_or("enhancements", GPU_RENDERER_KEY, false),
-            gpu_anti_aliasing: config.bool_or("enhancements", GPU_ANTI_ALIASING_KEY, false),
+            gpu_msaa: config
+                .get("enhancements", GPU_MSAA_KEY)
+                .and_then(GpuMsaaMode::parse)
+                .unwrap_or(if config.bool_or("enhancements", GPU_ANTI_ALIASING_KEY, false) {
+                    GpuMsaaMode::X4
+                } else {
+                    GpuMsaaMode::Off
+                }),
+            gpu_fxaa: config.bool_or("enhancements", GPU_FXAA_KEY, false),
         }
     }
 }
@@ -422,8 +516,13 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
         ),
         (
             "enhancements".to_string(),
-            GPU_ANTI_ALIASING_KEY.to_string(),
-            bool_text(settings.gpu_anti_aliasing),
+            GPU_MSAA_KEY.to_string(),
+            settings.gpu_msaa.as_config_value().to_string(),
+        ),
+        (
+            "enhancements".to_string(),
+            GPU_FXAA_KEY.to_string(),
+            bool_text(settings.gpu_fxaa),
         ),
     ]
 }
@@ -454,16 +553,17 @@ pub(crate) fn persist_gpu_renderer(enabled: bool) -> io::Result<()> {
     )])
 }
 
-/// Persist only the live MSAA bit changed by BAR0's Anti-Aliasing row.
-/// Like `persist_gpu_renderer`, this avoids rewriting unrelated enhancement
-/// keys from a mission session that does not own their interactive frontend
-/// state.
-pub(crate) fn persist_gpu_anti_aliasing(enabled: bool) -> io::Result<()> {
-    write_config_edits(&[(
-        "enhancements",
-        GPU_ANTI_ALIASING_KEY,
-        bool_text(enabled).as_str(),
-    )])
+/// Persist only the live AA settings changed by BAR0's VIDEO rows. Like
+/// `persist_gpu_renderer`, this avoids rewriting unrelated enhancement keys
+/// from a mission session that does not own their interactive frontend state.
+pub(crate) fn persist_gpu_antialiasing_settings(
+    msaa: GpuMsaaMode,
+    fxaa: bool,
+) -> io::Result<()> {
+    write_config_edits(&[
+        ("enhancements", GPU_MSAA_KEY, msaa.as_config_value()),
+        ("enhancements", GPU_FXAA_KEY, bool_text(fxaa).as_str()),
+    ])
 }
 
 /// Persist only the live render-distance levels changed by BAR0's VIDEO
@@ -935,7 +1035,8 @@ mod tests {
         assert!(settings.enhanced_rockets);
         assert!(settings.advanced_cannon);
         assert!(settings.gpu_renderer);
-        assert!(settings.gpu_anti_aliasing);
+        assert_eq!(settings.gpu_msaa, GpuMsaaMode::X4);
+        assert!(!settings.gpu_fxaa);
         assert_eq!(settings.terrain_distance_level, 0);
         assert_eq!(settings.object_distance_level, 0);
         // Legacy boolean spellings still parse: true maps to the original
@@ -954,10 +1055,26 @@ mod tests {
         let migrated = EnhancementSettings::from_config(Some(&int_config));
         assert_eq!(migrated.terrain_distance_level, 4);
         assert_eq!(migrated.object_distance_level, 4);
-        let max_config = Config::parse("[enhancements]\nterrain_distance = 6\nobject_distance = 99\n");
+        let max_config = Config::parse("[enhancements]\nterrain_distance = 8\nobject_distance = 99\n");
         let migrated = EnhancementSettings::from_config(Some(&max_config));
-        assert_eq!(migrated.terrain_distance_level, 6);
-        assert_eq!(migrated.object_distance_level, 6);
+        assert_eq!(migrated.terrain_distance_level, 8);
+        assert_eq!(migrated.object_distance_level, 8);
+        // Existing level-6 configurations retain their original 5x meaning;
+        // the added high-end options occupy levels 7 and 8.
+        let level6_config = Config::parse("[enhancements]\nobject_distance = 6\n");
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&level6_config)).object_distance_level,
+            6
+        );
+
+        // The explicit MSAA key wins over the legacy boolean migration source;
+        // FXAA is independent and defaults off.
+        let aa_config = Config::parse(
+            "[enhancements]\ngpu_anti_aliasing = true\ngpu_msaa = 2x\ngpu_fxaa = true\n",
+        );
+        let aa_settings = EnhancementSettings::from_config(Some(&aa_config));
+        assert_eq!(aa_settings.gpu_msaa, GpuMsaaMode::X2);
+        assert!(aa_settings.gpu_fxaa);
 
         let edits = enhancement_edits(&settings);
         let edit_refs: Vec<(&str, &str, &str)> = edits
@@ -971,6 +1088,21 @@ mod tests {
         // when present, preserving unrelated lines.
         assert!(updated.contains("resolution = 640x480"));
         assert!(updated.contains("[enhancements]"));
+    }
+
+    #[test]
+    fn msaa_cycling_skips_unsupported_modes_and_starts_from_the_displayed_fallback() {
+        assert_eq!(GpuMsaaMode::Off.cycle(true, true, true), GpuMsaaMode::X2);
+        assert_eq!(GpuMsaaMode::X2.cycle(true, true, true), GpuMsaaMode::X4);
+        assert_eq!(GpuMsaaMode::X4.cycle(true, true, true), GpuMsaaMode::Off);
+        assert_eq!(GpuMsaaMode::Off.cycle(true, false, true), GpuMsaaMode::X4);
+        assert_eq!(GpuMsaaMode::Off.cycle(true, true, false), GpuMsaaMode::X2);
+        // A hand-edited 4x selection displays as its 2x fallback on an
+        // adapter without 4x. Cycling starts from that displayed mode rather
+        // than consuming one invisible press merely to rewrite the config.
+        assert_eq!(GpuMsaaMode::X4.cycle(true, true, false), GpuMsaaMode::Off);
+        assert_eq!(GpuMsaaMode::X4.cycle(false, true, false), GpuMsaaMode::Off);
+        assert_eq!(GpuMsaaMode::X2.cycle(true, false, false), GpuMsaaMode::Off);
     }
 
     #[test]
@@ -1022,7 +1154,8 @@ mod tests {
             terrain_distance_level: 0,
             object_distance_level: 4,
             gpu_renderer: false,
-            gpu_anti_aliasing: false,
+            gpu_msaa: GpuMsaaMode::Off,
+            gpu_fxaa: false,
         };
         let edits = enhancement_edits(&settings);
         assert!(edits

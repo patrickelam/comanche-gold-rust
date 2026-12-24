@@ -147,6 +147,40 @@ pub fn build_palette_adaptation_tables(
     tables
 }
 
+#[inline]
+fn adapt_color_with_tables(
+    color: [u8; 3],
+    saturation: u8,
+    tables: &[[u8; 256]; 3],
+) -> [u8; 3] {
+    let r = color[0] as i32;
+    let g = color[1] as i32;
+    let b = color[2] as i32;
+    let luminance = (r + 2 * g + b) >> 2;
+    let mut out = [0u8; 3];
+    for channel in 0..3 {
+        let component = color[channel] as i32;
+        let adjusted = (((component - luminance) * saturation as i32) >> 7) + luminance;
+        let adjusted = adjusted.clamp(0, u8::MAX as i32) as usize;
+        out[channel] = tables[channel][adjusted];
+    }
+    out
+}
+
+/// Apply oracle palette adaptation `0041b4f1` to one RGB color. This is the
+/// same transform used for decoded indexed-image palettes, flat-face color
+/// probes, and fixed effect color probes before nearest-color negotiation
+/// into the mission master palette.
+pub fn adapt_color(
+    color: [u8; 3],
+    brightness: u8,
+    saturation: u8,
+    rgb: [u8; 3],
+) -> [u8; 3] {
+    let tables = build_palette_adaptation_tables(brightness, rgb);
+    adapt_color_with_tables(color, saturation, &tables)
+}
+
 /// Apply oracle palette adaptation `0041b4ec` to one decoded indexed-image
 /// palette. Saturation is applied around the truncating `(r + 2g + b) >> 2`
 /// luminance in signed fixed-point arithmetic before the three channel lookup
@@ -161,16 +195,7 @@ pub fn adapt_palette(
     let tables = build_palette_adaptation_tables(brightness, rgb);
     let mut out = [[0u8; 3]; 256];
     for (index, entry) in palette.iter().enumerate() {
-        let r = entry[0] as i32;
-        let g = entry[1] as i32;
-        let b = entry[2] as i32;
-        let luminance = (r + 2 * g + b) >> 2;
-        for channel in 0..3 {
-            let component = entry[channel] as i32;
-            let adjusted = (((component - luminance) * saturation as i32) >> 7) + luminance;
-            let adjusted = adjusted.clamp(0, u8::MAX as i32) as usize;
-            out[index][channel] = tables[channel][adjusted];
-        }
+        out[index] = adapt_color_with_tables(*entry, saturation, &tables);
     }
     out
 }
@@ -500,6 +525,12 @@ mod tests {
         assert_eq!(adapted[1], [60, 42, 34]);
         assert_eq!(adapted[2], [255, 106, 12]);
         assert_eq!(adapted[3], [44, 30, 24]);
+    }
+
+    #[test]
+    fn single_color_adaptation_matches_c1m4_night_green_cast() {
+        assert_eq!(adapt_color([69, 69, 69], 120, 64, [40, 160, 40]), [20, 80, 20]);
+        assert_eq!(adapt_color([140, 36, 8], 120, 64, [40, 160, 40]), [28, 52, 8]);
     }
 
     #[test]

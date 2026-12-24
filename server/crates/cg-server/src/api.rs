@@ -10,14 +10,17 @@
 
 use crate::auth;
 use crate::state::AppState;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use futures_util::StreamExt;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 mod builtin;
 mod catalog;
@@ -34,6 +37,16 @@ use missions::*;
 use ws::*;
 
 type S = Arc<AppState>;
+
+/// Retail archives are roughly 57 MiB and 145 MiB. Uploads stream to disk,
+/// but this ceiling also stops unbounded multipart-less bodies before they
+/// consume storage.
+const MAX_ARCHIVE_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+fn session_cookie_value(token: &str, max_age_secs: u64, secure: bool) -> String {
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("cg_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure_flag}")
+}
 
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({"error": msg.into()}))).into_response()
@@ -52,7 +65,7 @@ pub fn build_router(state: S) -> Router {
     // in the SPA as a bare "Failed to fetch".
     let upload = Router::new()
         .route("/api/setup/assets/{name}", post(setup_assets))
-        .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024));
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_ARCHIVE_UPLOAD_BYTES));
 
     let protected = Router::new()
         .route("/api/auth/logout", post(logout))
@@ -66,6 +79,7 @@ pub fn build_router(state: S) -> Router {
         .route("/api/terrains/{stem}/map.png", get(terrain_map))
         .route("/api/units/{stem}/preview.png", get(unit_preview))
         .route("/api/icons/{name}", get(editor_icon))
+        .route("/api/map-glyphs/{code}", get(map_glyph))
         .route("/api/missions", get(list_missions).post(create_mission))
         .route(
             "/api/missions/{id}",
@@ -111,7 +125,7 @@ pub fn build_router(state: S) -> Router {
     if !has_spa {
         app = app.fallback(builtin::page);
     }
-    app
+    app.layer(middleware::from_fn_with_state(state, web_security))
 }
 
 fn web_dir(state: &AppState) -> Option<std::path::PathBuf> {
@@ -147,6 +161,65 @@ async fn session_guard(
     }
 }
 
+/// Browser hardening applied to API and static responses. Same-origin
+/// Origin checks are deliberately semantic rather than token-based: the
+/// session cookie is already SameSite=Strict, and this catches the remaining
+/// legacy-browser/WebSocket cases without changing the admin API contract.
+async fn web_security(
+    State(state): State<S>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method_is_mutation = matches!(
+        req.method(),
+        &axum::http::Method::POST | &axum::http::Method::PUT | &axum::http::Method::PATCH | &axum::http::Method::DELETE
+    );
+    let websocket_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if (method_is_mutation || websocket_upgrade) && !same_origin_request(req.headers()) {
+        return err(StatusCode::FORBIDDEN, "cross-origin browser request rejected");
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.entry("x-content-type-options").or_insert(HeaderValue::from_static("nosniff"));
+    headers.entry("referrer-policy").or_insert(HeaderValue::from_static("no-referrer"));
+    headers.entry("x-frame-options").or_insert(HeaderValue::from_static("DENY"));
+    headers.entry("content-security-policy").or_insert(HeaderValue::from_static(
+        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:",
+    ));
+    if state.config.secure_cookies {
+        headers.entry("strict-transport-security").or_insert(HeaderValue::from_static(
+            "max-age=31536000; includeSubDomains",
+        ));
+    }
+    if path.starts_with("/api/") || path.starts_with("/ws/") || path == "/mcp" {
+        headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn same_origin_request(headers: &HeaderMap) -> bool {
+    // Native clients normally omit Origin. Browser fetch/WebSocket requests
+    // include it for the cases we guard, and `null` is not trusted.
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let Ok(origin_uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    origin_uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(host))
+}
+
 // ---- health & setup ----------------------------------------------------
 
 async fn health(State(state): State<S>) -> Json<serde_json::Value> {
@@ -157,11 +230,23 @@ async fn health(State(state): State<S>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn setup_status(State(state): State<S>) -> Json<serde_json::Value> {
+async fn setup_status(State(state): State<S>, headers: HeaderMap) -> Json<serde_json::Value> {
+    // This endpoint is necessarily reachable before authentication during
+    // first-run setup, so do not disclose host filesystem layout there. The
+    // path remains available to an authenticated administrator for settings
+    // and diagnostics.
+    let authenticated = auth::session_cookie(&headers)
+        .map(|token| state.sessions.valid(&token))
+        .unwrap_or(false);
+    let asset_dir = if authenticated {
+        state.asset_dir.lock().unwrap().clone()
+    } else {
+        None
+    };
     Json(serde_json::json!({
         "needs_password": !state.password_set(),
         "assets_present": state.assets_ready(),
-        "asset_dir": state.asset_dir.lock().unwrap().clone(),
+        "asset_dir": asset_dir,
         "needs_setup": !state.password_set() || !state.assets_ready(),
     }))
 }
@@ -171,7 +256,11 @@ struct SetupBody {
     password: String,
 }
 
-async fn setup(State(state): State<S>, Json(body): Json<SetupBody>) -> Response {
+async fn setup(
+    State(state): State<S>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<SetupBody>,
+) -> Response {
     if state.password_set() {
         return err(StatusCode::CONFLICT, "admin password already set");
     }
@@ -181,7 +270,15 @@ async fn setup(State(state): State<S>, Json(body): Json<SetupBody>) -> Response 
     match auth::hash_password(&body.password) {
         Ok(password_hash) => match state.set_password(password_hash) {
             Ok(()) => {
-                state.audit("admin", "admin", "setup", None, "admin password set".into());
+                state.audit_with_metadata(
+                    "admin",
+                    "admin",
+                    "setup",
+                    None,
+                    None,
+                    Some(peer),
+                    "admin password set".into(),
+                );
                 Json(serde_json::json!({"ok": true})).into_response()
             }
             Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -191,12 +288,15 @@ async fn setup(State(state): State<S>, Json(body): Json<SetupBody>) -> Response 
 }
 
 /// Upload one retail archive (`?name=cgold|resource` or the raw filename).
-/// Validated through `cg_asset::Pff` before committing to disk.
+/// The body streams to a private temporary file and is validated through
+/// `cg_asset::Pff` before it is atomically linked into the write-once asset
+/// name; archives are never fully buffered in memory.
 async fn setup_assets(
     State(state): State<S>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     // Before setup this endpoint is open (part of first-run wizard); once
     // an admin password exists it requires a valid session like every
@@ -212,37 +312,109 @@ async fn setup_assets(
         "resource" | "resource.pff" => "Resource.pff",
         _ => return err(StatusCode::BAD_REQUEST, "asset name must be cgold or resource"),
     };
-    if body.len() < 16 {
-        return err(StatusCode::BAD_REQUEST, "archive too small");
-    }
-    if cg_asset::Pff::open(std::io::Cursor::new(body.as_ref())).is_err() {
-        return err(StatusCode::BAD_REQUEST, "not a valid PFF archive");
-    }
     let dir = state.config.data_dir.join("assets");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    // WRITE-ONCE: `create_new` fails when the archive already exists, so
-    // this endpoint — the only code anywhere that writes a file named
-    // Cgold.pff/Resource.pff — can physically never overwrite a retail
-    // archive. Deletes/replacements are a filesystem operation, not an API.
-    let path = dir.join(fname);
-    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(f) => f,
+    let final_path = dir.join(fname);
+    if final_path.exists() {
+        return err(
+            StatusCode::CONFLICT,
+            format!("{fname} already installed — retail archives are never overwritten"),
+        );
+    }
+
+    let temp_path = dir.join(format!(".cg-upload-{}.tmp", crate::security::rand_hex(8)));
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .await
+    {
+        Ok(file) => file,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut body_stream = body.into_data_stream();
+    let mut written = 0usize;
+    let mut upload_error = None;
+    while let Some(chunk) = body_stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                written = written.saturating_add(bytes.len());
+                if written > MAX_ARCHIVE_UPLOAD_BYTES {
+                    upload_error = Some((StatusCode::PAYLOAD_TOO_LARGE, "archive upload too large".to_string()));
+                    break;
+                }
+                if let Err(e) = file.write_all(&bytes).await {
+                    upload_error = Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                    break;
+                }
+            }
+            Err(e) => {
+                upload_error = Some((StatusCode::BAD_REQUEST, format!("upload body error: {e}")));
+                break;
+            }
+        }
+    }
+    if upload_error.is_none() {
+        if let Err(e) = file.flush().await {
+            upload_error = Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    }
+    drop(file);
+    if let Some((status, message)) = upload_error {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return err(status, message);
+    }
+    if written < 16 {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return err(StatusCode::BAD_REQUEST, "archive too small");
+    }
+
+    let validation_path = temp_path.clone();
+    let valid_archive = tokio::task::spawn_blocking(move || {
+        std::fs::File::open(&validation_path)
+            .ok()
+            .and_then(|file| cg_asset::Pff::open(file).ok())
+            .is_some_and(|archive| !archive.entries().is_empty())
+    })
+    .await
+    .unwrap_or(false);
+    if !valid_archive {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return err(StatusCode::BAD_REQUEST, "not a valid PFF archive");
+    }
+
+    // WRITE-ONCE: creating a hard link fails when the final archive exists,
+    // including races with a concurrent upload. The temporary name is then
+    // unlinked, leaving only the canonical read-only asset path.
+    match std::fs::hard_link(&temp_path, &final_path) {
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
             return err(
                 StatusCode::CONFLICT,
                 format!("{fname} already installed — retail archives are never overwritten"),
             );
         }
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    if let Err(e) = std::io::Write::write_all(&mut file, &body) {
-        let _ = std::fs::remove_file(&path); // don't leave a truncated archive
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
     }
+    // A stale temporary hard-link name is harmless if unlink fails; startup
+    // cleanup removes the namespaced `.cg-upload-*.tmp` fragment later.
+    let _ = tokio::fs::remove_file(&temp_path).await;
     state.refresh_assets();
-    state.audit("admin", "admin", "setup_assets", None, format!("uploaded {fname}"));
+    state.audit_with_metadata(
+        "admin",
+        "admin",
+        "setup_assets",
+        None,
+        None,
+        Some(peer),
+        format!("uploaded {fname} ({written} bytes)"),
+    );
     Json(serde_json::json!({"ok": true, "assets_present": state.assets_ready()})).into_response()
 }
 
@@ -253,20 +425,64 @@ struct LoginBody {
     password: String,
 }
 
-async fn login(State(state): State<S>, Json(body): Json<LoginBody>) -> Response {
+async fn login(
+    State(state): State<S>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<LoginBody>,
+) -> Response {
     if !state.password_set() {
         return err(StatusCode::PRECONDITION_REQUIRED, "setup required");
     }
-    if !state.check_password(&body.password) {
+    if let Err(retry_after) = state.login_throttle.check(peer.ip()) {
+        let mut response = err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many failed logins; retry in {retry_after} seconds"),
+        );
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+    let Some(password_hash) = state.admin_password_hash() else {
+        return err(StatusCode::PRECONDITION_REQUIRED, "setup required");
+    };
+    let permit = state
+        .password_verify_permits
+        .acquire()
+        .await
+        .expect("password verification semaphore is never closed");
+    let password = body.password;
+    let valid = tokio::task::spawn_blocking(move || auth::verify_password(&password, &password_hash))
+        .await
+        .unwrap_or(false);
+    drop(permit);
+    if !valid {
+        state.login_throttle.record_failure(peer.ip());
+        state.audit_with_metadata(
+            "admin",
+            "admin",
+            "login",
+            None,
+            None,
+            Some(peer),
+            "admin login failed".into(),
+        );
         return err(StatusCode::UNAUTHORIZED, "bad password");
     }
+    state.login_throttle.record_success(peer.ip());
+    state.audit_with_metadata(
+        "admin",
+        "admin",
+        "login",
+        None,
+        None,
+        Some(peer),
+        "admin login succeeded".into(),
+    );
     let token = state.sessions.create();
     // Max-Age matches the server-side SESSION_TTL so the browser keeps the
     // credential for exactly the window the server will honor.
-    let cookie = format!(
-        "cg_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        auth::SESSION_MAX_AGE_SECS
-    );
+    let cookie = session_cookie_value(&token, auth::SESSION_MAX_AGE_SECS, state.config.secure_cookies);
     let mut resp = Json(serde_json::json!({"ok": true})).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -278,9 +494,10 @@ async fn logout(State(state): State<S>, headers: HeaderMap) -> Response {
         state.sessions.revoke(&tok);
     }
     let mut resp = Json(serde_json::json!({"ok": true})).into_response();
+    let cookie = session_cookie_value("", 0, state.config.secure_cookies);
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("cg_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        HeaderValue::from_str(&cookie).expect("session cookie attributes are valid header text"),
     );
     resp
 }
@@ -310,7 +527,8 @@ async fn list_audit(State(state): State<S>) -> Json<serde_json::Value> {
         .map(|entry| {
             serde_json::json!({
                 "unix": entry.unix, "actor": entry.actor, "identity": entry.identity,
-                "action": entry.action, "subject": entry.subject, "detail": entry.detail,
+                "action": entry.action, "subject": entry.subject, "scope": entry.scope,
+                "remote_addr": entry.remote_addr, "detail": entry.detail,
             })
         })
         .collect();
@@ -325,7 +543,11 @@ struct NewToken {
 
 const VALID_SCOPES: [&str; 3] = ["editor:read", "editor:write", "lobby:admin"];
 
-async fn create_token(State(state): State<S>, Json(body): Json<NewToken>) -> Response {
+async fn create_token(
+    State(state): State<S>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<NewToken>,
+) -> Response {
     if body.label.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "label required");
     }
@@ -339,13 +561,37 @@ async fn create_token(State(state): State<S>, Json(body): Json<NewToken>) -> Res
     }
     let (plaintext, sha256) = auth::mint_bearer();
     match state.add_token(body.label, sha256, body.scopes) {
-        Ok(record) => Json(serde_json::json!({"id": record.id, "token": plaintext})).into_response(),
+        Ok(record) => {
+            state.audit_with_metadata(
+                "admin",
+                "admin",
+                "token_create",
+                Some(record.id.to_string()),
+                None,
+                Some(peer),
+                format!("label={:?} scopes={}", record.label, record.scopes.join(",")),
+            );
+            Json(serde_json::json!({"id": record.id, "token": plaintext})).into_response()
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
-async fn revoke_token(State(state): State<S>, AxumPath(token_id): AxumPath<u64>) -> Response {
+async fn revoke_token(
+    State(state): State<S>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(token_id): AxumPath<u64>,
+) -> Response {
     if state.revoke_token(token_id) {
+        state.audit_with_metadata(
+            "admin",
+            "admin",
+            "token_revoke",
+            Some(token_id.to_string()),
+            None,
+            Some(peer),
+            String::new(),
+        );
         Json(serde_json::json!({"ok": true})).into_response()
     } else {
         err(StatusCode::NOT_FOUND, "token not found")

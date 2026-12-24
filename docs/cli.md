@@ -92,7 +92,7 @@ Useful replay options:
 - `--rng-ledger`: include shared-RNG consumption rows.
 - `--wind-rng-seed <value>`, `--wind-jitter-seed <value>`, `--rng-bump-after <N,N,...>`: validation controls for wind/RNG investigations.
 
-Replay normally runs stock behavior even when local enhancements are configured. Opt in explicitly with `--enhanced-rockets`, `--advanced-cannon`, `--enhanced-render[=0-6]`, `--terrain-render[=0-6]`, `--object-render[=0-6]`, or `--gameplay-tuning <spec>`.
+Replay normally runs stock behavior even when local enhancements are configured. Opt in explicitly with `--enhanced-rockets`, `--advanced-cannon`, `--enhanced-render[=0-8]`, `--terrain-render[=0-8]`, `--object-render[=0-8]`, or `--gameplay-tuning <spec>`.
 
 The tuning spec uses semicolon-separated `side.field=value` assignments. Sides are `player`, `allies`, and `enemies`; fields are `health`, `range`, `ammo`, and `weapons`. Example:
 
@@ -134,6 +134,7 @@ Other diagnostic entry points:
 - `debug-assets <mission>`: report atmosphere files, archive contents, decoders, placements, and models.
 - `debug-gpu-frame <mission> <ticks> <out.png>`: capture the experimental GPU presentation path.
 - `debug-menu <pff> <record> <out.png|out.ppm>`: capture a menu record.
+- `gamepad-probe [seconds]`: list connected joystick/HOTAS devices and report physical axis/button indexes for SDL mappings. See [Gamepad controls](controls.md#gamepad).
 - `dump-frontend <pff> <outdir>`: dump frontend/menu data for analysis.
 - `dump-tick0 <pff> <mission> <out.json>`: dump initial mission state.
 - `dump-audio-probe <out.json>`: dump audio-decoder probe data.

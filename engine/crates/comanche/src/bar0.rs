@@ -158,10 +158,14 @@ pub enum PauseCommand {
     /// presentation state and is persisted through `[enhancements]` by the
     /// host shell.
     ToggleGpuRenderer,
-    /// Host-only BAR6 anti-aliasing row. The 4x MSAA bit flips live - the
-    /// hardware world renderer rebuilds at the new sample count on the next
-    /// presented frame - and persists through `[enhancements]`.
-    ToggleAntiAliasing,
+    /// Host-only BAR6 MSAA row. The hardware world renderer rebuilds at the
+    /// newly selected sample count on the next presented frame and persists
+    /// through `[enhancements]`.
+    AdjustMsaa(bool),
+    /// Host-only BAR6 FXAA row. The hardware world renderer rebuilds its
+    /// post-processing path on the next presented frame and persists through
+    /// `[enhancements]`.
+    ToggleFxaa,
     /// Host-only terrain view/detail distance row. This cycles the same
     /// presentation-only level as Options → Video → Terrain Distance and is
     /// persisted through `[enhancements]` by the host shell.
@@ -205,6 +209,7 @@ impl PauseCommand {
             | Self::AdjustSfxCategory(_, forward)
             | Self::AdjustResolution(forward)
             | Self::AdjustGamma(forward)
+            | Self::AdjustMsaa(forward)
             | Self::AdjustTerrainDistance(forward)
             | Self::AdjustObjectDistance(forward) => Some(forward),
             _ => None,
@@ -219,6 +224,7 @@ impl PauseCommand {
             Self::AdjustSfxCategory(category, _) => Self::AdjustSfxCategory(category, forward),
             Self::AdjustResolution(_) => Self::AdjustResolution(forward),
             Self::AdjustGamma(_) => Self::AdjustGamma(forward),
+            Self::AdjustMsaa(_) => Self::AdjustMsaa(forward),
             Self::AdjustTerrainDistance(_) => Self::AdjustTerrainDistance(forward),
             Self::AdjustObjectDistance(_) => Self::AdjustObjectDistance(forward),
             other => other,
@@ -246,7 +252,7 @@ impl PauseCommand {
             | Self::ToggleSeeBladesFromInside
             | Self::ToggleFullScreen
             | Self::ToggleGpuRenderer
-            | Self::ToggleAntiAliasing
+            | Self::ToggleFxaa
             | Self::ToggleCheat(_) => Some(self),
             _ => None,
         }
@@ -292,11 +298,17 @@ pub struct OptionsState {
     /// Host-only presentation backend selection shown by the GPU Renderer
     /// row. This is not an oracle menu variable.
     pub gpu_renderer: bool,
-    /// Host-only 4x MSAA selection shown by the Anti-Aliasing row. This is
-    /// not an oracle menu variable.
-    pub anti_aliasing: bool,
+    /// Host-only MSAA mode shown by the MSAA row, plus the adapter-visible
+    /// choices for the active presentation format. These are not oracle menu
+    /// variables.
+    pub gpu_msaa: crate::config_store::GpuMsaaMode,
+    pub msaa_2x_supported: bool,
+    pub msaa_4x_supported: bool,
+    /// Host-only FXAA post-process selection shown by the FXAA row.
+    pub gpu_fxaa: bool,
     /// Host-only terrain and object view/detail distance levels shown by
-    /// VIDEO. These are presentation-only enhancement levels 0..=6.
+    /// VIDEO. These are presentation-only indexes into the shared
+    /// render-distance scale table.
     pub terrain_distance_level: u8,
     pub object_distance_level: u8,
     /// True while the session has a staged multiplayer link - gates BAR1's
@@ -377,6 +389,10 @@ struct BarItem {
     /// conditions, evaluated against the live options snapshot so the menu
     /// hides rows the sim state makes meaningless.
     visible: fn(&OptionsState) -> bool,
+    /// Host UI enablement gate. Disabled rows remain visible in the dim ramp
+    /// but do not activate; unlike oracle visibility conditions they leave
+    /// the row in place so unsupported presentation state stays legible.
+    enabled: fn(&OptionsState) -> bool,
 }
 
 const fn item(label: &'static str, token: &'static str, command: PauseCommand) -> BarItem {
@@ -385,11 +401,28 @@ const fn item(label: &'static str, token: &'static str, command: PauseCommand) -
         token,
         command,
         visible: always_visible,
+        enabled: always_enabled,
     }
 }
 
 fn always_visible(_: &OptionsState) -> bool {
     true
+}
+
+fn always_enabled(_: &OptionsState) -> bool {
+    true
+}
+
+/// Hardware anti-aliasing controls exist only while the GPU presentation
+/// backend is active. They stay visible but disabled on the CPU backend.
+fn gpu_renderer_only(options: &OptionsState) -> bool {
+    options.gpu_renderer
+}
+
+/// MSAA is useful only when the active adapter exposes at least one
+/// nonzero sample count for the presentation format.
+fn gpu_msaa_available(options: &OptionsState) -> bool {
+    gpu_renderer_only(options) && (options.msaa_2x_supported || options.msaa_4x_supported)
 }
 
 /// BAR4's `|I=0<` gate: the overtorque row appears only under the Advanced
@@ -428,6 +461,7 @@ const GAME_ITEMS: &[BarItem] = &[
         token: "RMIS",
         command: PauseCommand::Restart,
         visible: single_player_only,
+        enabled: always_enabled,
     },
     item("About Comanche Gold", "ABOU", PauseCommand::About),
     item("End Mission", "ABRT", PauseCommand::EndMission),
@@ -436,6 +470,7 @@ const GAME_ITEMS: &[BarItem] = &[
         token: "DISC",
         command: PauseCommand::Disconnect,
         visible: multiplayer_only,
+        enabled: always_enabled,
     },
     item("Exit Game", "EXIT", PauseCommand::ExitGame),
 ];
@@ -457,6 +492,7 @@ const OPTIONS_ITEMS: &[BarItem] = &[
         token: "OVTQ",
         command: PauseCommand::ToggleOvertorqueLimiter,
         visible: advanced_flight_only,
+        enabled: always_enabled,
     },
 ];
 
@@ -547,7 +583,20 @@ const VIDEO_ITEMS: &[BarItem] = &[
     item("Gamma (+/-)", "GAMA", PauseCommand::AdjustGamma(true)),
     item("Resolution", "VRES", PauseCommand::AdjustResolution(true)),
     item("GPU Renderer", "GPUR", PauseCommand::ToggleGpuRenderer),
-    item("Anti-Aliasing", "AALS", PauseCommand::ToggleAntiAliasing),
+    BarItem {
+        label: "MSAA",
+        token: "MSAA",
+        command: PauseCommand::AdjustMsaa(true),
+        visible: always_visible,
+        enabled: gpu_msaa_available,
+    },
+    BarItem {
+        label: "FXAA",
+        token: "FXAA",
+        command: PauseCommand::ToggleFxaa,
+        visible: always_visible,
+        enabled: gpu_renderer_only,
+    },
     item(
         "Terrain Distance",
         "TDST",
@@ -832,6 +881,9 @@ impl PauseOverlay {
                     {
                         self.item = Some(row);
                         self.focus = MenuFocus::Item;
+                        if !(items[row].enabled)(options) {
+                            return PauseCommand::None;
+                        }
                         return self.activate(items[row].command);
                     }
                 }
@@ -936,7 +988,9 @@ impl PauseOverlay {
         }
         let row = self.item.unwrap_or(row).min(items.len() - 1);
         self.item = Some(row);
-        let row_command = items[row].command;
+        let row_item = items[row];
+        let row_enabled = (row_item.enabled)(options);
+        let row_command = row_item.command;
 
         // Item focus gives horizontal input to the selected option. Cyclic
         // rows take left/right as decrement/increment; two-state rows toggle;
@@ -944,7 +998,7 @@ impl PauseOverlay {
         // pad's D-pad left/right edges join the keyboard arrows here.
         let adjust_left = left || pad_value_left;
         let adjust_right = right || pad_value_right;
-        if adjust_left || adjust_right {
+        if row_enabled && (adjust_left || adjust_right) {
             if let Some(command) = row_command.horizontal_adjustment(!adjust_left) {
                 return self.activate(command);
             }
@@ -955,13 +1009,13 @@ impl PauseOverlay {
         // '+' keys (NumpadAdd/Equal) increment. Both are rebindable actions.
         let decrement = input::action_event_count(input, keybinds, MENU_DECREMENT) > 0;
         let increment = input::action_event_count(input, keybinds, MENU_INCREMENT) > 0;
-        if decrement && row_command.directional_adjustment().is_some() {
+        if row_enabled && decrement && row_command.directional_adjustment().is_some() {
             return self.activate(row_command.with_direction(false));
         }
-        if increment && row_command.directional_adjustment().is_some() {
+        if row_enabled && increment && row_command.directional_adjustment().is_some() {
             return self.activate(row_command.with_direction(true));
         }
-        if accept {
+        if row_enabled && accept {
             // Activation applies the highlighted submenu row's token - the
             // oracle evaluates `DAT_004138d8`/`DAT_004138d4` for the item at
             // `DAT_00458897`, not for the column cell itself.
@@ -1223,11 +1277,16 @@ impl PauseOverlay {
                         std::mem::take(&mut flash),
                     );
                 }
+                let item_enabled = (item.enabled)(options);
                 if let Some(font) = font {
                     let baseline = line_top + i32::from(font.baseline_offset);
-                    let item_ramp = &text_ramps[match item.command {
-                        PauseCommand::EndMission | PauseCommand::ExitGame => 2,
-                        _ => 1,
+                    let item_ramp = &text_ramps[if !item_enabled {
+                        3
+                    } else {
+                        match item.command {
+                            PauseCommand::EndMission | PauseCommand::ExitGame => 2,
+                            _ => 1,
+                        }
                     }];
                     draw_fnt_text_raw(
                         out,
@@ -1240,7 +1299,7 @@ impl PauseOverlay {
                         item_ramp,
                     );
                     if let Some((state, on)) = option_state_text(item.command, options) {
-                        let state_ramp = &text_ramps[if on { 0 } else { 3 }];
+                        let state_ramp = &text_ramps[if item_enabled && on { 0 } else { 3 }];
                         let sx = rect.x1 - fnt_text_width(font, &state) - 4;
                         draw_fnt_text_raw(
                             out, width, height, font, sx, baseline, &state, state_ramp,
@@ -1255,10 +1314,10 @@ impl PauseOverlay {
                         px0 + 2 * text_scale,
                         line_top,
                         text_scale,
-                        light,
+                        if item_enabled { light } else { dim },
                     );
                     if let Some((state, on)) = option_state_text(item.command, options) {
-                        let color = if on { light } else { dim };
+                        let color = if item_enabled && on { light } else { dim };
                         let sx = rect.x1 - (state.chars().count() as i32 + 1) * 4 * text_scale;
                         crate::draw2d::draw_text(
                             out, width, height, &state, sx, line_top, text_scale, color,
@@ -1383,7 +1442,13 @@ fn option_state_text(command: PauseCommand, options: &OptionsState) -> Option<(S
         PauseCommand::ToggleFullScreen => Some(onoff(options.fullscreen)),
         PauseCommand::AdjustGamma(_) => Some(level(options.gamma_index)),
         PauseCommand::ToggleGpuRenderer => Some(onoff(options.gpu_renderer)),
-        PauseCommand::ToggleAntiAliasing => Some(onoff(options.anti_aliasing)),
+        PauseCommand::AdjustMsaa(_) => {
+            let mode = options
+                .gpu_msaa
+                .supported_fallback(options.msaa_2x_supported, options.msaa_4x_supported);
+            Some((mode.label().to_string(), mode != crate::config_store::GpuMsaaMode::Off))
+        }
+        PauseCommand::ToggleFxaa => Some(onoff(options.gpu_fxaa)),
         PauseCommand::AdjustTerrainDistance(_) => Some((
             render_distance_level_label(options.terrain_distance_level).to_string(),
             options.terrain_distance_level != 0,
@@ -1482,7 +1547,10 @@ mod tests {
             fullscreen: false,
             gamma_index: GAMMA_INDEX_DEFAULT,
             gpu_renderer: false,
-            anti_aliasing: false,
+            gpu_msaa: crate::config_store::GpuMsaaMode::Off,
+            msaa_2x_supported: false,
+            msaa_4x_supported: true,
+            gpu_fxaa: false,
             terrain_distance_level: 0,
             object_distance_level: 0,
             multiplayer: false,
@@ -1895,13 +1963,18 @@ mod tests {
         );
         assert_eq!(
             overlay.item_count(),
-            38,
+            39,
             "retail X=0 hides the final BAR5 category; the host-only Cheats rows are visible"
         );
         assert_eq!(
-            overlay.dispatch.lookup("AALS"),
-            Some(&PauseCommand::ToggleAntiAliasing),
-            "the host-only BAR6 anti-aliasing row dispatches through the same table"
+            overlay.dispatch.lookup("MSAA"),
+            Some(&PauseCommand::AdjustMsaa(true)),
+            "the host-only BAR6 MSAA row dispatches through the same table"
+        );
+        assert_eq!(
+            overlay.dispatch.lookup("FXAA"),
+            Some(&PauseCommand::ToggleFxaa),
+            "the host-only BAR6 FXAA row dispatches through the same table"
         );
         assert_eq!(
             overlay.dispatch.lookup("Y.4"),
@@ -1929,7 +2002,7 @@ mod tests {
         let enabled = PauseOverlay::new(true);
         assert_eq!(enabled.categories().len(), 7);
         assert_eq!(enabled.categories().last().unwrap().label, " Edit ");
-        assert_eq!(enabled.item_count(), 41);
+        assert_eq!(enabled.item_count(), 42);
         assert_eq!(
             enabled.dispatch.lookup("SMIS"),
             Some(&PauseCommand::SaveMissionObjects),
@@ -2054,7 +2127,10 @@ mod tests {
             fullscreen: false,
             gamma_index: GAMMA_INDEX_DEFAULT,
             gpu_renderer: true,
-            anti_aliasing: false,
+            gpu_msaa: crate::config_store::GpuMsaaMode::X2,
+            msaa_2x_supported: true,
+            msaa_4x_supported: true,
+            gpu_fxaa: false,
             terrain_distance_level: 6,
             object_distance_level: 3,
             multiplayer: false,

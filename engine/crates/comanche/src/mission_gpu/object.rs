@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use cg_asset::three_do::Model;
-use cg_mission::TransformEntry;
+use cg_mission::{RotationTrig, TransformEntry};
 use cg_shell::wgpu;
 
 use super::projection::{
@@ -19,15 +19,6 @@ fn animated_face_index(model: &Model, base_face: usize, anim_regs: &[u8; 8]) -> 
     }
     let frame = anim_regs.get(register).copied().unwrap_or(0) as usize;
     (base_face + frame).min(model.faces.len() - 1)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct GpuVertex {
-    position: [f32; 3],
-    color: [f32; 4],
-    uv: [f32; 2],
-    atlas: [f32; 4],
-    params: [f32; 2],
 }
 
 /// Shelf-packed indexed-texture atlas shared by every 3DO texture in the
@@ -201,16 +192,61 @@ fn face_light_row(
     }
 }
 
-fn transform_part_normal(
-    normal: [i32; 3],
+#[derive(Default)]
+pub(crate) struct GpuObjectScratch {
+    transformed: Vec<[f32; 3]>,
+    transformed_normals: Vec<[f32; 3]>,
+    rotation_trig: Vec<RotationTrig>,
+    leaves: Vec<[ObjectCorner; 3]>,
+}
+
+fn ordered_transform_entries(
     entries: &[TransformEntry],
-) -> [f32; 3] {
-    let (x, z, y) = if entries.is_empty() {
-        (normal[0], normal[1], normal[2])
-    } else {
-        cg_mission::rotate_transform_stack(normal[0], normal[1], normal[2], entries, entries.len())
-    };
+) -> impl Iterator<Item = TransformEntry> + '_ {
+    entries
+        .iter()
+        .skip(1)
+        .rev()
+        .copied()
+        .chain(entries.first().copied())
+}
+
+fn rotate_ordered_transform_stack(
+    x: i32,
+    z: i32,
+    y: i32,
+    ordered_trig: &[RotationTrig],
+) -> (i32, i32, i32) {
+    let mut vector = [x, z, y];
+    for trig in ordered_trig {
+        vector = cg_mission::forward_rotate_vector(vector, *trig);
+    }
+    (vector[0], vector[1], vector[2])
+}
+
+fn transform_part_normal(normal: [i32; 3], ordered_trig: &[RotationTrig]) -> [f32; 3] {
+    let (x, z, y) = rotate_ordered_transform_stack(normal[0], normal[1], normal[2], ordered_trig);
     normalize([x as f32, z as f32, y as f32])
+}
+
+fn append_encoded_vertex(
+    bytes: &mut Vec<u8>,
+    position: [f32; 3],
+    color: [f32; 4],
+    uv: [f32; 2],
+    atlas: [f32; 4],
+    params: [f32; 2],
+) {
+    bytes.reserve(60);
+    for value in position
+        .iter()
+        .chain(color.iter())
+        .chain(uv.iter())
+        .chain(atlas.iter())
+        .chain(params.iter())
+    {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
 }
 
 pub(crate) fn push_object_vertices(
@@ -223,9 +259,12 @@ pub(crate) fn push_object_vertices(
     viewport_height: f32,
     atlas: &mut ObjectTextureAtlas,
     queue: &wgpu::Queue,
-    opaque: &mut Vec<GpuVertex>,
-    translucent: &mut Vec<GpuVertex>,
+    scratch: &mut GpuObjectScratch,
+    opaque: &mut Vec<u8>,
+    translucent: &mut Vec<u8>,
 ) {
+    opaque.clear();
+    translucent.clear();
     let focal_x = scene.zoom_focal_scale.max(0.1);
     let focal_y = focal_x * (viewport_width.max(1.0) / viewport_height.max(1.0));
     for part in &scene.objects {
@@ -234,7 +273,11 @@ pub(crate) fn push_object_vertices(
         let origin_dx = cg_render::object_delta32(part.x - scene.camera_x);
         let origin_dz = cg_render::object_delta32(part.z - scene.camera_z);
         let origin_dy = part.y - scene.camera_alt;
-        let mut transformed = Vec::with_capacity(model.vertices.len());
+        scratch.rotation_trig.clear();
+        scratch
+            .rotation_trig
+            .extend(ordered_transform_entries(&part.entries).map(RotationTrig::for_entry));
+        scratch.transformed.clear();
         if let Some(world_vertices) = part.world_vertices.as_ref() {
             for &(world_x, world_y, world_z) in world_vertices {
                 let world = [
@@ -247,24 +290,19 @@ pub(crate) fn push_object_vertices(
                 let camera_x = world[0] * right[0] + world[1] * right[1] + world[2] * right[2];
                 let camera_y = world[0] * up[0] + world[1] * up[1] + world[2] * up[2];
                 let camera_z = world[0] * forward[0] + world[1] * forward[1] + world[2] * forward[2];
-                transformed.push([camera_x, camera_y, camera_z]);
+                scratch.transformed.push([camera_x, camera_y, camera_z]);
             }
         } else {
             for vertex in &model.vertices {
                 let scaled_x = ((vertex.x as i64 * part.scale) >> 16) as i32;
                 let scaled_z = ((vertex.y as i64 * part.scale) >> 16) as i32;
                 let scaled_y = ((vertex.z as i64 * part.scale) >> 16) as i32;
-                let (local_x, local_z, local_y) = if part.entries.is_empty() {
-                    (scaled_x, scaled_z, scaled_y)
-                } else {
-                    cg_mission::rotate_transform_stack(
-                        scaled_x,
-                        scaled_z,
-                        scaled_y,
-                        &part.entries,
-                        part.entries.len(),
-                    )
-                };
+                let (local_x, local_z, local_y) = rotate_ordered_transform_stack(
+                    scaled_x,
+                    scaled_z,
+                    scaled_y,
+                    &scratch.rotation_trig,
+                );
                 let offset_x = (origin_dx + i64::from(local_x)) as f32 / WORLD_UNITS_PER_CELL;
                 let offset_z = (origin_dz + i64::from(local_z)) as f32 / WORLD_UNITS_PER_CELL;
                 let offset_y = (origin_dy + i64::from(local_y)) as f32 / WORLD_UNITS_PER_CELL;
@@ -272,23 +310,28 @@ pub(crate) fn push_object_vertices(
                 let camera_x = world[0] * right[0] + world[1] * right[1] + world[2] * right[2];
                 let camera_y = world[0] * up[0] + world[1] * up[1] + world[2] * up[2];
                 let camera_z = world[0] * forward[0] + world[1] * forward[1] + world[2] * forward[2];
-                transformed.push([camera_x, camera_y, camera_z]);
+                scratch.transformed.push([camera_x, camera_y, camera_z]);
             }
         }
-        let transformed_normals: Vec<[f32; 3]> = model
-            .normals
-            .iter()
-            .map(|&normal| transform_part_normal(normal, &part.entries))
-            .collect();
-        let lighting_attitude: Vec<cg_render::poly::AttitudeEntry> = part
-            .entries
-            .iter()
-            .map(|entry| cg_render::poly::AttitudeEntry {
-                pitch: entry.pitch,
-                roll: entry.roll,
-                yaw: entry.yaw,
-            })
-            .collect();
+        scratch.transformed_normals.clear();
+        if scene.object_lighting.is_none() && part.world_vertices.is_none() {
+            for &normal in &model.normals {
+                let transformed_normal = transform_part_normal(normal, &scratch.rotation_trig);
+                scratch.transformed_normals.push(transformed_normal);
+            }
+        }
+        let instance_lighting = scene.object_lighting.as_ref().map(|lighting| {
+            cg_render::poly::instance_lighting(
+                lighting,
+                part.x,
+                part.y,
+                part.z,
+                scene.camera_x,
+                scene.camera_alt,
+                scene.camera_z,
+                &part.entries,
+            )
+        });
         for triangle in &model.triangles {
             let base_face = triangle.face.saturating_add(part.face_offset);
             if base_face >= model.faces.len() {
@@ -341,7 +384,7 @@ pub(crate) fn push_object_vertices(
             let mut source_positions = [[0.0; 3]; 3];
             let mut all_positions_valid = true;
             for (corner, vertex_index) in triangle.verts.iter().enumerate() {
-                if let Some(position) = transformed.get(*vertex_index).copied() {
+                if let Some(position) = scratch.transformed.get(*vertex_index).copied() {
                     source_positions[corner] = position;
                 } else {
                     all_positions_valid = false;
@@ -362,29 +405,28 @@ pub(crate) fn push_object_vertices(
             // the oracle raster plane. Oracle front winding uses all-ones
             // polarity in the fixed-point light evaluator.
             let winding_polarity = if source_signed_area > 0.0 { !0u32 } else { 0 };
-            let exact_rows = scene.object_lighting.as_ref().map(|lighting| {
+            let exact_rows = instance_lighting.as_ref().map(|lighting| {
                 let normals = triangle.normals.map(|normal| {
                     model.normals.get(normal).copied().unwrap_or([0, 0, 0])
                 });
-                cg_render::poly::evaluate_face_corner_lighting(
+                cg_render::poly::evaluate_face_corner_lighting_with_instance(
                     lighting,
-                    part.x,
-                    part.y,
-                    part.z,
-                    scene.camera_x,
-                    scene.camera_alt,
-                    scene.camera_z,
-                    &lighting_attitude,
                     face,
                     normals,
                     winding_polarity,
                 )
                 .map(|coordinate| ((coordinate >> 8).min(63)) as f32)
             });
-            let mut corners = Vec::with_capacity(3);
+            let empty_corner = ObjectCorner {
+                position: [0.0; 3],
+                uv: [0.0; 2],
+                shade_row: 0.0,
+            };
+            let mut corners = [empty_corner; 3];
+            let mut corner_count = 0usize;
             for (corner, vertex_index) in triangle.verts.iter().enumerate() {
                 if let (Some(position), Some(vertex)) = (
-                    transformed.get(*vertex_index).copied(),
+                    scratch.transformed.get(*vertex_index).copied(),
                     model.vertices.get(*vertex_index),
                 ) {
                     let shade_row = if part.world_vertices.is_some() {
@@ -394,29 +436,27 @@ pub(crate) fn push_object_vertices(
                             triangle
                                 .normals
                                 .get(corner)
-                                .and_then(|&normal| transformed_normals.get(normal))
+                                .and_then(|&normal| scratch.transformed_normals.get(normal))
                                 .map(|normal| face_light_row(face, *normal, scene.sun_light, double_sided))
                                 .unwrap_or(24.0)
                         })
                     };
-                    corners.push(ObjectCorner {
+                    corners[corner_count] = ObjectCorner {
                         position,
                         uv: [
                             vertex.u as f32 / 65536.0,
                             vertex.v as f32 / 65536.0,
                         ],
                         shade_row,
-                    });
+                    };
+                    corner_count += 1;
                 }
             }
-            if corners.len() != 3 {
+            if corner_count != 3 {
                 continue;
             }
-            let clipped = clip_object_triangle_near([
-                corners[0],
-                corners[1],
-                corners[2],
-            ]);
+            let clipped = clip_object_triangle_near(corners);
+            let clipped = clipped.as_slice();
             for fan_index in 1..clipped.len().saturating_sub(1) {
                 let triangle = [clipped[0], clipped[fan_index], clipped[fan_index + 1]];
                 let projected = triangle.map(|corner| {
@@ -438,7 +478,7 @@ pub(crate) fn push_object_vertices(
                 if !double_sided && signed_area <= 0.0 {
                     continue;
                 }
-                let mut leaves = Vec::new();
+                scratch.leaves.clear();
                 subdivide_gpu_object_triangle(
                     triangle,
                     focal_x,
@@ -447,9 +487,9 @@ pub(crate) fn push_object_vertices(
                     viewport_height,
                     texture_rect.is_some(),
                     0,
-                    &mut leaves,
+                    &mut scratch.leaves,
                 );
-                for leaf_triangle in leaves {
+                for leaf_triangle in scratch.leaves.iter().copied() {
                     let leaf_projected = leaf_triangle.map(|corner| {
                         gpu_projected_point(
                             corner.position,
@@ -534,22 +574,23 @@ pub(crate) fn push_object_vertices(
                         continue;
                     }
                     for corner in leaf_triangle {
-                        vertex_target.push(GpuVertex {
-                            position: corner.position,
-                            color: [
+                        append_encoded_vertex(
+                            vertex_target,
+                            corner.position,
+                            [
                                 flat_row.unwrap_or(corner.shade_row),
                                 leaf_color as f32,
                                 class100,
                                 alpha,
                             ],
-                            uv: corner.uv,
-                            atlas: if leaf_textured != 0.0 {
+                            corner.uv,
+                            if leaf_textured != 0.0 {
                                 texture_rect.unwrap_or([0.0; 4])
                             } else {
                                 [0.0; 4]
                             },
-                            params: [leaf_textured, filter],
-                        });
+                            [leaf_textured, filter],
+                        );
                     }
                 }
             }
@@ -557,29 +598,69 @@ pub(crate) fn push_object_vertices(
     }
 }
 
-fn append_vertex_bytes(bytes: &mut Vec<u8>, vertices: &[GpuVertex]) {
-    for vertex in vertices {
-        for value in vertex.position {
-            bytes.extend_from_slice(&value.to_ne_bytes());
-        }
-        for value in vertex.color {
-            bytes.extend_from_slice(&value.to_ne_bytes());
-        }
-        for value in vertex.uv {
-            bytes.extend_from_slice(&value.to_ne_bytes());
-        }
-        for value in vertex.atlas {
-            bytes.extend_from_slice(&value.to_ne_bytes());
-        }
-        for value in vertex.params {
-            bytes.extend_from_slice(&value.to_ne_bytes());
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn vertex_bytes(opaque: &[GpuVertex], translucent: &[GpuVertex]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity((opaque.len() + translucent.len()) * 60);
-    append_vertex_bytes(&mut bytes, opaque);
-    append_vertex_bytes(&mut bytes, translucent);
-    bytes
+    #[test]
+    fn ordered_transform_trig_matches_per_vector_stack_rotation() {
+        let entries = [
+            TransformEntry {
+                pitch: 0x1111_1111,
+                roll: 0x2222_2222,
+                yaw: 0x3333_3333,
+            },
+            TransformEntry {
+                pitch: 0x4000_0001,
+                roll: 0x8000_0001,
+                yaw: 0xc000_0001,
+            },
+            TransformEntry {
+                pitch: 0,
+                roll: 1,
+                yaw: 0xffff_ffff,
+            },
+        ];
+        let ordered_trig: Vec<_> = ordered_transform_entries(&entries)
+            .map(RotationTrig::for_entry)
+            .collect();
+        let vectors = [
+            (0, 0, 0),
+            (1 << 16, 0, 0),
+            (0, -(1 << 16), 0x1234_5678),
+            (-0x1234_5678, 0x2345_6789, -0x3456_789a),
+        ];
+        for (x, z, y) in vectors {
+            assert_eq!(
+                rotate_ordered_transform_stack(x, z, y, &ordered_trig),
+                cg_mission::rotate_transform_stack(x, z, y, &entries, entries.len())
+            );
+        }
+        assert_eq!(
+            rotate_ordered_transform_stack(1, 2, 3, &[]),
+            cg_mission::rotate_transform_stack(1, 2, 3, &[], 0)
+        );
+    }
+
+    #[test]
+    fn encoded_vertex_uses_the_legacy_float_field_order() {
+        let mut bytes = Vec::new();
+        append_encoded_vertex(
+            &mut bytes,
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0, 7.0],
+            [8.0, 9.0],
+            [10.0, 11.0, 12.0, 13.0],
+            [14.0, 15.0],
+        );
+        let values: [f32; 15] = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+            15.0,
+        ];
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|value| (*value).to_ne_bytes())
+            .collect();
+        assert_eq!(bytes, expected);
+    }
 }

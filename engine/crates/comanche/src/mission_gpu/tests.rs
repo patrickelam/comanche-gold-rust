@@ -38,18 +38,29 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         }
     }
 
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn test_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: false,
         }))?;
-        let pair = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).ok()?;
+        // Mirror the interactive shell: adapter-specific format validation is
+        // required for native-only sample counts such as 2x MSAA.
+        let required_features =
+            adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let pair = block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                required_features,
+                ..wgpu::DeviceDescriptor::default()
+            },
+            None,
+        ))
+        .ok()?;
         pair.0.on_uncaptured_error(Box::new(|error| {
             eprintln!("wgpu test validation error: {error}");
         }));
-        Some(pair)
+        Some((adapter, pair.0, pair.1))
     }
 
     fn render_test_frame(
@@ -58,10 +69,32 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         palette: &[[u8; 3]; 256],
         with_tads: bool,
     ) -> Option<Vec<u8>> {
+        render_test_frame_config(terrain, scene, palette, with_tads, 4, false)
+    }
+
+    fn render_test_frame_config(
+        terrain: &Terrain,
+        scene: &GpuScene,
+        palette: &[[u8; 3]; 256],
+        with_tads: bool,
+        sample_count: u32,
+        fxaa: bool,
+    ) -> Option<Vec<u8>> {
+        let passes = [(terrain, scene)];
+        render_test_frame_sequence_config(&passes, palette, with_tads, sample_count, fxaa)
+    }
+
+    fn render_test_frame_sequence_config(
+        passes: &[(&Terrain, &GpuScene)],
+        palette: &[[u8; 3]; 256],
+        with_tads: bool,
+        sample_count: u32,
+        fxaa: bool,
+    ) -> Option<Vec<u8>> {
         let _gpu_lock = gpu_test_lock();
-        let (device, queue) = test_device()?;
+        let (_adapter, device, queue) = test_device()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut renderer = GpuWorldRenderer::new_with_sample_count(&device, format, 4);
+        let mut renderer = GpuWorldRenderer::new_with_config(&device, format, sample_count, fxaa);
         let target_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gpu_test_target"),
             size: wgpu::Extent3d {
@@ -98,20 +131,23 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             source_width: 64,
             source_height: 64,
         };
-        renderer
-            .render(
-                &device,
-                &queue,
-                &mut encoder,
-                &target,
-                full_viewport,
-                terrain,
-                scene,
-                None,
-                palette,
-            )
-            .expect("test GPU render");
+        for &(pass_terrain, pass_scene) in passes {
+            renderer
+                .render(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &target,
+                    full_viewport,
+                    pass_terrain,
+                    pass_scene,
+                    None,
+                    palette,
+                )
+                .expect("test GPU render");
+        }
         if with_tads {
+            let (inset_terrain, inset_scene) = passes.last().copied().expect("nonempty test passes");
             renderer
                 .render_tads(
                     &device,
@@ -130,13 +166,16 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                         source_width: 16,
                         source_height: 16,
                     },
-                    terrain,
-                    scene,
+                    inset_terrain,
+                    inset_scene,
                     None,
                     palette,
                 )
                 .expect("test GPU TADS inset render");
         }
+        renderer
+            .present_world(&mut encoder, &target)
+            .expect("test GPU world present");
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: &target_texture,
@@ -177,7 +216,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
     #[test]
     fn gpu_pipelines_validate_when_adapter_is_available() {
         let _gpu_lock = gpu_test_lock();
-        let Some((device, _queue)) = test_device() else {
+        let Some((_adapter, device, _queue)) = test_device() else {
             return;
         };
         let _renderer = GpuWorldRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
@@ -187,6 +226,53 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             4,
         );
         assert_eq!(msaa_renderer.sample_count(), 4);
+        let fxaa_renderer = GpuWorldRenderer::new_with_config(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            1,
+            true,
+        );
+        assert!(fxaa_renderer.fxaa_enabled());
+    }
+
+    #[test]
+    fn gpu_msaa2_pipeline_validates_when_the_effective_format_caps_allow_it() {
+        let _gpu_lock = gpu_test_lock();
+        let Some((adapter, device, _queue)) = test_device() else {
+            return;
+        };
+        let adapter_specific_formats = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            || !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        let supported = adapter_specific_formats
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::Bgra8UnormSrgb)
+                .flags
+                .sample_count_supported(2)
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
+                .flags
+                .sample_count_supported(2);
+        if !supported {
+            return;
+        }
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let renderer = GpuWorldRenderer::new_with_config(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            2,
+            false,
+        );
+        let error = block_on(device.pop_error_scope());
+        assert!(
+            error.is_none(),
+            "2x MSAA pipeline creation must not produce a validation error: {error:?}"
+        );
+        assert_eq!(renderer.sample_count(), 2);
     }
 
     #[test]
@@ -254,6 +340,62 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
     }
 
     #[test]
+    fn gpu_fxaa_present_pass_validates_and_preserves_world_coverage() {
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![8u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        for index in 1..=16usize {
+            palette[index] = [(16 * index) as u8, 8 * index as u8, 128 + index as u8];
+        }
+        palette[3] = [0, 255, 0];
+        palette[4] = [112, 142, 158];
+        palette[5] = [78, 116, 174];
+        let scene = GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 12 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 2 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0xf000_0000,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            objects: Vec::new(),
+        };
+        let Some(pixels) = render_test_frame_config(&terrain, &scene, &palette, false, 4, true)
+        else {
+            return;
+        };
+        let center_offset = (32 * 64 + 32) * 4;
+        assert!(
+            pixels[center_offset..center_offset + 3]
+                .iter()
+                .any(|&channel| channel != 0),
+            "FXAA presentation should contain the rendered world at the frame center"
+        );
+        let top_offset = (2 * 64 + 32) * 4;
+        assert!(
+            pixels[top_offset..top_offset + 3]
+                .iter()
+                .any(|&channel| channel != 0),
+            "FXAA presentation should contain the sky near the frame top"
+        );
+    }
+
+    #[test]
     fn gpu_tads_inset_pass_validates_after_main_world_pass() {
         let size = 16usize;
         let terrain = Terrain::from_oracle_maps(
@@ -304,7 +446,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
     #[test]
     fn gpu_renderer_reports_oversized_depth_target_for_cpu_fallback() {
         let _gpu_lock = gpu_test_lock();
-        let Some((device, queue)) = test_device() else {
+        let Some((_adapter, device, queue)) = test_device() else {
             return;
         };
         let size = 16usize;
@@ -466,8 +608,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             .collect()
     }
 
-    #[test]
-    fn gpu_terrain_depth_occludes_objects_and_near_objects_remain_visible() {
+    fn depth_occlusion_fixture() -> (Terrain, Terrain, [[u8; 3]; 256], GpuScene) {
         let size = 16usize;
         let mut elevations = vec![8u8; size * size];
         for row in 8..10 {
@@ -510,6 +651,12 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             object_lighting: None,
             objects: vec![billboard_part(1, 11), billboard_part(2, 6)],
         };
+        (hilly, flat, palette, scene)
+    }
+
+    #[test]
+    fn gpu_terrain_depth_occludes_objects_and_near_objects_remain_visible() {
+        let (hilly, flat, palette, scene) = depth_occlusion_fixture();
         let Some(flat_pixels) = render_test_frame(&flat, &scene, &palette, false) else {
             return;
         };
@@ -530,5 +677,23 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             hilly_blue, 0,
             "raised terrain should occlude the farther object (flat counts r={flat_red} b={flat_blue}, hilly red={hilly_red}, blue positions {:?})",
             positions_rgb(&hilly_pixels, [0, 0, 255])
+        );
+    }
+
+    #[test]
+    fn gpu_terrain_depth_reinitializes_persistent_depth_without_clear() {
+        let (hilly, flat, palette, scene) = depth_occlusion_fixture();
+        let passes = [(&hilly, &scene), (&flat, &scene)];
+        let Some(pixels) = render_test_frame_sequence_config(&passes, &palette, false, 4, false)
+        else {
+            return;
+        };
+        assert!(
+            count_rgb(&pixels, [255, 0, 0]) > 0,
+            "near object should remain visible after the flat terrain rewrite"
+        );
+        assert!(
+            count_rgb(&pixels, [0, 0, 255]) > 0,
+            "stale depth from the earlier hilly pass must not occlude the far object"
         );
     }

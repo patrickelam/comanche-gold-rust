@@ -26,6 +26,30 @@ impl Sim {
         let attacker_slot = state.damage_source;
         let victim_flags = state.scoring_flags;
         let victim_unit = object.unit;
+        // Wingman identity is presentation metadata for observer feeds:
+        // resolve both lanes against the registered wingman table while the
+        // arena still holds the generation the oracle owner lane refers to.
+        let victim_id = crate::object::ObjectId {
+            index: state.object_slot,
+            generation: object.generation,
+        };
+        let victim_wingman = self.wingman_objects.contains(&victim_id);
+        let attacker_wingman = attacker_slot >= 10 && {
+            let index = attacker_slot as u32;
+            let generation = self.objects.slot_generation(index);
+            generation != 0
+                && self
+                    .wingman_objects
+                    .contains(&crate::object::ObjectId { index, generation })
+        };
+        self.kill_events.push(KillEvent {
+            victim_slot: state.object_slot,
+            attacker_slot,
+            victim_type_index: state.current_type_index,
+            victim_flags,
+            attacker_wingman,
+            victim_wingman,
+        });
         if let Some(unit) = victim_unit {
             *self.kill_counts.entry(unit.0).or_insert(0) += 1;
         }

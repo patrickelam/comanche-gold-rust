@@ -7,12 +7,13 @@ use crate::config::TokenRecord;
 use crate::proto::Modifiers;
 use crate::state::AppState;
 use crate::{api, auth, lobby::NewLobby};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use cg_mission_edit::{EditOp, MapMarker, MapOptions, MapOverlay, MapPolyline, MapUnit};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 const READ: &str = "editor:read";
@@ -70,7 +71,12 @@ fn tool_error(msg: impl Into<String>) -> Value {
 
 /// Dispatch one JSON-RPC request. `scopes` is the verified scope set of
 /// the caller; `identity` labels audit entries.
-pub fn dispatch(state: &Arc<AppState>, request: &Value, token: Option<&TokenRecord>) -> Option<Value> {
+pub fn dispatch(
+    state: &Arc<AppState>,
+    request: &Value,
+    token: Option<&TokenRecord>,
+    remote_addr: Option<SocketAddr>,
+) -> Option<Value> {
     let method = request.get("method").and_then(|method_value| method_value.as_str()).unwrap_or("");
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
     let is_notification = request.get("id").is_none();
@@ -130,15 +136,15 @@ pub fn dispatch(state: &Arc<AppState>, request: &Value, token: Option<&TokenReco
             let tool_outcome = call_tool(state, &name, &args);
             let result = match tool_outcome {
                 Ok(CallOut::Json(value)) => {
-                    audit_mutating(state, &identity, &name, &args, "ok");
+                    audit_mutating(state, &identity, &name, &args, "ok", remote_addr);
                     tool_result(value)
                 }
                 Ok(CallOut::Png(bytes)) => {
-                    audit_mutating(state, &identity, &name, &args, "png");
+                    audit_mutating(state, &identity, &name, &args, "png", remote_addr);
                     json!({"content": [{"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": "image/png"}]})
                 }
                 Err(err) => {
-                    audit_mutating(state, &identity, &name, &args, &format!("error: {err}"));
+                    audit_mutating(state, &identity, &name, &args, &format!("error: {err}"), remote_addr);
                     tool_error(err)
                 }
             };
@@ -155,7 +161,14 @@ pub fn dispatch(state: &Arc<AppState>, request: &Value, token: Option<&TokenReco
 }
 
 /// Audit mutating calls (everything scoped editor:write / lobby:admin).
-fn audit_mutating(state: &AppState, identity: &str, tool: &str, args: &Value, outcome: &str) {
+fn audit_mutating(
+    state: &AppState,
+    identity: &str,
+    tool: &str,
+    args: &Value,
+    outcome: &str,
+    remote_addr: Option<SocketAddr>,
+) {
     let scope = scope_of(tool).unwrap_or("");
     if scope == READ {
         return;
@@ -169,11 +182,13 @@ fn audit_mutating(state: &AppState, identity: &str, tool: &str, args: &Value, ou
                 .map(str::to_string)
                 .or_else(|| value.as_u64().map(|number| number.to_string()))
         });
-    state.audit(
+    state.audit_with_metadata(
         "mcp",
         identity,
         tool,
         subject,
+        Some(scope),
+        remote_addr,
         format!("{outcome} {}", args.get("summary").and_then(|summary| summary.as_str()).unwrap_or("")),
     );
 }
@@ -623,6 +638,7 @@ fn build_overlay(state: &AppState, doc: &cg_mission_edit::MissionDocument) -> Ma
 /// `POST /mcp` — Bearer-authenticated JSON-RPC dispatch.
 pub async fn http_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -639,7 +655,7 @@ pub async fn http_handler(
         )
             .into_response();
     };
-    match dispatch(&state, &request, Some(&token_record)) {
+    match dispatch(&state, &request, Some(&token_record), Some(peer)) {
         Some(resp) => axum::Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -686,7 +702,7 @@ pub fn stdio_loop(state: Option<Arc<AppState>>, proxy: Option<(String, String)>)
         };
         match serde_json::from_str::<Value>(trimmed) {
             Ok(request) => {
-                if let Some(response) = dispatch(state, &request, None) {
+                if let Some(response) = dispatch(state, &request, None, None) {
                     let mut out = stdout.lock();
                     out.write_all(response.to_string().as_bytes())?;
                     out.write_all(b"\n")?;

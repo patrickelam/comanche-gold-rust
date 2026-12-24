@@ -27,6 +27,10 @@ const INPUT_ACK_EVERY_TICKS: u64 = 3;
 /// deduplicate by stable event id, while loss of every copy still resolves
 /// through the normal sequence-gap/resync path.
 const EVENT_REPEAT_TICKS: u64 = SERVER_TICK_HZ;
+/// Observer entity telemetry emits a complete replacement snapshot every
+/// hundred world-update samples (ten seconds) as its only loss recovery;
+/// samples in between carry changed/removed entries only.
+const ENTITY_FULL_RESYNC_SAMPLES: u64 = 100;
 /// Minimum epoch time between targeted baselines requested by one slot. TCP
 /// chunks are reliable but potentially large; this bound prevents a malformed
 /// or hostile peer from turning resync requests into a sim-thread DoS while
@@ -162,6 +166,79 @@ pub struct GameEpochStats {
     pub transport_clients: Vec<ClientTransportStats>,
 }
 
+/// Authoritative observer position for one player lane. Positions are the
+/// oracle's wrapping low-dword fixed-point object lanes (`cell = pos >> 19`);
+/// yaw is the oracle u32 full-circle angle. This is presentation telemetry
+/// only and is never read back into the simulation.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerPositionTelemetry {
+    pub slot: u8,
+    pub x: i32,
+    pub z: i32,
+    pub alt: i32,
+    pub yaw: u32,
+    /// Oracle velocity lanes — consumed by observer maps for the retail
+    /// moving-map velocity-vector strokes.
+    pub vx: i64,
+    pub vz: i64,
+    /// Registered `.AI` object class — the retail moving-map glyph is
+    /// `class + 1` in the HUD font.
+    pub class: i32,
+    pub alive: bool,
+}
+
+/// One kill-bookkeeping report for the administrative kill feed.
+/// Player lanes (object-table slots below ten) are resolved to lobby seat
+/// slots here; `None` marks AI/neutral victims or attackers. Victim type
+/// index and flags let the web layer resolve the display name and team
+/// from the mission catalog it already serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KillFeedEntry {
+    pub tick: u64,
+    pub victim_player: Option<u8>,
+    pub attacker_player: Option<u8>,
+    pub victim_type_index: u32,
+    pub victim_flags: u32,
+    /// Attacker resolved to a registered wingman object (Griffin 2-7).
+    pub attacker_wingman: bool,
+    /// Victim is a registered wingman object.
+    pub victim_wingman: bool,
+}
+
+/// Authoritative observer position for one non-player simulation object.
+/// `id` is the oracle object-table slot; it is stable for the object's life
+/// and may be reused by a later object after despawn, which the delta stream
+/// naturally represents as a state change. Positions are the oracle's
+/// wrapping low-dword fixed-point lanes and yaw the u32 full-circle angle.
+/// Structures are excluded: they never move and the mission's static
+/// placement layer already represents them. Presentation telemetry only -
+/// never read back into the simulation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntityTelemetry {
+    pub id: u32,
+    pub x: i32,
+    pub z: i32,
+    pub alt: i32,
+    pub yaw: u32,
+    /// Oracle velocity lanes — consumed by observer maps for the retail
+    /// moving-map velocity-vector strokes.
+    pub vx: i64,
+    pub vz: i64,
+    /// Registered `.AI` object class — the retail moving-map glyph is
+    /// `class + 1` in the HUD font. Unregistered dynamic objects (most
+    /// ordnance) carry zero, the generic marker.
+    pub class: i32,
+    pub kind: &'static str,
+    /// `blue` friendly / `red` enemy / `neutral`, matching the web map's
+    /// team color vocabulary.
+    pub team: &'static str,
+    /// Registered wingman — player-team aircraft draw with the cyan
+    /// mission/player pen on the retail moving map rather than the green
+    /// scanned-friendly pen other blue-team objects use.
+    pub wingman: bool,
+    pub alive: bool,
+}
+
 /// Messages into the game-epoch thread.
 pub enum GameEpochMsg {
     Input { slot: u8, input: Input },
@@ -185,9 +262,38 @@ pub enum GameEpochEvent {
     /// leaving the epoch, so the bridge never needs to understand entry
     /// boundaries.
     WorldDeltaPackets(Vec<WorldDelta>),
+    /// Presentation-only player positions at the coherent world-update cadence.
+    /// The lobby forwards these to administrative map viewers; game clients
+    /// continue to consume the authoritative baseline/delta stream.
+    PlayerPositions {
+        epoch: u32,
+        tick: u64,
+        positions: Vec<PlayerPositionTelemetry>,
+    },
+    /// Presentation-only non-player entity positions, delta-compressed
+    /// against what the epoch previously emitted: entries appear only when
+    /// an object's observable state changed, plus a removal marker
+    /// (`alive: false`) when a tracked object leaves the table. `full`
+    /// emissions carry the complete world instead and replace receiver
+    /// state; they are the loss-recovery and late-join resync mechanism.
+    EntityPositions {
+        epoch: u32,
+        tick: u64,
+        full: bool,
+        entities: Vec<EntityTelemetry>,
+    },
     /// The authoritative sim reached a terminal mission outcome. The lobby
     /// owns the debrief grace delay and reset/rematch lifecycle.
     Terminal { epoch: u32, tick: u64, mission_state: i32 },
+    /// Kill-bookkeeping reports drained from the sim each tick, resolved to
+    /// lobby seat slots. Presentation-only observer feed; a full bridge
+    /// queue may drop entries without consequence.
+    KillFeed { epoch: u32, tick: u64, entries: Vec<KillFeedEntry> },
+    /// No lane input has arrived for the abandonment threshold: every
+    /// client has crashed, disconnected without cleanup, or otherwise
+    /// silently left the mission. Distinct from `Terminal` — the mission
+    /// had no outcome; the lobby resets to waiting without a result frame.
+    Idle { epoch: u32, tick: u64 },
     Stats(GameEpochStats),
     Failed(String),
 }
@@ -434,6 +540,123 @@ fn lane_fire_control_states(sim: &cg_core::Sim) -> Vec<LaneFireControlState> {
         .collect()
 }
 
+/// Read-only player positions for administrative map observers. Lane order is
+/// the START-frozen lane order, while `slot` carries the public lobby seat.
+fn player_position_telemetry(sim: &cg_core::Sim, lane_slots: &[u8]) -> Vec<PlayerPositionTelemetry> {
+    lane_slots
+        .iter()
+        .enumerate()
+        .filter_map(|(lane_index, &slot)| {
+            let object_id = sim.player_slots.get(lane_index)?.object?;
+            let object = sim.objects.get(object_id)?;
+            Some(PlayerPositionTelemetry {
+                slot,
+                x: object.x as i32,
+                z: object.z as i32,
+                alt: object.alt as i32,
+                yaw: object.yaw,
+                vx: object.vx,
+                vz: object.vz,
+                class: sim.object_class_at(object_id.index, object),
+                alive: object.alive,
+            })
+        })
+        .collect()
+}
+
+/// Map-relevant mobile behaviors for observer telemetry. Structures never
+/// move and are already drawn from the mission's static placements; bullets,
+/// debris, effects, and windsocks are visual noise at map scale. Ordnance
+/// larger than cannon fire is worth the small transient churn.
+fn entity_telemetry_kind(behavior: cg_core::object::Behavior) -> Option<&'static str> {
+    use cg_core::object::Behavior;
+    match behavior {
+        Behavior::Helicopter | Behavior::FixedWing => Some("aircraft"),
+        Behavior::Vehicle => Some("vehicle"),
+        Behavior::Projectile | Behavior::Hellfire | Behavior::Stinger => Some("ordnance"),
+        _ => None,
+    }
+}
+
+fn entity_telemetry_team(flags: u32) -> &'static str {
+    match cg_core::sim::GameplayTuning::side_for_team_flags(flags) {
+        Some(cg_core::sim::TuningSide::Enemies) => "red",
+        Some(_) => "blue",
+        None => "neutral",
+    }
+}
+
+/// Scan the object table for the current observer-visible entity states.
+/// Player lanes are excluded (they have their own named feed) and dead
+/// objects are excluded outright: death and despawn both surface through
+/// the diff as `alive: false` removal markers, and the administrative map
+/// hides either form. `iter_indexed` yields ascending slot order.
+fn entity_telemetry_scan(sim: &cg_core::Sim) -> Vec<EntityTelemetry> {
+    sim.objects
+        .iter_indexed()
+        .filter_map(|(index, object)| {
+            let kind = entity_telemetry_kind(object.behavior)?;
+            if !object.alive || sim.is_player_slot(index) {
+                return None;
+            }
+            Some(EntityTelemetry {
+                id: index,
+                x: object.x as i32,
+                z: object.z as i32,
+                alt: object.alt as i32,
+                yaw: object.yaw,
+                vx: object.vx,
+                vz: object.vz,
+                class: sim.object_class_at(index, object),
+                kind,
+                team: entity_telemetry_team(object.flags),
+                wingman: sim.is_wingman_object(index, object.generation),
+                alive: true,
+            })
+        })
+        .collect()
+}
+
+/// Diff one scan against the previously emitted states, producing changed
+/// entries plus `alive: false` removal markers for slots that no longer
+/// carry a tracked live object, updating `last` in place. On `full` every
+/// scanned entity is emitted and the table is rebuilt wholesale, so a
+/// receiver can replace its state outright.
+fn entity_telemetry_diff(
+    last: &mut [Option<EntityTelemetry>],
+    scan: Vec<EntityTelemetry>,
+    full: bool,
+) -> Vec<EntityTelemetry> {
+    if full {
+        for slot in last.iter_mut() {
+            *slot = None;
+        }
+    }
+    let mut present = vec![false; last.len()];
+    let mut out = Vec::new();
+    for entity in scan {
+        let index = entity.id as usize;
+        present[index] = true;
+        let unchanged = !full && last.get(index).and_then(|slot| slot.as_ref()) == Some(&entity);
+        if !unchanged {
+            out.push(entity.clone());
+        }
+        if let Some(slot) = last.get_mut(index) {
+            *slot = Some(entity);
+        }
+    }
+    if !full {
+        for (index, slot) in last.iter_mut().enumerate() {
+            if slot.is_some() && !present[index] {
+                let mut removal = slot.take().unwrap();
+                removal.alive = false;
+                out.push(removal);
+            }
+        }
+    }
+    out
+}
+
 fn emit_world_packets(
     out_tx: &tokio::sync::mpsc::Sender<GameEpochEvent>,
     projection: &mut WorldProjection,
@@ -632,6 +855,12 @@ fn run(
     let mut retained_events = VecDeque::new();
     let mut last_targeted_baseline: HashMap<u8, u64> = HashMap::new();
     let mut terminal_notified = false;
+    let mut idle_notified = false;
+    // Tick of the most recent lane input message of any verdict. `None`
+    // until the first input arrives; pre-input grace is the longer
+    // mission-transfer/load window, post-input silence the shorter
+    // abandonment window.
+    let mut last_input_activity: Option<u64> = None;
     let mut tick_overruns = 0u64;
     let mut max_step_micros = 0u64;
 
@@ -652,6 +881,10 @@ fn run(
 
     let mut last_ack_frontiers = Vec::<crate::simulation_driver::LaneAckState>::new();
     let mut last_lane_fire_control_states = lane_fire_control_states(&driver.sim);
+    // Observer entity-telemetry delta state, indexed by oracle object-table
+    // slot. Presentation-only: drops and desyncs are repaired by the periodic
+    // full emission, never by retransmission.
+    let mut last_entity_states = vec![None::<EntityTelemetry>; cg_core::object::ORACLE_OBJECT_TABLE_SLOTS];
     let mut next_tick = Instant::now();
     let mut queued_messages = Vec::with_capacity(CRITICAL_DRAIN_CAP + INPUT_DRAIN_CAP);
     loop {
@@ -664,6 +897,10 @@ fn run(
         for message in queued_messages.drain(..) {
             match message {
                 GameEpochMsg::Input { slot, input } => {
+                    // Any decodable input datagram is presence evidence:
+                    // the UDP bind token already gates injection, and a
+                    // client only produces this stream while in-mission.
+                    last_input_activity = Some(driver.tick);
                     let lane = lane_for_slot(&config, slot);
                     let rate_limited = lane
                         .and_then(|lane| lane_input_messages.get_mut(lane))
@@ -852,11 +1089,61 @@ fn run(
                 })
                 .is_ok();
         }
+        // Abandonment detection: clients stream input continuously while
+        // in-mission, so silence means nobody is flying. Before the first
+        // input ever arrives the grace is the longer mission-transfer/load
+        // window; once inputs have flowed, 30 seconds of silence across all
+        // lanes means every client crashed, disconnected without cleanup,
+        // or exited through a path that lost its MISSION_EXIT.
+        let idle_ticks = match last_input_activity {
+            Some(active) => driver.tick.saturating_sub(active),
+            None => driver.tick,
+        };
+        let idle_limit = if last_input_activity.is_some() {
+            30 * SERVER_TICK_HZ
+        } else {
+            5 * 60 * SERVER_TICK_HZ
+        };
+        if !idle_notified && idle_ticks > idle_limit {
+            idle_notified = out_tx
+                .try_send(GameEpochEvent::Idle {
+                    epoch: config.epoch,
+                    tick: applied_tick,
+                })
+                .is_ok();
+        }
         // Drain presentation/lifecycle output every simulation tick. Stable-id
         // events stay in a one-second repetition window, so loss of one UDP
         // heartbeat does not erase a one-shot sound/effect/phase edge. Expired
         // events have already been repeated in several independent datagrams.
         let tick_events = projection.drain_events(&mut driver.sim, applied_tick);
+        // Kill bookkeeping drains with the other presentation output, every
+        // tick: victim/attacker player lanes resolve to lobby seat slots so
+        // observers need no lane mapping of their own.
+        let kills = driver.sim.drain_kill_events();
+        if !kills.is_empty() {
+            let entries = kills
+                .into_iter()
+                .map(|kill| KillFeedEntry {
+                    tick: applied_tick,
+                    victim_player: (kill.victim_slot < 10)
+                        .then(|| config.lane_slots.get(kill.victim_slot as usize).copied())
+                        .flatten(),
+                    attacker_player: ((0..10).contains(&kill.attacker_slot))
+                        .then(|| config.lane_slots.get(kill.attacker_slot as usize).copied())
+                        .flatten(),
+                    victim_type_index: kill.victim_type_index,
+                    victim_flags: kill.victim_flags,
+                    attacker_wingman: kill.attacker_wingman,
+                    victim_wingman: kill.victim_wingman,
+                })
+                .collect();
+            let _ = out_tx.try_send(GameEpochEvent::KillFeed {
+                epoch: config.epoch,
+                tick: applied_tick,
+                entries,
+            });
+        }
         let ordnance_spawns: Vec<ObjectRef> = tick_events
             .iter()
             .filter(|event| event.kind == event_kind::LIFECYCLE_ALLOCATED)
@@ -959,6 +1246,35 @@ fn run(
         }
 
         if applied_tick % WORLD_UPDATE_EVERY_TICKS == 0 {
+            // Administrative observer telemetry rides the same coherent world
+            // cadence but is deliberately separate from the client replication
+            // stream. A full bridge queue may drop it without affecting the
+            // authoritative object/lane recovery machinery.
+            let _ = out_tx.try_send(GameEpochEvent::PlayerPositions {
+                epoch: config.epoch,
+                tick: applied_tick,
+                positions: player_position_telemetry(&driver.sim, &config.lane_slots),
+            });
+            // Non-player entities ride the same cadence, delta-compressed
+            // against previously emitted states: idle objects cost nothing
+            // after their first emission. A full snapshot every ten seconds
+            // resyncs late-joining viewers and repairs any dropped delta.
+            // Like player positions, a full bridge queue may drop either
+            // form without consequence beyond a delayed repair.
+            let entities_full = applied_tick % (WORLD_UPDATE_EVERY_TICKS * ENTITY_FULL_RESYNC_SAMPLES) == 0;
+            let entities = entity_telemetry_diff(
+                &mut last_entity_states,
+                entity_telemetry_scan(&driver.sim),
+                entities_full,
+            );
+            if entities_full || !entities.is_empty() {
+                let _ = out_tx.try_send(GameEpochEvent::EntityPositions {
+                    epoch: config.epoch,
+                    tick: applied_tick,
+                    full: entities_full,
+                    entities,
+                });
+            }
             // Repeat every retained stable-id event. Clients deduplicate the
             // copies; the server does not infer successful UDP delivery merely
             // because the lobby bridge accepted one datagram for transmission.
@@ -1139,5 +1455,116 @@ mod tests {
         drain_epoch_messages(&in_rx, &critical_rx, &mut queued);
         assert_eq!(queued.len(), CRITICAL_DRAIN_CAP);
         assert!(queued.iter().all(|message| matches!(message, GameEpochMsg::Departed { .. })));
+    }
+
+    fn telemetry_test_object(x: i64, z: i64) -> cg_core::Object {
+        cg_core::Object {
+            generation: 0,
+            alive: true,
+            behavior: cg_core::object::Behavior::Helicopter,
+            unit: None,
+            x,
+            z,
+            alt: 0,
+            flags: 0,
+            damage: 0,
+            hull: 100,
+            age: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            rotor: 0,
+            blast_radius: 0,
+            dynamics: cg_core::helicopter_dynamics::HelicopterDynamics::default(),
+        }
+    }
+
+    #[test]
+    fn player_position_telemetry_projects_public_slots_and_low_position_lanes() {
+        let mut sim = cg_core::Sim::new();
+        let mut object = telemetry_test_object(0x1_0000_0005, -7);
+        object.alt = 0x1_0000_0009;
+        object.yaw = 0x8000_0000;
+        let player = sim.objects.spawn_player(object);
+        sim.init_player_slots(&[player], 0);
+
+        let positions = player_position_telemetry(&sim, &[3]);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].slot, 3);
+        assert_eq!(positions[0].x, 5);
+        assert_eq!(positions[0].z, -7);
+        assert_eq!(positions[0].alt, 9);
+        assert_eq!(positions[0].yaw, 0x8000_0000);
+        assert!(positions[0].alive);
+
+        assert!(player_position_telemetry(&cg_core::Sim::new(), &[3]).is_empty());
+    }
+
+    #[test]
+    fn entity_telemetry_scan_filters_and_diff_tracks_changes() {
+        use cg_core::object::Behavior;
+
+        let mut sim = cg_core::Sim::new();
+        let mut enemy_vehicle = telemetry_test_object(0x0020_0000, 0x0040_0000);
+        enemy_vehicle.behavior = Behavior::Vehicle;
+        enemy_vehicle.flags = 0x40;
+        let vehicle = sim.objects.spawn(enemy_vehicle);
+
+        let mut ally_helicopter = telemetry_test_object(0x0060_0000, 0x0080_0000);
+        ally_helicopter.flags = 0x80;
+        sim.objects.spawn(ally_helicopter);
+
+        let mut structure = telemetry_test_object(0x00a0_0000, 0x00c0_0000);
+        structure.behavior = Behavior::Structure;
+        sim.objects.spawn(structure);
+
+        let mut bullet = telemetry_test_object(0x00e0_0000, 0x0100_0000);
+        bullet.behavior = Behavior::Bullet;
+        sim.objects.spawn(bullet);
+
+        let mut dead = telemetry_test_object(0x0120_0000, 0x0140_0000);
+        dead.behavior = Behavior::Vehicle;
+        let dead_id = sim.objects.spawn(dead);
+        // Constructors force `alive`; death is a post-spawn state.
+        sim.objects.get_mut(dead_id).unwrap().alive = false;
+
+        let player_object = telemetry_test_object(0x0160_0000, 0x0180_0000);
+        let player = sim.objects.spawn_player(player_object);
+        sim.init_player_slots(&[player], 0);
+
+        let scan = entity_telemetry_scan(&sim);
+        assert_eq!(scan.len(), 2);
+        let vehicle_entry = scan.iter().find(|entry| entry.id == vehicle.index).unwrap();
+        assert_eq!(vehicle_entry.kind, "vehicle");
+        assert_eq!(vehicle_entry.team, "red");
+        assert!(scan.iter().any(|entry| entry.kind == "aircraft" && entry.team == "blue"));
+
+        // Delta compression: the first scan emits everything, an identical
+        // rescan emits nothing, a move emits just the mover, and a despawn
+        // emits a removal marker.
+        let mut last = vec![None::<EntityTelemetry>; cg_core::object::ORACLE_OBJECT_TABLE_SLOTS];
+        let first = entity_telemetry_diff(&mut last, entity_telemetry_scan(&sim), false);
+        assert_eq!(first.len(), 2);
+        assert!(entity_telemetry_diff(&mut last, entity_telemetry_scan(&sim), false).is_empty());
+
+        sim.objects.get_mut(vehicle).unwrap().x += 0x0008_0000;
+        let moved = entity_telemetry_diff(&mut last, entity_telemetry_scan(&sim), false);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, vehicle.index);
+        assert!(moved[0].alive);
+
+        sim.objects.despawn(vehicle);
+        let removed = entity_telemetry_diff(&mut last, entity_telemetry_scan(&sim), false);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, vehicle.index);
+        assert!(!removed[0].alive);
+
+        // Full emissions carry every live entity regardless of delta state.
+        let full = entity_telemetry_diff(&mut last, entity_telemetry_scan(&sim), true);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].kind, "aircraft");
     }
 }

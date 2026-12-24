@@ -371,6 +371,7 @@ name = "cg-shell"
 version = "0.1.0"
 dependencies = [
  "gilrs",
+ "gilrs-core",
  "pixels",
  "winit",
 ]

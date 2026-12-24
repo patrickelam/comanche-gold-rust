@@ -171,8 +171,16 @@ cg-server mcp --assets <dir> --data <dir> [--server-url http://127.0.0.1:8080 --
 | `--admin-bind <addr>` | `serve` only | `127.0.0.1:8080` | Admin HTTP (REST, web UI, WebSockets). Localhost-only by default; bind `0.0.0.0`/LAN IP for remote access. |
 | `--game-bind <addr>` | `serve` only | `0.0.0.0:7777` | Client game port; serves TCP **and** UDP on the same port number. |
 | `--web-dir <dir>` | `serve` only | auto | SPA bundle override; auto-resolves `web/dist`, `../web/dist`, `server/web/dist`. Without a bundle, a built-in first-run setup/login page is served. |
+| `--secure-cookies` | `serve` only | off | Marks session cookies `Secure` and emits HSTS; use only behind HTTPS termination. |
 | `--server-url <url>` | `mcp` only | — | Proxy MCP calls to a running server's admin API. Requires `--token`. |
 | `--token <token>` | `mcp` only | — | Scoped MCP Bearer token (`cg_mcp_...`); requires `--server-url`. |
+
+Production `serve` deployments may set `CG_SERVER_ADMIN_PASSWORD` before
+startup. The plaintext value is hashed into process memory with Argon2id and
+used as the admin credential for that process, taking precedence over any
+persisted `server.json` password hash; it is not written to `server.json`.
+This production credential mechanism is the single intentional
+environment-variable exception in the project.
 
 - `--admin-bind` defaults to `127.0.0.1:8080` (safe local-only default unless
   explicitly bound to `0.0.0.0`).
@@ -183,7 +191,8 @@ cg-server mcp --assets <dir> --data <dir> [--server-url http://127.0.0.1:8080 --
 ### 4.2 Authentication and Security Model
 
 1. **First-Run Setup (`POST /api/setup`)**:
-   - Enabled only while no admin password hash exists in `<data_dir>/server.json`.
+   - Enabled only while neither a persisted admin password hash nor a runtime
+     `CG_SERVER_ADMIN_PASSWORD` credential exists.
    - Sets the admin password (hashed with Argon2id, random salt).
    - Accepts optional upload of `Cgold.pff` and `Resource.pff`
      (`POST /api/setup/assets`) when `/assets` is not pre-mounted; validates
@@ -191,13 +200,21 @@ cg-server mcp --assets <dir> --data <dir> [--server-url http://127.0.0.1:8080 --
 2. **Web Admin / Editor Sessions**:
    - `POST /api/auth/login` verifies the admin password and sets an
      `HttpOnly; SameSite=Strict; Path=/` random 256-bit session cookie with
-     `Max-Age` matching the 7-day server-side TTL.
+     `Max-Age` matching the 7-day server-side TTL. `--secure-cookies` adds
+     `Secure` for HTTPS-terminated production deployments.
+   - Password verification runs on bounded blocking workers; repeated failures
+     temporarily lock out the source address, and a small global attempt
+     window prevents distributed sources from keeping verification saturated.
    - Sessions persist across server restarts: `<data_dir>/sessions.json`
      stores only the SHA-256 of each live cookie token with its issue time;
      expired rows are dropped on load.
    - `POST /api/auth/logout` invalidates the session.
    - All `/api/*` and `/ws/*` routes (except `/api/health`, `/api/setup*`, and
      `/api/auth/login`) require a valid admin session cookie.
+   - Browser mutation and WebSocket requests with a cross-origin `Origin` are
+     rejected; responses carry conservative security and no-store headers.
+     `server.json`, `sessions.json`, and the audit log use owner-only
+     permissions on Unix.
 3. **MCP Endpoint Authentication (`/mcp`)**:
    - Authenticates exclusively via **dedicated scoped Bearer tokens**
      (`Authorization: Bearer cg_mcp_<hex>`), never the raw admin password.
@@ -212,10 +229,19 @@ cg-server mcp --assets <dir> --data <dir> [--server-url http://127.0.0.1:8080 --
        default).
    - Every MCP mutating call records an entry in the server audit log and
      broadcasts a live document update over `/ws/editor/<mission_id>`.
+     The same audit log records admin authentication, setup, token, lobby,
+     and mission operations with actor, subject, and peer metadata where
+     available.
 4. **Game Lobby Passwords**:
    - Each lobby has an **optional** `join_password` (none/open by default).
-   - When set, the game-port join handshake verifies the password (stored as
-     salted hash in lobby state, never logged) before assigning a player slot.
+   - When set, the game-port join handshake verifies the password before
+     assigning a player slot. The server stores only a salted hash and never
+     logs the password.
+   - Capable clients advertise `join_auth`, send an initial JOIN without the
+     plaintext password, answer `JOIN_CHALLENGE` with `JOIN_AUTH`, and prove
+     knowledge with a nonce-bound SHA-256 response over the exact JOIN-frame
+     digest and salted password verifier. The full wire contract is in
+     `docs/specs/modern-multiplayer.md`.
 
 ### 4.3 Multi-Lobby Game Protocol (Port `:7777`)
 
@@ -303,8 +329,8 @@ join password are never remembered.
     `MISSION_RESULT{tick, state}` after a bounded debrief grace and resets
     the lobby to `waiting`; administrator restart/stop and kicks produce
     the distinct outcomes described in `multiplayer-state-spec.md`.
-  - Lobby state snapshots (roster, mission-sync state, modern epoch
-    telemetry, and enhancement flags) feed `/ws/lobbies`.
+  - Lobby state snapshots (roster, mission-sync state, live player positions,
+    modern epoch telemetry, and enhancement flags) feed `/ws/lobbies`.
 
 ### 4.4 REST and WebSocket API Surface (Port `:8080`)
 
@@ -315,8 +341,48 @@ join password are never remembered.
 | Asset Catalog | `GET /api/catalog/missions`, `GET /api/catalog/units`, `GET /api/catalog/terrains`, `GET /api/terrains/:stem/map.png` |
 | Mission Library & Editor | `GET /api/missions`, `POST /api/missions` (new or clone from retail), `GET/PUT/DELETE /api/missions/:id`, `POST /api/missions/:id/ops` (semantic edit op), `POST /api/missions/:id/validate`, `GET /api/missions/:id/export.zip`, `GET /api/missions/:id/export.pff` |
 | Lobbies | `GET/POST /api/lobbies`, `GET/PUT/DELETE /api/lobbies/:id`, `POST /api/lobbies/:id/start`, `POST /api/lobbies/:id/stop`, `POST /api/lobbies/:id/restart`, `POST /api/lobbies/:id/kick/:slot`, `GET /api/lobbies/:id/players` |
-| WebSockets | `WS /ws/lobbies` (live lobby list and lobby snapshots: roster, mission-sync state, modern epoch telemetry), `WS /ws/editor/:mission_id` (live mission document diffs from Web UI and MCP) |
+| WebSockets | `WS /ws/lobbies` (live lobby list, lobby snapshots, player-position and entity-position events), `WS /ws/editor/:mission_id` (live mission document diffs from Web UI and MCP) |
 | MCP | `POST /mcp` (Streamable HTTP JSON-RPC 2.0, Bearer token required) |
+
+Administrative lobby snapshots carry a `positions` array while an epoch is
+running. Each entry is `{slot, x, z, alt, yaw, vx, vz, class, alive}` for one
+player lane; `x`, `z`, and `alt` are the oracle's wrapping low-dword
+fixed-point object positions (`cell = pos >> 19`), `yaw` is the u32
+full-circle angle, `vx`/`vz` the per-tick velocity lanes, and `class` the
+registered `.AI` object class. The same array is embedded in full lobby
+snapshots, while `/ws/lobbies` emits
+lightweight `{type: "player_positions", lobby_id, tick, positions}` updates at
+the coherent 10 Hz world cadence. The feed is presentation telemetry only:
+game clients continue to consume the authoritative baseline/delta protocol.
+
+Non-player entities follow the same pattern through an `entities` array of
+`{id, x, z, alt, yaw, vx, vz, class, kind, team, alive}` entries, where `id`
+is the oracle object-table slot, `kind` is `aircraft`/`vehicle`/`ordnance`,
+`team` is `blue`/`red`/`neutral` from the object team flags, and `class` the
+registered `.AI` object class (zero for unregistered dynamic objects such as
+ordnance). Structures are excluded:
+they never move and the mission's static placement layer already represents
+them. The stream is delta-compressed — `/ws/lobbies` emits
+`{type: "entity_positions", lobby_id, tick, full, entities}` where ordinary
+emissions carry only changed entries plus `alive: false` removal markers and
+receivers merge by `id`, while `full: true` emissions replace receiver state
+outright. A full emission leads every epoch and recurs every ten seconds as
+the sole loss-recovery mechanism, so the broadcast channel never retransmits.
+The lobby merges the same stream into its snapshot cache, giving late-joining
+viewers complete current state without waiting for the next full emission.
+
+The web map renders both layers with the retail moving-map presentation:
+`GET /api/map-glyphs/:code` serves the `HUD*.FNT` font glyph at the decimal
+character code — the oracle's object marker is character `class + 1` (class 0
+generic boxed-X, 1 tracked vehicles, 2 fixed-wing, 3 helicopters, 4 guns, 5
+missile launchers, 6 the FARP) — rendered white-on-transparent so the client
+tints it with the team pen color (hostile `rgb(255,103,103)`, friendly
+`rgb(51,203,255)`, unscanned `rgb(193,193,193)`, velocity strokes
+`rgb(161,161,161)`, byte-decoded from the oracle standard color table). While
+a lobby runs, static placements of mobile categories are hidden in favor of
+the live entity layer; structures and other immobile placements remain
+static. The Mission Editor renders the same glyphs from the catalog's
+per-type object class, so editor and observer presentations match.
 
 ### 4.5 MCP Tool Contract (`/mcp` and `cg-server mcp`)
 
@@ -384,20 +450,36 @@ One reusable HTML5 Canvas component shared by both tabs:
 
 ## 6. Docker Packaging (`server/Dockerfile` and `server/docker-compose.yml`)
 
-Multi-stage build containing **zero game assets and zero Node runtime**:
+`server/Dockerfile` is a four-stage build containing **zero game assets and
+zero Node runtime** in the final image:
 
-1. **Stage 1 (`node:22-slim`)**: `npm ci && npm run build` inside `server/web/`.
-2. **Stage 2 (`rust:1.85-slim`)**: builds `cg-server` release binary.
-3. **Stage 3 (`debian:bookworm-slim`)**: copies only `cg-server` binary +
-   `web/dist/`, exposes `8080/tcp` and `7777/tcp` (`7777/udp`), declares volumes
-   `/assets` (read-only) and `/data` (read-write).
+1. **`cargo-about`**: pinned license-audit tool used for the Rust
+   third-party notice.
+2. **`node:22-slim`**: installs web dependencies, runs the npm audit and
+   license-notice checks, and builds `server/web/dist`.
+3. **`rust:1.100.1-slim-bookworm`**: builds `cg-server` with
+   `cargo build --release --locked` and generates the Rust third-party
+   notice with `cargo about`.
+4. **`debian:bookworm-slim`**: copies only the `cg-server` binary,
+   `web/dist`, the project license, and generated notices. It creates the
+   non-root `cg` user (uid `10001`), owns `/data`, declares `VOLUME
+   ["/data"]`, exposes `8080/tcp` and `7777/tcp`/`7777/udp`, and runs
+   `cg-server serve`.
 
-Operators start the container with their own retail archives mounted:
+`server/docker-compose.yml` is the local-development deployment: it mounts
+`./assets` read-only at `/assets`, persists `cg-data` at `/data`, and adds
+container hardening (`read_only` root filesystem, bounded `/tmp`,
+`cap_drop: ALL`, `no-new-privileges`, and `pids_limit`). Operators start it
+with their own retail archives present:
 
 ```bash
 docker compose up -d
 # with ./assets containing Cgold.pff and Resource.pff
 ```
+
+For public exposure, apply the deployment rules in
+`docs/server-hosting.md`; the checked-in compose file is a convenient local
+baseline rather than a complete reverse-proxy configuration.
 
 ---
 

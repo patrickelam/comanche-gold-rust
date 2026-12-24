@@ -21,6 +21,9 @@ pub const CAPABILITY_MISSION_SYNC: &str = "mission_sync";
 pub const CAPABILITY_LOADOUT_SELECTION: &str = "loadout_selection";
 /// Clients implement the thin-client server-authoritative wire family.
 pub const CAPABILITY_MULTIPLAYER: &str = cg_netproto::CAPABILITY_MULTIPLAYER;
+/// Clients implement nonce-bound lobby-password proof instead of plaintext
+/// password transmission.
+pub const CAPABILITY_JOIN_AUTH: &str = "join_auth";
 
 /// Shared codec version for all `0x40..=0x45` state wire messages.
 pub const CODEC_VERSION: u8 = cg_netproto::CODEC_VERSION;
@@ -71,6 +74,16 @@ pub mod ty {
     pub const RENAME: u8 = 0x1f;
     /// C→S over UDP only — `u32 lobby_id | u8 slot | u64 token`.
     pub const UDP_BIND: u8 = 0x20;
+    /// S→C JSON `JoinChallenge` — nonce-bound lobby-password proof request.
+    pub const JOIN_CHALLENGE: u8 = 0x21;
+    /// C→S JSON `JoinAuth` — response to `JOIN_CHALLENGE`.
+    pub const JOIN_AUTH: u8 = 0x22;
+    /// C→S empty — the sender has unwound from the mission back to the
+    /// lobby/menu shell (death exit, escape-menu quit, debrief dismiss).
+    /// When every seated player has exited, a running lobby resets to
+    /// waiting rather than simulating an empty world. The lobby connection
+    /// itself stays open — rematch-ready.
+    pub const MISSION_EXIT: u8 = 0x23;
     /// S→C JSON `{message}` — fatal notice before socket close.
     pub const CLOSE: u8 = 0x7f;
 
@@ -103,6 +116,27 @@ pub struct JoinRequest {
     #[serde(default, rename = "modern_codec_version")]
     pub codec_version: u8,
 }
+
+/// Server challenge for a password-protected lobby. The client proves
+/// knowledge of the password by binding its salted verifier to this nonce and
+/// the exact byte serialization of its JOIN frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinChallenge {
+    pub scheme: String,
+    pub password_salt: String,
+    pub nonce: String,
+    pub join_sha256: String,
+}
+
+/// Client response to [`JoinChallenge`]. `response` is lowercase hex of:
+/// `sha256("cg-join-auth-v1|" + nonce + "|" + join_sha256 + "|" + password_hash)`
+/// where `password_hash` is lowercase hex of `sha256(password_salt + password)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinAuth {
+    pub response: String,
+}
+
+pub const JOIN_AUTH_SCHEME: &str = "cg-join-auth-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinAccept {

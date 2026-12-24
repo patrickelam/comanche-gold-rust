@@ -3,7 +3,7 @@
 //! manager, session table, audit log, and the editor diff broadcast feed.
 
 use crate::assets::AssetVault;
-use crate::auth::Sessions;
+use crate::auth::{LoginThrottle, Sessions};
 use crate::config::{ServerConfig, ServerData, TokenRecord};
 use crate::lobby::{Lobby, LobbyManager, gameplay_tuning_to_json};
 use crate::missions::MissionStore;
@@ -12,7 +12,7 @@ use cg_mission_edit::{AssetCatalog, MissionDocument};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 /// One audit-log entry (persisted to `<data>/audit.log` as JSONL).
 #[derive(Debug, Clone, Serialize)]
@@ -27,16 +27,42 @@ pub struct AuditEntry {
     /// Mission id or lobby id context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Authorization scope used for the action when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Peer address for network-originated actions when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
     /// One-line detail (diff summary, error, …).
     pub detail: String,
 }
 
 const AUDIT_CAP: usize = 500;
 
+/// Remove abandoned namespaced upload fragments from a previous process.
+/// Only the server's own `.cg-upload-*.tmp` names are eligible; installed
+/// archives and operator files are never touched.
+fn cleanup_asset_upload_fragments(data_dir: &std::path::Path) {
+    let asset_dir = data_dir.join("assets");
+    let Ok(entries) = std::fs::read_dir(asset_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".cg-upload-") && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct AppState {
     pub config: ServerConfig,
     /// Persisted `server.json` (password hash + token hashes).
     data: Mutex<ServerData>,
+    /// Process-lifetime admin credential override supplied by production
+    /// deployment configuration. Kept separate so later `server.json` writes
+    /// never persist it accidentally.
+    runtime_admin_password_hash: Mutex<Option<String>>,
     /// Retail archives; `None` until both PFFs are present (setup mode).
     vault: Mutex<Option<AssetVault>>,
     /// Resolved asset directory (for status reporting).
@@ -45,6 +71,10 @@ pub struct AppState {
     pub missions: Mutex<MissionStore>,
     pub lobbies: Arc<LobbyManager>,
     pub sessions: Sessions,
+    /// Failed-login lockouts keyed by peer address.
+    pub(crate) login_throttle: LoginThrottle,
+    /// Global bound on concurrent Argon2 password verifications.
+    pub(crate) password_verify_permits: Semaphore,
     /// Live mission-document diffs for `/ws/editor/<id>` subscribers.
     editor_tx: broadcast::Sender<serde_json::Value>,
     audit: Mutex<VecDeque<AuditEntry>>,
@@ -60,6 +90,7 @@ impl AppState {
     /// Build state from config: load `server.json`, open the mission store,
     /// and probe the asset-resolution order for the two retail archives.
     pub fn init(config: ServerConfig) -> Arc<AppState> {
+        cleanup_asset_upload_fragments(&config.data_dir);
         let data = ServerData::load(&config.data_dir);
         let missions = MissionStore::load(&config.data_dir.join("missions"))
             .unwrap_or_else(|_| MissionStore::load(std::path::Path::new(".")).unwrap());
@@ -85,12 +116,15 @@ impl AppState {
         Arc::new(AppState {
             config,
             data: Mutex::new(data),
+            runtime_admin_password_hash: Mutex::new(None),
             vault: Mutex::new(vault),
             asset_dir: Mutex::new(asset_dir),
             catalog: Mutex::new(catalog),
             missions: Mutex::new(missions),
             lobbies,
             sessions,
+            login_throttle: LoginThrottle::default(),
+            password_verify_permits: Semaphore::new(2),
             editor_tx,
             audit: Mutex::new(VecDeque::new()),
             undo: Mutex::new(BTreeMap::new()),
@@ -126,7 +160,8 @@ impl AppState {
     // ---- persisted server.json ----------------------------------------
 
     pub fn password_set(&self) -> bool {
-        self.data.lock().unwrap().admin_password_hash.is_some()
+        self.runtime_admin_password_hash.lock().unwrap().is_some()
+            || self.data.lock().unwrap().admin_password_hash.is_some()
     }
 
     pub fn set_password(&self, password_hash: String) -> std::io::Result<()> {
@@ -135,13 +170,18 @@ impl AppState {
         server_data.save(&self.config.data_dir)
     }
 
-    pub fn check_password(&self, password: &str) -> bool {
-        let server_data = self.data.lock().unwrap();
-        server_data
-            .admin_password_hash
-            .as_deref()
-            .map(|hash| crate::auth::verify_password(password, hash))
-            .unwrap_or(false)
+    /// Install a process-lifetime credential override. Unlike `set_password`,
+    /// this never enters `ServerData`, so token/settings persistence cannot
+    /// write the deployment-supplied hash back to disk.
+    pub fn set_runtime_admin_password_hash(&self, password_hash: String) {
+        *self.runtime_admin_password_hash.lock().unwrap() = Some(password_hash);
+    }
+
+    pub fn admin_password_hash(&self) -> Option<String> {
+        if let Some(hash) = self.runtime_admin_password_hash.lock().unwrap().clone() {
+            return Some(hash);
+        }
+        self.data.lock().unwrap().admin_password_hash.clone()
     }
 
     pub fn tokens(&self) -> Vec<TokenRecord> {
@@ -259,19 +299,34 @@ impl AppState {
     }
 
     pub fn audit(&self, actor: &str, identity: &str, action: &str, subject: Option<String>, detail: String) {
+        self.audit_with_metadata(actor, identity, action, subject, None, None, detail);
+    }
+
+    pub fn audit_with_metadata(
+        &self,
+        actor: &str,
+        identity: &str,
+        action: &str,
+        subject: Option<String>,
+        scope: Option<&str>,
+        remote_addr: Option<std::net::SocketAddr>,
+        detail: String,
+    ) {
         let entry = AuditEntry {
             unix: clock::unix_now(),
             actor: actor.to_string(),
             identity: identity.to_string(),
             action: action.to_string(),
             subject,
+            scope: scope.map(str::to_string),
+            remote_addr: remote_addr.map(|addr| addr.to_string()),
             detail,
         };
         let mut audit_log = self.audit.lock().unwrap();
         if let Ok(json) = serde_json::to_string(&entry) {
             let path = self.config.data_dir.join("audit.log");
             use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut file) = crate::security::open_private_append(&path) {
                 let _ = writeln!(file, "{json}");
             }
         }
@@ -305,5 +360,36 @@ impl AppState {
     /// Drop a mission's history (delete paths call this).
     pub fn clear_undo(&self, store_id: &str) {
         self.undo.lock().unwrap().remove(store_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_admin_password_is_not_persisted() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgserver-runtime-auth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::init(ServerConfig {
+            data_dir: dir.clone(),
+            assets_dir: Some(dir.join("missing-assets")),
+            ..ServerConfig::default()
+        });
+        assert!(!state.password_set());
+        state.set_runtime_admin_password_hash("runtime-hash".into());
+        assert!(state.password_set());
+        assert_eq!(state.admin_password_hash().as_deref(), Some("runtime-hash"));
+
+        // Force a server.json write through an unrelated settings path; the
+        // runtime credential must remain process-only even then.
+        state.set_mcp_connection_log(true).unwrap();
+        let persisted = ServerData::load(&dir);
+        assert_eq!(persisted.admin_password_hash, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -529,6 +529,27 @@ pub struct PlayerKillStats {
     pub deaths: u32,
 }
 
+/// Presentation-only kill report emitted once per victim at the oracle
+/// kill-bookkeeping point. Carries the attribution lanes as simulation
+/// output for observer feeds; hosts must never read it back into the sim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KillEvent {
+    /// Object-table slot of the victim; values below 10 are player lanes.
+    pub victim_slot: u32,
+    /// Attacker owner-link slot whose fatal damage charged the kill;
+    /// values below 10 are player lanes. Equals the victim slot for
+    /// suicide/self damage and uncharged destruction.
+    pub attacker_slot: i64,
+    /// Victim type-table index at destruction — hosts resolve display names.
+    pub victim_type_index: u32,
+    /// Victim instance flags at fatal damage (team/priority scanner bits).
+    pub victim_flags: u32,
+    /// Attacker owner slot resolved to a registered wingman object.
+    pub attacker_wingman: bool,
+    /// Victim object is a registered wingman.
+    pub victim_wingman: bool,
+}
+
 impl PlayerKillStats {
     pub fn enemy_kills(self) -> u32 {
         self.targets.saturating_add(self.others)
@@ -942,6 +963,9 @@ pub struct Sim {
     object_sound_loops: std::collections::HashMap<u64, ObjectSoundLoop>,
     /// Positional direct-fire one-shots emitted by weapon constructors.
     positional_sound_events: Vec<PositionalSoundEvent>,
+    /// Kill reports emitted at oracle kill bookkeeping, awaiting host drain.
+    /// Presentation-only: outside the digest, exactly like sound events.
+    kill_events: Vec<KillEvent>,
     /// Temporary diagnostic: explosion-sound push counts keyed by emitter
     /// site. Removed once the artillery-loop divergence is resolved.
     pub debug_explosion_site_counts: std::collections::BTreeMap<&'static str, usize>,
@@ -1208,6 +1232,7 @@ impl Sim {
             ordnance_owners: std::collections::HashMap::new(),
             object_sound_loops: std::collections::HashMap::new(),
             positional_sound_events: Vec::new(),
+            kill_events: Vec::new(),
             debug_explosion_site_counts: std::collections::BTreeMap::new(),
             direct_voice_events: Vec::new(),
             neighbor_xsort_entries: Vec::new(),
@@ -1446,6 +1471,15 @@ impl Sim {
     /// with this value in the oracle.
     pub fn registered_wingman_count(&self) -> i64 {
         self.wingman_objects.len() as i64
+    }
+
+    /// Whether one object-table slot is a registered WING-mailbox consumer.
+    /// Public for read-only observer telemetry (moving-map pen
+    /// classification); callers must not use it to mutate simulation state.
+    pub fn is_wingman_object(&self, index: u32, generation: u32) -> bool {
+        self.wingman_objects
+            .iter()
+            .any(|id| id.index == index && id.generation == generation)
     }
 
     /// Live team-mate state backing FONTMGR variable KA.
@@ -2449,6 +2483,12 @@ impl Sim {
         std::mem::take(&mut self.positional_sound_events)
     }
 
+    /// Kill reports since the last drain — observer-feed presentation
+    /// output, consumed at the same host cadence as the other drains.
+    pub fn drain_kill_events(&mut self) -> Vec<KillEvent> {
+        std::mem::take(&mut self.kill_events)
+    }
+
     /// Non-positional direct mixer-voice constructor reports since the last
     /// drain. They carry no simulation state and must be consumed by both
     /// interactive and deterministic hosts.
@@ -2524,7 +2564,9 @@ impl Sim {
 
     /// Registered .AI object class for template-dependent services. Dynamic
     /// unregistered objects have class zero and therefore cannot be FARPs.
-    fn object_class_at(&self, index: u32, object: &crate::object::Object) -> i32 {
+    /// Public for read-only observer telemetry (map glyph selection);
+    /// callers must not use it to mutate simulation state.
+    pub fn object_class_at(&self, index: u32, object: &crate::object::Object) -> i32 {
         self.destruction
             .get(&object_key(index, object.generation))
             .map(|state| state.registration.object_class)

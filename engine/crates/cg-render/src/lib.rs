@@ -24,7 +24,7 @@ pub mod world_load;
 
 pub use camera::{normalized_terrain_depth, object_depth_scale_normalized, oracle_projection, OracleProjection, ORACLE_FORWARD_STEP};
 pub use palette::{
-    adapt_palette, build_palette_adaptation_tables, build_palette_blend_table,
+    adapt_color, adapt_palette, build_palette_adaptation_tables, build_palette_blend_table,
     build_primary_shade_table, build_secondary_shade_table, insert_protected_sky_ramp,
     PaletteMatcher, GAMMA_INVERSE, GAMMA_LINEAR, PALETTE_ADAPTATION_CURVE,
 };

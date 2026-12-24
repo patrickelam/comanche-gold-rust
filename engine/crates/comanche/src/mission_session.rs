@@ -31,7 +31,7 @@ use cg_core::{
     FlightInput, Keybinds, CYCLIC_LIMIT_OVERRIDE, DEBRIEF_EXIT, DEBRIEF_PLAYBACK, DEBRIEF_RESTART,
     FIRE, MISSION_END, MISSION_EXIT, TARGET_BREAK, TARGET_CYCLE, TEAM_MATE_ORDERS,
 };
-use cg_render::text::{draw_text_baseline, measure_text};
+use cg_render::text::{draw_text as draw_fnt_text, draw_text_baseline, measure_text};
 use cg_render::{
     render_full, render_sun_lens_flare, Camera, CloudLayer, Frame, RenderParams, SkyGradient,
     Terrain,
@@ -455,8 +455,14 @@ pub(crate) struct MissionSession {
     /// the default; GPU affects only shell presentation hooks and never the
     /// simulation or canonical headless framebuffer bytes.
     pub(crate) renderer_mode: RendererMode,
-    /// Optional 4x MSAA for the experimental hardware world renderer.
-    pub(crate) gpu_anti_aliasing: bool,
+    /// MSAA mode for the experimental hardware world renderer.
+    pub(crate) gpu_msaa: crate::config_store::GpuMsaaMode,
+    /// FXAA post-process selection for the experimental hardware world renderer.
+    pub(crate) gpu_fxaa: bool,
+    /// Sample counts supported by the active presentation adapter/format.
+    /// Until the shell reports capabilities, only the portable 1x/4x baseline
+    /// is exposed; 2x appears after an affirmative adapter query.
+    pub(crate) gpu_capabilities: cg_shell::GpuDisplayCapabilities,
     /// Lazily created hardware world renderer owned by this mission session.
     /// Dropping/rebuilding the session drops every mission-specific GPU
     /// texture with it.
@@ -4418,17 +4424,37 @@ impl FrameSource for MissionSession {
                 self.fps_window_start = std::time::Instant::now();
             }
             let text = format!("{} FPS", self.fps_value);
-            let text_width = text.chars().count() as i32 * 4 * hud_scale;
-            draw_text(
-                &mut self.frame.pixels,
-                frame_width,
-                frame_height,
-                &text,
-                frame_width - text_width - 2 * hud_scale,
-                2 * hud_scale,
-                hud_scale,
-                self.hud_color,
-            );
+            if let Some(font) = self.hud_fonts.for_width(self.frame.width) {
+                let measured = measure_text(font, 0, 0, &text).max_x;
+                let layout_width = if measured == 0 {
+                    0
+                } else {
+                    measured - i32::from(font.horizontal_spacing)
+                };
+                let text_x = frame_width - hud_scale - layout_width;
+                let text_y = hud_scale / 2;
+                let _ = draw_fnt_text(
+                    &mut self.frame,
+                    font,
+                    text_x,
+                    text_y,
+                    &text,
+                    self.hud_color,
+                );
+            } else {
+                let fallback_scale = (hud_scale / 2).max(1);
+                let text_width = text.chars().count() as i32 * 4 * fallback_scale;
+                draw_text(
+                    &mut self.frame.pixels,
+                    frame_width,
+                    frame_height,
+                    &text,
+                    frame_width - text_width - hud_scale,
+                    hud_scale,
+                    fallback_scale,
+                    self.hud_color,
+                );
+            }
         }
         let cockpit_hud_elapsed = cockpit_hud_start.elapsed();
         let output_copy_start = std::time::Instant::now();
@@ -4477,6 +4503,10 @@ impl FrameSource for MissionSession {
 
     fn take_presentation_time_pause(&mut self) -> bool {
         std::mem::take(&mut self.presentation_time_pause_pending)
+    }
+
+    fn set_gpu_display_capabilities(&mut self, capabilities: cg_shell::GpuDisplayCapabilities) {
+        self.gpu_capabilities = capabilities;
     }
 
     fn gpu_world_requested(&self) -> bool {
@@ -4551,19 +4581,22 @@ impl FrameSource for MissionSession {
         if !self.gpu_world_requested() {
             return false;
         }
-        let desired_sample_count = if self.gpu_anti_aliasing { 4 } else { 1 };
-        if self
-            .gpu_renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.sample_count() != desired_sample_count)
-        {
+        let desired_msaa = self.gpu_msaa.supported_fallback(
+            self.gpu_capabilities.msaa_2x,
+            self.gpu_capabilities.msaa_4x,
+        );
+        let desired_sample_count = desired_msaa.sample_count();
+        if self.gpu_renderer.as_ref().is_some_and(|renderer| {
+            renderer.sample_count() != desired_sample_count || renderer.fxaa_enabled() != self.gpu_fxaa
+        }) {
             self.gpu_renderer = None;
         }
         if self.gpu_renderer.is_none() {
-            self.gpu_renderer = Some(crate::mission_gpu::GpuWorldRenderer::new_with_sample_count(
+            self.gpu_renderer = Some(crate::mission_gpu::GpuWorldRenderer::new_with_config(
                 device,
                 format,
                 desired_sample_count,
+                self.gpu_fxaa,
             ));
         }
         let scene = self.extract_gpu_scene();
@@ -4614,6 +4647,13 @@ impl FrameSource for MissionSession {
                 }
             }
         }
+        if result.is_ok() {
+            result = self
+                .gpu_renderer
+                .as_mut()
+                .expect("GPU renderer initialized above")
+                .present_world(encoder, target);
+        }
         match result {
             Ok(()) => true,
             Err(error) => {
@@ -4645,9 +4685,16 @@ struct DirectMissionHost<'a> {
     /// changes - a presentation transform only, never fed back into the sim.
     display_palette: Box<[[u8; 3]; 256]>,
     applied_gamma: u8,
+    /// Shell-side joystick/HOTAS device selection and SDL mapping lines.
+    gamepad_host_config: cg_shell::GamepadHostConfig,
 }
 
 impl<'a> DirectMissionHost<'a> {
+    fn host_gamepad_config() -> cg_shell::GamepadHostConfig {
+        let config = crate::config_store::load_config();
+        input::gamepad_host_config(config.as_ref())
+    }
+
     fn new(assets: &'a mut dyn AssetSource, stem: &str, width: usize, height: usize) -> Self {
         let (mut session, palette) = build_mission_session_sized(&mut *assets, stem, width, height);
         session.renderer_mode = crate::cli_config::configured_renderer();
@@ -4663,6 +4710,7 @@ impl<'a> DirectMissionHost<'a> {
             display_palette: gamma_scaled_palette(&palette, applied_gamma),
             palette,
             applied_gamma,
+            gamepad_host_config: Self::host_gamepad_config(),
         }
     }
 
@@ -4698,6 +4746,7 @@ impl<'a> DirectMissionHost<'a> {
             display_palette: gamma_scaled_palette(&palette, applied_gamma),
             palette,
             applied_gamma,
+            gamepad_host_config: Self::host_gamepad_config(),
         }
     }
 
@@ -4772,9 +4821,10 @@ impl FrameSource for DirectMissionHost<'_> {
             }
         }
         if anti_aliasing_dirty {
-            if let Err(error) =
-                crate::config_store::persist_gpu_anti_aliasing(self.session.gpu_anti_aliasing)
-            {
+            if let Err(error) = crate::config_store::persist_gpu_antialiasing_settings(
+                self.session.gpu_msaa,
+                self.session.gpu_fxaa,
+            ) {
                 eprintln!("warning: could not write comanche.cfg anti-aliasing: {error}");
             }
         }
@@ -4876,11 +4926,19 @@ impl FrameSource for DirectMissionHost<'_> {
         Some(self.display_palette.as_ref())
     }
 
+    fn gamepad_host_config(&self) -> cg_shell::GamepadHostConfig {
+        self.gamepad_host_config.clone()
+    }
+
     /// BAR6 `|Y.0` Full Screen: the runtime video-variable bank is the owned
     /// state; the shell applies the window transition on the next presented
     /// frame.
     fn fullscreen(&self) -> bool {
         bar0::fullscreen_requested()
+    }
+
+    fn set_gpu_display_capabilities(&mut self, capabilities: cg_shell::GpuDisplayCapabilities) {
+        self.session.gpu_capabilities = capabilities;
     }
 
     fn gpu_world_requested(&self) -> bool {

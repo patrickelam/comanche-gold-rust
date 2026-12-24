@@ -714,11 +714,11 @@ fn gpu_scene_extracts_visible_mission_polygon_objects_and_enhanced_distance() {
         "extracted object parts must carry polygon triangles"
     );
 
-    session.terrain_distance_level = 6;
+    session.terrain_distance_level = 8;
     let enhanced_scene = session.extract_gpu_scene();
     assert!(
-        (enhanced_scene.max_distance_cells / stock_scene.max_distance_cells - 5.0).abs() < 0.001,
-        "the top Terrain Distance level must extend the GPU terrain far range by 5x"
+        (enhanced_scene.max_distance_cells / stock_scene.max_distance_cells - 10.0).abs() < 0.001,
+        "the top Terrain Distance level must extend the GPU terrain far range by 10x"
     );
     assert!(
         enhanced_scene.terrain_detail_cutoff_cells > stock_scene.terrain_detail_cutoff_cells,
@@ -1466,6 +1466,9 @@ fn object_distance_levels_extend_lod_and_cull_boundaries() {
     // boundary but short of the 2x 120-cell one, so it keeps slot 1.
     assert_eq!(slot_at(100, 1), Some(1));
     assert_eq!(slot_at(100, 3), Some(0));
+    assert_eq!(slot_at(400, 7), Some(0));
+    assert_eq!(slot_at(500, 8), Some(0));
+    assert_eq!(slot_at(500, 6), Some(1));
 
     // The cull window `radius * 0x50` (~476 cells for this radius) scales
     // with the level: a centered object at 500 cells is rejected at
@@ -1655,6 +1658,35 @@ fn cmah_bl2_hicolor_texture_ingests_as_shade_rows() {
         failures.len(),
         0,
         "texture resolution failures: {failures:?}"
+    );
+}
+
+#[test]
+fn player_flat_store_gray_inherits_c1m4_night_adaptation() {
+    let Some(mut vfs) = regression_asset_vfs() else { return };
+    let (session, palette) = build_mission_session_sized(&mut vfs, "C1M4", 32, 20);
+    let model = &session
+        .player_model
+        .as_ref()
+        .expect("player model")
+        .parts[18];
+    assert!(model.name.eq_ignore_ascii_case("CMBH_FAM"));
+    let face = model
+        .faces
+        .iter()
+        .find(|face| face.texture.is_empty() && face.rgb == [69, 69, 69])
+        .expect("CMBH_FAM flat gray store face");
+    let adapted = cg_render::adapt_color(face.rgb, 120, 64, [40, 160, 40]);
+    assert_eq!(adapted, [20, 80, 20]);
+    assert_eq!(
+        face.flat_color,
+        cg_render::PaletteMatcher::new(&palette).nearest(adapted)
+    );
+    let resolved = palette[face.flat_color as usize];
+    assert!(
+        resolved[1] as u16 >= resolved[0] as u16 * 2
+            && resolved[1] as u16 >= resolved[2] as u16 * 2,
+        "flat store color must resolve into the green night cast, got {resolved:?}"
     );
 }
 

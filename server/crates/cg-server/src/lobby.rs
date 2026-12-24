@@ -3,15 +3,16 @@
 //! bundle, binds optional UDP input transport, runs the server simulation
 //! epoch, and emits snapshots for `/ws/lobbies`.
 
+use crate::auth::LoginThrottle;
 use crate::proto::{self, Frame, JoinAccept, JoinRequest, Modifiers, RosterEntry, ty};
 use crate::epoch_assets::{self, EpochAssetConfig};
 use crate::game_epoch::{
-    self, ClientTransportStats, GameEpoch, GameEpochEvent, GameEpochStats,
-    WorldStreamStats,
+    self, ClientTransportStats, EntityTelemetry, GameEpoch, GameEpochEvent, GameEpochStats,
+    PlayerPositionTelemetry, WorldStreamStats,
 };
 use cg_core::sim::GameplayTuning;
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::UdpSocket;
@@ -39,6 +40,12 @@ pub const PLAYER_QUEUE_CAP: usize = 1024;
 /// reached. The server emits MISSION_RESULT and resets the lobby when this
 /// grace expires.
 const TERMINAL_RESET_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+const KICK_REJOIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+const CHAT_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_CHAT_PER_WINDOW: usize = 4;
+const MAX_CHAT_CHARS: usize = 240;
+const MISSION_DOWNLOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_MISSION_DOWNLOADS_PER_WINDOW: usize = 4;
 
 /// Epoch construction/execution seam used by every lobby. Production installs
 /// `game_epoch::spawn`; integration hosts can substitute an epoch controller
@@ -125,6 +132,12 @@ struct Player {
     slot: u8,
     name: String,
     ready: bool,
+    /// Whether the player's client is inside the running mission. Seated
+    /// players start missions active; `MISSION_EXIT` clears it when the
+    /// client unwinds to its menu/lobby shell. A running lobby with zero
+    /// mission-active players resets to waiting instead of simulating an
+    /// empty world.
+    mission_active: bool,
     /// Capability tokens from JOIN — consulted when the lobby's
     /// `enhanced_rockets` setting is enabled or toggled on.
     capabilities: Vec<String>,
@@ -141,6 +154,12 @@ struct Player {
     /// Per-join secret echoed back in the client's UDP `UDP_BIND`
     /// datagram; zero when the server has no UDP socket.
     udp_token: u64,
+    /// TCP peer address used for join throttles and kick cooldowns.
+    peer_ip: IpAddr,
+    /// Recent accepted chat messages for per-player flood control.
+    chat_times: VecDeque<std::time::Instant>,
+    /// Recent mission-bundle transfer requests for download amplification control.
+    mission_download_times: VecDeque<std::time::Instant>,
     tx: mpsc::Sender<Frame>,
 }
 
@@ -192,6 +211,10 @@ pub struct Lobby {
     /// player to advertise `CAPABILITY_GAMEPLAY_TUNING`.
     gameplay_tuning: Mutex<Option<GameplayTuning>>,
     running: Mutex<bool>,
+    /// Per-source throttling for failed password joins on this lobby.
+    join_password_throttle: LoginThrottle,
+    /// TCP peer addresses temporarily barred after an administrator kick.
+    kicked_until: Mutex<HashMap<IpAddr, std::time::Instant>>,
     /// Wall-clock debrief window between authoritative terminal detection
     /// and the lobby's server-driven reset. Configurable for tests.
     terminal_reset_grace: Mutex<std::time::Duration>,
@@ -217,6 +240,19 @@ pub struct Lobby {
     /// Latest epoch health telemetry, deliberately retained after
     /// epoch end so post-run inspection still sees overruns/drop counts.
     epoch_stats: Mutex<Option<GameEpochStats>>,
+    /// Latest authoritative player positions for administrative map viewers.
+    /// Unlike health telemetry this is live epoch state and is cleared when
+    /// the epoch ends.
+    player_positions: Mutex<Vec<PlayerPositionTelemetry>>,
+    /// Latest authoritative non-player entity states for administrative map
+    /// viewers, keyed by oracle object-table slot and merged from the epoch's
+    /// delta stream. Dead/removed entries are dropped rather than retained:
+    /// the static mission-placement layer already shows where everything
+    /// started, so the live layer only represents living objects.
+    entities: Mutex<HashMap<u32, EntityTelemetry>>,
+    /// Rolling administrative kill feed, newest last. Presentation-only:
+    /// entries survive until the next epoch start resets them.
+    kill_feed: Mutex<std::collections::VecDeque<crate::game_epoch::KillFeedEntry>>,
     /// Actual per-client state downlink delivery measured at the transport
     /// edge. Cumulative counters survive stats snapshots; rate windows reset
     /// whenever the epoch health snapshot is stored.
@@ -246,17 +282,53 @@ pub struct Lobby {
 }
 
 impl Lobby {
-    fn pass_ok(&self, given: &str) -> bool {
-        match (&self.pass_salt, &self.pass_hash) {
-            (Some(salt), Some(hash)) => {
-                let salted = format!("{salt}{given}");
-                crate::security::ct_eq(
-                    crate::security::sha256_hex(salted.as_bytes()).as_bytes(),
-                    hash.as_bytes(),
-                )
-            }
-            _ => true,
-        }
+    fn has_join_password(&self) -> bool {
+        self.pass_hash.is_some()
+    }
+
+    /// Build the one-shot proof request for a password-protected lobby.
+    /// `join_sha256` commits the client to the exact JOIN frame bytes so a
+    /// response cannot be replayed against a different player/lobby request.
+    fn join_challenge(&self, join_payload: &[u8]) -> Option<proto::JoinChallenge> {
+        self.pass_salt.as_ref().map(|salt| proto::JoinChallenge {
+            scheme: proto::JOIN_AUTH_SCHEME.to_string(),
+            password_salt: salt.clone(),
+            nonce: crate::security::rand_hex(16),
+            join_sha256: crate::security::sha256_hex(join_payload),
+        })
+    }
+
+    fn join_auth_ok(&self, challenge: &proto::JoinChallenge, response: &str) -> bool {
+        let Some(pass_hash) = &self.pass_hash else {
+            return true;
+        };
+        let proof_input = format!(
+            "{}|{}|{}|{}",
+            proto::JOIN_AUTH_SCHEME,
+            challenge.nonce,
+            challenge.join_sha256,
+            pass_hash
+        );
+        crate::security::ct_eq(
+            crate::security::sha256_hex(proof_input.as_bytes()).as_bytes(),
+            response.as_bytes(),
+        )
+    }
+
+    fn check_join_password_throttle(&self, peer_ip: IpAddr) -> Result<(), String> {
+        self.join_password_throttle
+            .check(peer_ip)
+            .map_err(|retry_after| {
+                format!("too many bad join passwords; retry in {retry_after} seconds")
+            })
+    }
+
+    fn record_join_password_failure(&self, peer_ip: IpAddr) {
+        self.join_password_throttle.record_failure(peer_ip);
+    }
+
+    fn record_join_password_success(&self, peer_ip: IpAddr) {
+        self.join_password_throttle.record_success(peer_ip);
     }
 
     pub fn is_running(&self) -> bool {
@@ -622,6 +694,86 @@ impl Lobby {
         rows
     }
 
+    fn player_positions_json(&self) -> serde_json::Value {
+        serde_json::to_value(self.player_positions.lock().unwrap().clone()).unwrap_or_default()
+    }
+
+    /// Store the newest authoritative player-position sample and forward a
+    /// lightweight observer event to `/ws/lobbies` viewers. This is separate
+    /// from the ordered game-client control stream and may be dropped by the
+    /// broadcast channel without any recovery requirement: the next sample
+    /// supersedes it.
+    fn note_player_positions(&self, tick: u64, positions: Vec<PlayerPositionTelemetry>) {
+        *self.player_positions.lock().unwrap() = positions;
+        let _ = self.events.send(serde_json::json!({
+            "type": "player_positions",
+            "lobby_id": self.id,
+            "tick": tick,
+            "positions": self.player_positions_json(),
+        }));
+    }
+
+    /// Merged live entity cache as a sorted array for snapshot consumers.
+    fn entities_json(&self) -> serde_json::Value {
+        let mut entities: Vec<_> = self.entities.lock().unwrap().values().cloned().collect();
+        entities.sort_by_key(|entity| entity.id);
+        serde_json::to_value(entities).unwrap_or_default()
+    }
+
+    /// Rolling kill feed as an array for snapshot consumers.
+    fn kill_feed_json(&self) -> serde_json::Value {
+        serde_json::to_value(self.kill_feed.lock().unwrap().iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    }
+
+    /// Merge one authoritative entity emission into the cache and forward it
+    /// unchanged to `/ws/lobbies` viewers, which apply the same merge. Full
+    /// emissions replace state on both sides; delta entries upsert live
+    /// objects and remove dead ones. Dropped broadcasts repair at the next
+    /// full emission, so this channel needs no recovery of its own.
+    fn note_entity_positions(&self, tick: u64, full: bool, entities: Vec<EntityTelemetry>) {
+        let payload = serde_json::to_value(&entities).unwrap_or_default();
+        {
+            let mut cache = self.entities.lock().unwrap();
+            if full {
+                cache.clear();
+            }
+            for entity in entities {
+                if entity.alive {
+                    cache.insert(entity.id, entity);
+                } else {
+                    cache.remove(&entity.id);
+                }
+            }
+        }
+        let _ = self.events.send(serde_json::json!({
+            "type": "entity_positions",
+            "lobby_id": self.id,
+            "tick": tick,
+            "full": full,
+            "entities": payload,
+        }));
+    }
+
+    /// Append one epoch kill emission to the rolling feed and forward it to
+    /// `/ws/lobbies` viewers. The deque is capped so a mass-casualty fight
+    /// cannot grow the snapshot without bound; dropped broadcasts repair at
+    /// the next entry because every event carries the full rolling window.
+    fn note_kill_feed(&self, entries: Vec<crate::game_epoch::KillFeedEntry>) {
+        {
+            let mut feed = self.kill_feed.lock().unwrap();
+            feed.extend(entries.iter().cloned());
+            while feed.len() > 25 {
+                feed.pop_front();
+            }
+        }
+        let _ = self.events.send(serde_json::json!({
+            "type": "kill_feed",
+            "lobby_id": self.id,
+            "entries": serde_json::to_value(&entries).unwrap_or_default(),
+        }));
+    }
+
     /// One outbound frame to one player. World deltas and input
     /// acknowledgements prefer the player's bound UDP address because they
     /// are latency-sensitive sequence-validated traffic. Everything else is
@@ -700,6 +852,9 @@ impl Lobby {
             "mission_sha256": current_mission_sha,
             "mission_size": mission_size,
             "roster": roster,
+            "positions": self.player_positions_json(),
+            "entities": self.entities_json(),
+            "kill_feed": self.kill_feed_json(),
             "outbound_drops": self.outbound_drops.load(Ordering::Relaxed),
             "modern_stats": self
                 .epoch_stats
@@ -721,13 +876,41 @@ impl Lobby {
         let _ = self.events.send(self.snapshot_json());
     }
 
-    /// Assign a slot and register the player channel.
-    fn join(&self, req: &JoinRequest, tx: mpsc::Sender<Frame>) -> Result<JoinAccept, String> {
+    /// Assign a slot and register the player channel. Password-protected
+    /// lobbies require `password_authenticated` from the connection-layer
+    /// nonce handshake; JOIN frames never carry the password itself.
+    fn join(
+        &self,
+        req: &JoinRequest,
+        tx: mpsc::Sender<Frame>,
+        peer_ip: IpAddr,
+        password_authenticated: bool,
+    ) -> Result<JoinAccept, String> {
         if req.version != proto::PROTO_VERSION {
             return Err(format!("protocol version {} unsupported (server speaks {})", req.version, proto::PROTO_VERSION));
         }
-        if !self.pass_ok(&req.password) {
-            return Err("bad join password".into());
+        validate_player_name(&req.player_name)?;
+        if req.password.len() > 128 {
+            return Err("join password is too long".into());
+        }
+        if req.capabilities.len() > 32
+            || req
+                .capabilities
+                .iter()
+                .any(|capability| capability.len() > 64 || capability.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+        {
+            return Err("invalid capability list".into());
+        }
+        let now = std::time::Instant::now();
+        {
+            let mut kicked_until = self.kicked_until.lock().unwrap();
+            kicked_until.retain(|_, until| *until > now);
+            if kicked_until.contains_key(&peer_ip) {
+                return Err("kicked players must wait before rejoining".into());
+            }
+        }
+        if self.has_join_password() && !password_authenticated {
+            return Err("join challenge authentication required".into());
         }
         // Capability gate: an enhanced-rocket lobby fixes the option into
         // every peer's START modifiers, so a client that cannot apply it
@@ -820,6 +1003,7 @@ impl Lobby {
         let mut players = self.players.lock().unwrap();
         let slot = players
             .iter()
+            .take(self.max_players as usize)
             .position(Option::is_none)
             .ok_or_else(|| "lobby full".to_string())? as u8;
         let rejoin_epoch = if self.is_running() {
@@ -845,10 +1029,12 @@ impl Lobby {
         };
         let current_mission_sha = self.mission_sha256.lock().unwrap().clone();
         let offered_mission_sha = req.mission_sha256.to_ascii_lowercase();
+        let player_name = req.player_name.trim().to_string();
         players[slot as usize] = Some(Player {
             slot,
-            name: req.player_name.clone(),
+            name: player_name.clone(),
             ready: false,
+            mission_active: false,
             capabilities: req.capabilities.clone(),
             // A matching JOIN hash is the client's pre-verification claim;
             // it still must be the exact current bundle hash before READY.
@@ -856,11 +1042,14 @@ impl Lobby {
             mission_sync_error: None,
             loadout: None,
             udp_token,
+            peer_ip,
+            chat_times: VecDeque::new(),
+            mission_download_times: VecDeque::new(),
             tx,
         });
         crate::logging::log(&format!(
             "lobby {:?} (#{}): player {:?} connected (slot {})",
-            self.name(), self.id, req.player_name, slot
+            self.name(), self.id, player_name, slot
         ));
         let roster: Vec<RosterEntry> = players
             .iter()
@@ -1010,18 +1199,50 @@ impl Lobby {
         }
     }
 
-    /// Kick a player (admin action). The kicked client's connection closes
-    /// when it reads the KICKED frame.
-    pub fn kick(&self, slot: u8) -> bool {
-        let name = self.players.lock().unwrap()[slot as usize]
-            .as_ref()
-            .map(|player| player.name.clone());
-        if name.is_none() {
-            return false;
+    /// Record that one player's client unwound from the mission back to its
+    /// menu/lobby shell. A running lobby whose seated players have all exited
+    /// resets to waiting: nobody is flying, so the epoch would otherwise
+    /// simulate an empty world until the terminal trigger or a crash sweep.
+    pub fn note_mission_exit(&self, slot: u8) {
+        let abandoned = {
+            let mut players = self.players.lock().unwrap();
+            if let Some(player) = players.get_mut(slot as usize).and_then(|seat| seat.as_mut()) {
+                player.mission_active = false;
+            }
+            let seated: Vec<bool> = players.iter().flatten().map(|player| player.mission_active).collect();
+            !seated.is_empty() && seated.iter().all(|active| !active)
+        };
+        if abandoned && self.is_running() {
+            crate::logging::log(&format!(
+                "lobby {:?} (#{}): every player exited the mission — back to waiting",
+                self.name(), self.id
+            ));
+            self.reset_to_waiting(None);
         }
+    }
+
+    /// Kick a player (admin action). The kicked client's connection closes
+    /// when it reads the KICKED frame, and the source address receives a
+    /// short rejoin cooldown so kick is meaningful moderation rather than a
+    /// one-round-trip inconvenience.
+    pub fn kick(&self, slot: u8) -> bool {
+        let occupant = self
+            .players
+            .lock()
+            .unwrap()
+            .get(slot as usize)
+            .and_then(|slot_state| slot_state.as_ref())
+            .map(|player| (player.name.clone(), player.peer_ip));
+        let Some((name, peer_ip)) = occupant else {
+            return false;
+        };
+        self.kicked_until
+            .lock()
+            .unwrap()
+            .insert(peer_ip, std::time::Instant::now() + KICK_REJOIN_COOLDOWN);
         crate::logging::log(&format!(
             "lobby {:?} (#{}): player {:?} kicked (slot {})",
-            self.name(), self.id, name.unwrap_or_default(), slot
+            self.name(), self.id, name, slot
         ));
         self.send_to(slot, &Frame { ty: ty::KICKED, payload: vec![slot] });
         self.leave(slot);
@@ -1197,14 +1418,17 @@ impl Lobby {
             ));
             return;
         };
-        let lane_slots: Vec<u8> = self
-            .players
-            .lock()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, player)| player.as_ref().map(|_| slot as u8))
-            .collect();
+        let lane_slots: Vec<u8> = {
+            let mut players = self.players.lock().unwrap();
+            for player in players.iter_mut().flatten() {
+                player.mission_active = true;
+            }
+            players
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, player)| player.as_ref().map(|_| slot as u8))
+                .collect()
+        };
         let lane_loadouts: Vec<Option<cg_mission::LoadoutStores>> = self
             .players
             .lock()
@@ -1242,6 +1466,9 @@ impl Lobby {
             death_policy: modifiers.death_policy.clone(),
         };
         self.epoch_transport.lock().unwrap().clear();
+        self.player_positions.lock().unwrap().clear();
+        self.entities.lock().unwrap().clear();
+        self.kill_feed.lock().unwrap().clear();
         let (epoch_handle, mut events) = (self.epoch_spawner)(config);
         *self.epoch_handle.lock().unwrap() = Some(epoch_handle);
         crate::logging::log(&format!(
@@ -1300,6 +1527,28 @@ impl Lobby {
                         }
                         me.note_world_burst(&batch);
                     }
+                    GameEpochEvent::PlayerPositions { epoch, tick, positions } => {
+                        let current_epoch = me
+                            .epoch_handle
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|epoch_state| epoch_state.epoch == epoch);
+                        if current_epoch {
+                            me.note_player_positions(tick, positions);
+                        }
+                    }
+                    GameEpochEvent::EntityPositions { epoch, tick, full, entities } => {
+                        let current_epoch = me
+                            .epoch_handle
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|epoch_state| epoch_state.epoch == epoch);
+                        if current_epoch {
+                            me.note_entity_positions(tick, full, entities);
+                        }
+                    }
                     GameEpochEvent::Terminal { epoch, tick, mission_state } => {
                         // The epoch emits this once as soon as the authoritative
                         // end latch appears, independent of whether a particular
@@ -1329,6 +1578,34 @@ impl Lobby {
                                     lobby.reset_to_waiting(None);
                                 }
                             });
+                        }
+                    }
+                    GameEpochEvent::KillFeed { epoch, tick: _, entries } => {
+                        let current_epoch = me
+                            .epoch_handle
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|epoch_state| epoch_state.epoch == epoch);
+                        if current_epoch {
+                            me.note_kill_feed(entries);
+                        }
+                    }
+                    GameEpochEvent::Idle { epoch, tick } => {
+                        // No debrief grace here: abandonment means nobody is
+                        // watching a result, so the lobby resets immediately.
+                        let same_epoch = me
+                            .epoch_handle
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|epoch_state| epoch_state.epoch == epoch);
+                        if same_epoch {
+                            crate::logging::log(&format!(
+                                "lobby {:?} (#{}) : epoch {epoch} idle at tick {tick} — no lane input, back to waiting",
+                                me.name(), me.id
+                            ));
+                            me.reset_to_waiting(None);
                         }
                     }
                     GameEpochEvent::Stats(stats) => {
@@ -1443,6 +1720,8 @@ impl Lobby {
         if let Some(epoch) = self.epoch_handle.lock().unwrap().take() {
             epoch.stop();
         }
+        self.player_positions.lock().unwrap().clear();
+        self.entities.lock().unwrap().clear();
         crate::logging::log(&format!("lobby {:?} (#{}): stopped", self.name(), self.id));
         self.broadcast(
             &Frame::json(ty::CLOSE, &serde_json::json!({"message": "lobby stopped by admin"})),
@@ -1462,6 +1741,9 @@ impl Lobby {
         if let Some(epoch) = self.epoch_handle.lock().unwrap().take() {
             epoch.stop();
         }
+        self.player_positions.lock().unwrap().clear();
+        self.entities.lock().unwrap().clear();
+        self.kill_feed.lock().unwrap().clear();
         self.lane_roster.lock().unwrap().clear();
         self.outbound_drops.store(0, Ordering::Relaxed);
         // `epoch_stats` intentionally survives the reset: it is the last
@@ -1519,11 +1801,72 @@ impl Lobby {
         count >= self.min_players.max(1) as usize && roster.iter().all(|entry| entry.ready)
     }
 
+    /// Validate and account for one player chat message. Chat is broadcast
+    /// to every client and written to server logs, so it needs both semantic
+    /// text validation and a small per-player rate window.
+    fn accept_chat(&self, slot: u8, payload: &[u8]) -> Result<String, String> {
+        let text = std::str::from_utf8(payload).map_err(|_| "chat must be UTF-8".to_string())?.trim();
+        if text.is_empty() {
+            return Err("empty chat message".into());
+        }
+        if text.chars().count() > MAX_CHAT_CHARS {
+            return Err(format!("chat message exceeds {MAX_CHAT_CHARS} characters"));
+        }
+        if text.chars().any(|ch| ch.is_control()) {
+            return Err("chat message contains control characters".into());
+        }
+        let now = std::time::Instant::now();
+        let mut players = self.players.lock().unwrap();
+        let Some(Some(player)) = players.get_mut(slot as usize) else {
+            return Err("player slot is not seated".into());
+        };
+        while player
+            .chat_times
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= CHAT_RATE_WINDOW)
+        {
+            player.chat_times.pop_front();
+        }
+        if player.chat_times.len() >= MAX_CHAT_PER_WINDOW {
+            return Err("chat rate limit exceeded".into());
+        }
+        player.chat_times.push_back(now);
+        Ok(text.to_string())
+    }
+
+    /// Account for one mission-bundle transfer request. The bundle is small,
+    /// but repeated requests otherwise turn one authenticated game client
+    /// into a queue-filling traffic amplifier.
+    fn note_mission_download(&self, slot: u8) -> bool {
+        let now = std::time::Instant::now();
+        let mut players = self.players.lock().unwrap();
+        let Some(Some(player)) = players.get_mut(slot as usize) else { return false };
+        while player
+            .mission_download_times
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= MISSION_DOWNLOAD_WINDOW)
+        {
+            player.mission_download_times.pop_front();
+        }
+        if player.mission_download_times.len() >= MAX_MISSION_DOWNLOADS_PER_WINDOW {
+            return false;
+        }
+        player.mission_download_times.push_back(now);
+        true
+    }
+
     /// Stream the current servable mission bundle to one connected
     /// player. Chunks are queued contiguously on that player's ordered
     /// TCP channel; the terminal hash is computed from the same byte
     /// snapshot, never re-read after a concurrent admin mission swap.
     pub fn send_mission_bundle(&self, slot: u8) {
+        if !self.note_mission_download(slot) {
+            crate::logging::log(&format!(
+                "lobby {:?} (#{}): slot {slot} mission download rate-limited",
+                self.name(), self.id
+            ));
+            return;
+        }
         let bytes = self.mission_bytes.lock().unwrap().clone();
         let sha = crate::security::sha256_hex(&bytes);
         for (chunk_index, chunk) in bytes.chunks(CHUNK).enumerate() {
@@ -1701,6 +2044,10 @@ pub struct LobbyManager {
     /// Stale entries self-heal: datagrams are dropped when the bound
     /// player is gone or the address no longer matches.
     udp_bindings: Mutex<HashMap<SocketAddr, (u32, u8)>>,
+    /// TCP admission control shared by every accepted game connection.
+    connection_limiter: Arc<conn::ConnectionLimiter>,
+    /// Cheap pre-route admission control for UDP datagrams.
+    udp_rate_limiter: conn::UdpRateLimiter,
     /// Directory containing the retail archives (`Cgold.pff` etc.) that
     /// authoritative epochs mount into their private `Vfs`. Shared with
     /// every lobby so `set_asset_dir` updates existing lobbies too;
@@ -1727,6 +2074,8 @@ impl LobbyManager {
             events,
             udp: Arc::new(RwLock::new(None)),
             udp_bindings: Mutex::new(HashMap::new()),
+            connection_limiter: Arc::new(conn::ConnectionLimiter::default()),
+            udp_rate_limiter: conn::UdpRateLimiter::default(),
             asset_dir: Arc::new(RwLock::new(std::path::PathBuf::new())),
             epoch_spawner,
         })
@@ -1819,6 +2168,8 @@ impl LobbyManager {
             allow_enhanced_render_distance: AtomicBool::new(spec.allow_enhanced_render_distance),
             gameplay_tuning: Mutex::new(gameplay_tuning),
             running: Mutex::new(false),
+            join_password_throttle: LoginThrottle::default(),
+            kicked_until: Mutex::new(HashMap::new()),
             terminal_reset_grace: Mutex::new(TERMINAL_RESET_GRACE),
             epoch: AtomicU32::new(0),
             players: Mutex::new((0..10).map(|_| None).collect()),
@@ -1828,6 +2179,9 @@ impl LobbyManager {
             events: self.events.clone(),
             outbound_drops: AtomicU64::new(0),
             epoch_stats: Mutex::new(None),
+            player_positions: Mutex::new(Vec::new()),
+            entities: Mutex::new(HashMap::new()),
+            kill_feed: Mutex::new(std::collections::VecDeque::new()),
             epoch_transport: Mutex::new(HashMap::new()),
             sync_mode,
             epoch_handle: Mutex::new(None),
@@ -1885,6 +2239,145 @@ impl LobbyManager {
 
     pub fn list_json(&self) -> Vec<serde_json::Value> {
         self.lobbies.read().unwrap().values().map(|lobby| lobby.snapshot_json()).collect()
+    }
+
+    /// Compact unauthenticated browse summaries. Administrative telemetry —
+    /// live positions, entities, simulation health, and transport counters —
+    /// stays on authenticated/joined surfaces rather than amplifying tiny
+    /// pre-join LOBBY_LIST_REQ frames into large responses.
+    pub fn list_summary_json(&self) -> Vec<serde_json::Value> {
+        self.lobbies
+            .read()
+            .unwrap()
+            .values()
+            .map(|lobby| {
+                let mut snapshot = lobby.snapshot_json();
+                if let Some(object) = snapshot.as_object_mut() {
+                    for key in ["positions", "entities", "modern_stats", "outbound_drops"] {
+                        object.remove(key);
+                    }
+                }
+                snapshot
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_lobby(manager: &LobbyManager) -> Arc<Lobby> {
+        manager
+            .create(NewLobby {
+                name: "positions".into(),
+                mode: "coop".into(),
+                min_players: 1,
+                max_players: 4,
+                join_password: None,
+                mission_ref: "retail:C1M1".into(),
+                mission_bytes: Vec::new(),
+                modifiers: Modifiers::default(),
+                enhanced_rockets: false,
+                advanced_cannon: false,
+                allow_enhanced_render_distance: false,
+                gameplay_tuning: None,
+                sync_mode: "modern".into(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn player_positions_feed_snapshots_and_clear_on_reset() {
+        let manager = LobbyManager::new();
+        let mut events = manager.subscribe();
+        let lobby = test_lobby(&manager);
+        assert_eq!(events.try_recv().unwrap()["type"], "lobby_list");
+
+        lobby.note_player_positions(
+            42,
+            vec![PlayerPositionTelemetry {
+                slot: 2,
+                x: -1,
+                z: 0x0020_0000,
+                alt: 0x1000,
+                yaw: 0x8000_0000,
+                vx: 0,
+                vz: 0,
+                class: 0,
+                alive: true,
+            }],
+        );
+
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["type"], "player_positions");
+        assert_eq!(event["lobby_id"], lobby.id);
+        assert_eq!(event["tick"], 42);
+        assert_eq!(event["positions"][0]["slot"], 2);
+        assert_eq!(event["positions"][0]["x"], -1);
+
+        let snapshot = lobby.snapshot_json();
+        assert_eq!(snapshot["positions"][0]["slot"], 2);
+        assert_eq!(snapshot["positions"][0]["z"], 0x0020_0000);
+        assert_eq!(snapshot["positions"][0]["yaw"], 0x8000_0000u32);
+
+        lobby.reset_to_waiting(None);
+        assert_eq!(lobby.snapshot_json()["positions"].as_array().unwrap().len(), 0);
+    }
+
+    fn entity(id: u32, x: i32, alive: bool) -> EntityTelemetry {
+        EntityTelemetry {
+            id,
+            x,
+            z: 0x0020_0000,
+            alt: 0x1000,
+            yaw: 0x8000_0000,
+            vx: 0,
+            vz: 0,
+            class: 0,
+            kind: "vehicle",
+            team: "red",
+            wingman: false,
+            alive,
+        }
+    }
+
+    #[test]
+    fn entity_positions_merge_deltas_replace_on_full_and_clear_on_reset() {
+        let manager = LobbyManager::new();
+        let mut events = manager.subscribe();
+        let lobby = test_lobby(&manager);
+        assert_eq!(events.try_recv().unwrap()["type"], "lobby_list");
+
+        // Delta upserts accumulate by object id.
+        lobby.note_entity_positions(6, false, vec![entity(10, 100, true), entity(11, 200, true)]);
+        lobby.note_entity_positions(12, false, vec![entity(10, 150, true)]);
+        let snapshot = lobby.snapshot_json();
+        let entities = snapshot["entities"].as_array().unwrap();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(entities[0]["id"], 10);
+        assert_eq!(entities[0]["x"], 150);
+        assert_eq!(entities[1]["id"], 11);
+
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["type"], "entity_positions");
+        assert_eq!(event["full"], false);
+        assert_eq!(event["entities"][0]["team"], "red");
+
+        // Removal markers drop entries from the cache.
+        lobby.note_entity_positions(18, false, vec![entity(10, 0, false)]);
+        let entities = lobby.snapshot_json()["entities"].as_array().unwrap().clone();
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0]["id"], 11);
+
+        // Full emissions replace rather than merge.
+        lobby.note_entity_positions(600, true, vec![entity(20, 300, true)]);
+        let entities = lobby.snapshot_json()["entities"].as_array().unwrap().clone();
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0]["id"], 20);
+
+        lobby.reset_to_waiting(None);
+        assert_eq!(lobby.snapshot_json()["entities"].as_array().unwrap().len(), 0);
     }
 }
 

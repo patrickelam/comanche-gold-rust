@@ -84,12 +84,23 @@ jobs:
           - os: windows-latest
             platform: windows-x64
             binary: comanche.exe
+            binary_path: build/target/release/comanche.exe
           - os: ubuntu-24.04
             platform: linux-x64
             binary: comanche
+            binary_path: build/target/release/comanche
           - os: macos-latest
             platform: macos-aarch64
             binary: comanche
+            binary_path: build/target/release/comanche
+          # Windows 7 support uses Rust's Tier 3 win7 target, whose standard
+          # library is not distributed through rustup. A dated nightly is
+          # pinned here because build-std remains an unstable cargo feature.
+          - os: windows-latest
+            platform: windows-7-x64
+            binary: comanche.exe
+            binary_path: build/target/x86_64-win7-windows-msvc/release/comanche.exe
+            win7_toolchain: nightly-2026-12-15
     steps:
       - uses: actions/checkout@v7
 
@@ -98,6 +109,10 @@ jobs:
       # step forces that resolution up front and proves which compiler ran.
       - name: Verify pinned Rust toolchain
         run: rustc --version --verbose
+
+      - name: Install Windows 7 Rust toolchain
+        if: matrix.platform == 'windows-7-x64'
+        run: rustup toolchain install ${{ matrix.win7_toolchain }} --profile minimal --component rust-src,llvm-tools
 
       - name: Install native dependencies
         if: runner.os == 'Linux'
@@ -112,8 +127,51 @@ jobs:
           workspaces: engine -> ../build/target
 
       - name: Build comanche client
+        if: matrix.platform != 'windows-7-x64'
         working-directory: engine
         run: cargo build --release --locked --bin comanche
+
+      - name: Build Windows 7 comanche client
+        if: matrix.platform == 'windows-7-x64'
+        working-directory: engine
+        run: cargo +${{ matrix.win7_toolchain }} build --release --locked --bin comanche --target x86_64-win7-windows-msvc -Z build-std
+
+      # The Windows 7 target only fixes the standard library's compatibility
+      # behavior; dependencies can still import newer operating-system APIs
+      # directly. Treat this as a conservative release gate. It intentionally
+      # rejects those names anywhere in the import dump, including delay-load
+      # tables, until a concrete need for a guarded delay-load exists.
+      - name: Verify Windows 7 import compatibility
+        if: matrix.platform == 'windows-7-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sysroot=$(cygpath -u "$(rustc +${{ matrix.win7_toolchain }} --print sysroot)")
+          readobj="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-readobj.exe"
+          imports=$("$readobj" --coff-imports "${{ matrix.binary_path }}")
+          printf '%s\n' "$imports"
+          forbidden_functions=(
+            CreateFile2
+            GetSystemTimePreciseAsFileTime
+            GetTempPath2W
+            GetThreadDescription
+            IsWow64Process2
+            ProcessPrng
+            SetThreadDescription
+            WaitOnAddress
+            WakeByAddressAll
+            WakeByAddressSingle
+          )
+          for function in "${forbidden_functions[@]}"; do
+            if grep -q "Symbol: ${function} (" <<<"$imports"; then
+              echo "error: Windows 7 artifact imports post-Windows-7 API ${function}" >&2
+              exit 1
+            fi
+          done
+          if grep -Eiq 'Name: (API-MS-WIN-CRT-|API-MS-WIN-CORE-SYNCH-L1-2-0|BCRYPTPRIMITIVES|UCRTBASE|VCRUNTIME|MSVCP)' <<<"$imports"; then
+            echo "error: Windows 7 artifact depends on a runtime or system DLL unavailable in Windows 7" >&2
+            exit 1
+          fi
 
       # cargo-about audits the engine workspace license accept list as it
       # generates, so packaging fails rather than shipping unlicensed or
@@ -133,7 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/comanche-gold/docs
-          cp "build/target/release/${{ matrix.binary }}" dist/comanche-gold/
+          cp "${{ matrix.binary_path }}" dist/comanche-gold/
           cp LICENSE README.md THIRD_PARTY_NOTICES.html dist/comanche-gold/
           cp engine/comanche.cfg.example dist/comanche-gold/
           cp docs/cli.md docs/controls.md docs/mission-manifest.md docs/recording-replay-integration.md dist/comanche-gold/docs/
@@ -234,22 +292,36 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # Optional hand-written highlights: commit release-notes/<tag>.md (the
+      # exact tag this run will allocate, e.g. release-notes/v2026.12.2.md)
+      # and its contents head the release body. The client-package and server
+      # sections below are always appended, and generate_release_notes adds
+      # GitHub's commit/PR summary on top. Without a matching file the release
+      # falls back to the default automated notes.
       - name: Write release notes
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
           SERVER_IMAGE: ${{ needs.version.outputs.server_image }}
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
+          notes_file="release-notes/${TAG}.md"
           {
-            echo '## Automated trunk release'
-            echo
-            echo "Version ${VERSION} built from commit ${COMMIT}."
-            echo
+            if [ -f "$notes_file" ]; then
+              cat "$notes_file"
+              echo
+            else
+              echo '## Automated trunk release'
+              echo
+              echo "Version ${VERSION} built from commit ${COMMIT}."
+              echo
+            fi
             echo '### Client packages'
             echo
-            echo '- Windows x64'
+            echo '- Windows x64 (Windows 10 and later)'
+            echo '- Windows 7 x64 (experimental)'
             echo '- Linux x64'
             echo '- macOS Apple Silicon'
             echo

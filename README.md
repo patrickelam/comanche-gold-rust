@@ -6,7 +6,7 @@ No game assets are included. You need `Cgold.pff` and `Resource.pff`.
 
 ## Downloads
 
-Mainline builds are published as [GitHub Releases](https://github.com/patrickelam/comanche-gold-rust/releases). Releases use `YYYY.M.N` versions, where `N` increments within each month. Each release carries Windows x64, Linux x64, and Apple Silicon macOS client packages containing the executable, example configuration, user documentation, license notices, and checksums.
+Mainline builds are published as [GitHub Releases](https://github.com/patrickelam/comanche-gold-rust/releases). Releases use `YYYY.M.N` versions, where `N` increments within each month. Each release carries Windows 10+ x64, experimental Windows 7 x64, Linux x64, and Apple Silicon macOS client packages containing the executable, example configuration, user documentation, license notices, and checksums.
 
 The dedicated server is published as a Linux x86-64 Docker image at `ghcr.io/patrickelam/comanche-gold-rust/cg-server`. Each release is tagged by version, and `latest` follows the newest mainline release.
 
@@ -64,29 +64,11 @@ Use the same layout: executable, optional `comanche.cfg`, `Cgold.pff`, `Resource
 
 `cg-server` needs the same two retail PFF archives plus persistent storage for the admin credential, sessions, lobbies, and edited missions. Players connect over **TCP and UDP port 7777**; forward or open both protocols.
 
-The admin/editor interface does not provide TLS. Do not publish port 8080 directly to the internet. Keep it on a trusted network / VPN, or put it behind an HTTPS reverse proxy.
+The admin/editor interface does not provide TLS. Do not publish port 8080 directly to the internet. Keep it on a trusted network / VPN, or put it behind an HTTPS reverse proxy. [`docs/server-hosting.md`](docs/server-hosting.md) covers the non-obvious deployment caveats.
 
-A working local-development compose file exists at [`server/docker-compose.yml`](server/docker-compose.yml). A basic service definition looks like this:
+Do not expose a fresh instance publicly while first-run setup is still unclaimed. Production deployments can optionally set `CG_SERVER_ADMIN_PASSWORD` before startup; the server then uses that credential for the lifetime of the process instead of enabling the first-run password-claim flow.
 
-```yaml
-services:
-  cg-server:
-    build:
-      context: ..
-      dockerfile: server/Dockerfile
-    image: cg-server:latest   # tag used for this local build
-    ports:
-      - "8080:8080/tcp"   # admin/editor; protect with a proxy/firewall
-      - "7777:7777/tcp"   # game traffic
-      - "7777:7777/udp"   # game traffic
-    volumes:
-      - ./assets:/assets:ro        # contains Cgold.pff and Resource.pff
-      - cg-data:/data
-    restart: unless-stopped
-
-volumes:
-  cg-data:
-```
+A working local-development compose file exists at [`server/docker-compose.yml`](server/docker-compose.yml). The minimal service shape and deployment notes are in [`docs/server-hosting.md`](docs/server-hosting.md).
 
 To build and run the checked-in version locally:
 
@@ -94,7 +76,7 @@ To build and run the checked-in version locally:
 docker compose -f server/docker-compose.yml up --build
 ```
 
-To use a published image instead, remove the `build` section and set `image` to `ghcr.io/patrickelam/comanche-gold-rust/cg-server:latest` or a specific release version.
+To use a published image with the checked-in compose file, remove its `build` section and set `image` to `ghcr.io/patrickelam/comanche-gold-rust/cg-server:latest` or a specific release version.
 
 For a native installation, run `cg-server serve`. The admin interface defaults to `127.0.0.1:8080`. First-run setup creates the admin password and can upload the required PFF archives. See [`docs/specs/server-and-editor-spec.md`](docs/specs/server-and-editor-spec.md) for the full interface.
 
@@ -132,7 +114,7 @@ python tools/check_architecture_boundaries.py
 
 ## Architecture and documentation
 
-The code separates the deterministic simulation from rendering, audio, networking, hosting, and editing. [`docs/architecture.md`](docs/architecture.md) gives the short version. Byte formats, subsystem behavior, multiplayer, rendering, audio, and server design live under [`docs/specs/`](docs/specs/README.md). Reverse-engineering evidence is indexed in [`docs/fn-db/`](docs/fn-db/orientation.md).
+The code separates the deterministic simulation from rendering, audio, networking, hosting, and editing. [`docs/architecture.md`](docs/architecture.md) gives the short version. Byte formats, subsystem behavior, multiplayer, rendering, audio, and server design live under [`docs/specs/`](docs/specs/README.md). Reverse-engineering evidence is indexed in [`docs/fn-db/`](docs/fn-db/orientation.md). The player-facing mechanics guide is [`docs/under-the-hood-mechanics.md`](docs/under-the-hood-mechanics.md).
 
 Repository layout:
 

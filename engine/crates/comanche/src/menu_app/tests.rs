@@ -6,6 +6,62 @@ use super::*;
         GameApp::new(Vfs::new(), PathBuf::new())
     }
 
+    fn synthetic_menu_font() -> cg_asset::FntFont {
+        let mut data = vec![0u8; 8 + 256 * 4];
+        data[0..4].copy_from_slice(b"FNT1");
+        data[4] = 1;
+        data[5] = 8;
+        data[6] = 1;
+        data[7] = 7;
+        for code in 32u8..=126 {
+            let entry_at = 8 + code as usize * 4;
+            let offset = data.len() as u32;
+            data[entry_at..entry_at + 4].copy_from_slice(&((offset << 8) | 4).to_le_bytes());
+            data.extend_from_slice(&[0, 5, 0xff, 0xff, 0x0f]);
+        }
+        cg_asset::parse_fnt(&data).unwrap()
+    }
+
+    fn script_text_line(text: &str, color: fontmgr::TextColor) -> ScriptLineView {
+        ScriptLineView {
+            expanded: fontmgr::ExpandedLine {
+                spans: vec![fontmgr::TextSpan {
+                    text: text.to_string(),
+                    color,
+                    font_digit: 0,
+                }],
+                visible: true,
+                separator: false,
+                grid_state: None,
+                inline_images: Vec::new(),
+                truncated: false,
+            },
+            action: None,
+            item_index: None,
+            initial_font_digit: 0,
+            justification: fontmgr::justification::LEFT,
+        }
+    }
+
+    fn color_bounds(frame: &[u8], width: usize, color: u8) -> Option<(i32, i32, i32, i32)> {
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for (index, pixel) in frame.iter().enumerate() {
+            if *pixel != color {
+                continue;
+            }
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        (min_x <= max_x).then_some((min_x, max_x, min_y, max_y))
+    }
+
     fn write_mock_wire_frame(stream: &mut std::net::TcpStream, ty: u8, payload: &[u8]) {
         std::io::Write::write_all(stream, &(payload.len() as u16).to_le_bytes()).unwrap();
         std::io::Write::write_all(stream, &[ty]).unwrap();
@@ -58,6 +114,31 @@ use super::*;
         // ':' only exists in the multiplayer host:port field.
         assert_eq!(mp_key_ascii(Key::Semicolon), Some(b':'));
         assert_eq!(editor_key_ascii(Key::Semicolon), None);
+    }
+
+    #[test]
+    fn native_notice_is_laid_out_as_menu_footer() {
+        let mut app = test_app();
+        app.menu_fonts.fonts[0] = Some(synthetic_menu_font());
+        app.notice = Some("SERVER CLOSED SESSION: LOBBY STOPPED BY ADMIN".to_string());
+        let lines = vec![script_text_line("READY", fontmgr::TextColor::White)];
+        let mut frame = vec![0u8; 640 * 480];
+
+        app.draw_native_menu_lines(&mut frame, &lines, [0, 0], 0);
+
+        let ramps = app.menu_visuals().text_ramps;
+        let white = ramps[text_color_slot(fontmgr::TextColor::White)][1];
+        let green = ramps[text_color_slot(fontmgr::TextColor::Green)][1];
+        let white_bounds = color_bounds(&frame, 640, white).expect("white menu text");
+        let green_bounds = color_bounds(&frame, 640, green).expect("green notice text");
+        assert!(
+            white_bounds.3 < green_bounds.2,
+            "notice must begin below the menu row: row={white_bounds:?} notice={green_bounds:?}"
+        );
+        assert!(
+            green_bounds.2 < 300,
+            "notice must move with the measured panel rather than use the old fixed overlay: {green_bounds:?}"
+        );
     }
 
     #[test]
@@ -1205,49 +1286,101 @@ use super::*;
 
         // The two distance channels edit independently from the Video page:
         // with terrain OFF, cycling the Object Detail row to the top level
-        // writes `object_distance = 6` while `terrain_distance` stays 0.
+        // writes `object_distance = 8` while `terrain_distance` stays 0.
         app.options_page = OptionsPage::Video;
         app.options_selected = 5; // Object Detail/Dist
-        for _ in 0..6 {
+        for _ in 0..8 {
             app.advance(&key_tap(Key::ArrowRight));
         }
         assert_eq!(app.enhancements.terrain_distance_level, 0);
-        assert_eq!(app.enhancements.object_distance_level, 6);
+        assert_eq!(app.enhancements.object_distance_level, 8);
         let text = std::fs::read_to_string(&cfg).expect("object level must persist");
         assert!(text.contains("terrain_distance = 0"), "{text}");
-        assert!(text.contains("object_distance = 6"), "{text}");
+        assert!(text.contains("object_distance = 8"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
         assert_eq!(app.enhancements.terrain_distance_level, 0);
-        assert_eq!(app.enhancements.object_distance_level, 6);
+        assert_eq!(app.enhancements.object_distance_level, 8);
         app.options_page = OptionsPage::Video;
         let rows = app.options_record_lines();
         let objects = rows
             .iter()
             .find(|(label, _)| label.contains("Object Detail"))
             .expect("object distance row");
-        assert!(objects.0.contains("5X"), "row shows 5X: {}", objects.0);
+        assert!(objects.0.contains("10X"), "row shows 10X: {}", objects.0);
         let terrain = rows
             .iter()
             .find(|(label, _)| label.contains("Terrain Distance"))
             .expect("terrain distance row");
         assert!(terrain.0.contains("OFF"), "row shows OFF: {}", terrain.0);
 
-        // GPU rendering and its MSAA row are Video menu entries but retain
-        // their existing `[enhancements]` config keys for compatibility. Both
-        // default off and are resolved at mission construction.
+        // GPU rendering and its independent MSAA/FXAA rows are Video menu
+        // entries. While the CPU renderer is selected the AA rows remain
+        // visible in the disabled markup and reject activation.
         app.options_page = OptionsPage::Video;
+        let rows = app.options_record_lines();
+        let msaa_row = rows
+            .iter()
+            .find(|(label, _)| label.contains("GPU MSAA"))
+            .expect("GPU MSAA row");
+        assert!(msaa_row.0.contains("|dGPU MSAA"), "row is dim: {}", msaa_row.0);
+        let fxaa_row = rows
+            .iter()
+            .find(|(label, _)| label.contains("GPU FXAA"))
+            .expect("GPU FXAA row");
+        assert!(fxaa_row.0.contains("|dGPU FXAA"), "row is dim: {}", fxaa_row.0);
+        app.options_selected = 7; // GPU MSAA
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.enhancements.gpu_msaa, config_store::GpuMsaaMode::Off);
+        app.options_selected = 8; // GPU FXAA
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(!app.enhancements.gpu_fxaa);
+
+        // They default off and are resolved at mission construction; the
+        // legacy boolean MSAA key migrates to the new mode key.
         app.options_selected = 6; // GPU Renderer
         app.advance(&key_tap(Key::ArrowRight));
         assert!(app.enhancements.gpu_renderer);
-        app.options_selected = 7; // GPU Anti-Aliasing
+        app.gpu_capabilities.msaa_2x = false;
+        app.gpu_capabilities.msaa_4x = false;
+        let rows = app.options_record_lines();
+        let msaa_row = rows
+            .iter()
+            .find(|(label, _)| label.contains("GPU MSAA"))
+            .expect("GPU MSAA row");
+        assert!(
+            msaa_row.0.contains("|dGPU MSAA"),
+            "MSAA is dim when no nonzero sample count is supported: {}",
+            msaa_row.0
+        );
+        app.gpu_capabilities.msaa_4x = true;
+        app.options_selected = 7; // GPU MSAA
         app.advance(&key_tap(Key::ArrowRight));
-        assert!(app.enhancements.gpu_anti_aliasing);
+        assert_eq!(
+            app.enhancements.gpu_msaa,
+            config_store::GpuMsaaMode::X4,
+            "the conservative pre-adapter default exposes the portable 4x baseline"
+        );
+        app.gpu_capabilities.msaa_2x = true;
+        app.enhancements.gpu_msaa = config_store::GpuMsaaMode::Off;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(
+            app.enhancements.gpu_msaa,
+            config_store::GpuMsaaMode::X2,
+            "an affirmative adapter query exposes 2x before 4x"
+        );
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.enhancements.gpu_msaa, config_store::GpuMsaaMode::X4);
+        app.options_selected = 8; // GPU FXAA
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(app.enhancements.gpu_fxaa);
         let text = std::fs::read_to_string(&cfg).expect("GPU rows must persist");
         assert!(text.contains("gpu_renderer = true"), "{text}");
-        assert!(text.contains("gpu_anti_aliasing = true"), "{text}");
+        assert!(text.contains("gpu_msaa = 4x"), "{text}");
+        assert!(text.contains("gpu_fxaa = true"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
         assert!(app.enhancements.gpu_renderer);
-        assert!(app.enhancements.gpu_anti_aliasing);
+        assert_eq!(app.enhancements.gpu_msaa, config_store::GpuMsaaMode::X4);
+        assert!(app.enhancements.gpu_fxaa);
 
         // Show FPS lives on the Video page and persists `[video] show_fps`.
         app.options_page = OptionsPage::Video;

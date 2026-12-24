@@ -13,6 +13,17 @@ services:
       # Retail archives (Cgold.pff, Resource.pff) — never baked into the image.
       - ./assets:/assets:ro
       - cg-data:/data
+    # The server keeps persistent state in /data and uses memory for mission
+    # asset overlays, so the image root can remain immutable. /tmp is still
+    # provided as a small scratch filesystem for OS/runtime edge cases.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
     restart: unless-stopped
 
 volumes:

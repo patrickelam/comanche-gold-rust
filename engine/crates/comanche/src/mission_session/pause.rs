@@ -202,14 +202,22 @@ impl MissionSession {
                 }
                 self.gpu_renderer_config_dirty = true;
             }
-            bar0::PauseCommand::ToggleAntiAliasing => {
+            bar0::PauseCommand::AdjustMsaa(forward) => {
                 // Host-only BAR6 presentation write: the hardware world
-                // renderer already rebuilds itself at the new sample count
-                // on the next presented frame when the bit flips (see the
-                // desired-sample-count check in render_gpu_world). On the
-                // CPU backend the bit simply rides along until the GPU
-                // path is active.
-                self.gpu_anti_aliasing = !self.gpu_anti_aliasing;
+                // renderer rebuilds itself at the new sample count on the
+                // next presented frame (see render_gpu_world). Unsupported
+                // choices are skipped rather than exposed. On the CPU backend
+                // the row is disabled, so this state changes only while GPU
+                // presentation is active.
+                self.gpu_msaa = self.gpu_msaa.cycle(
+                    forward,
+                    self.gpu_capabilities.msaa_2x,
+                    self.gpu_capabilities.msaa_4x,
+                );
+                self.anti_aliasing_config_dirty = true;
+            }
+            bar0::PauseCommand::ToggleFxaa => {
+                self.gpu_fxaa = !self.gpu_fxaa;
                 self.anti_aliasing_config_dirty = true;
             }
             command @ (bar0::PauseCommand::AdjustTerrainDistance(_)
@@ -344,7 +352,10 @@ impl MissionSession {
             fullscreen: bar0::fullscreen_requested(),
             gamma_index: bar0::gamma_index(),
             gpu_renderer: self.renderer_mode == RendererMode::Gpu,
-            anti_aliasing: self.gpu_anti_aliasing,
+            gpu_msaa: self.gpu_msaa,
+            msaa_2x_supported: self.gpu_capabilities.msaa_2x,
+            msaa_4x_supported: self.gpu_capabilities.msaa_4x,
+            gpu_fxaa: self.gpu_fxaa,
             terrain_distance_level: self.terrain_distance_level,
             object_distance_level: self.object_distance_level,
             // Network membership, not the TLS staging window: the pause

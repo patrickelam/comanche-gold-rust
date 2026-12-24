@@ -4,7 +4,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { api, openLobbyWs } from "../api";
-import type { CatalogMission, CatalogUnit, GameplayTuning, LobbyDefaults, LobbyState, MissionDocument, MissionInfo, TuningGroup } from "../types";
+import type { CatalogMission, CatalogUnit, GameplayTuning, LobbyDefaults, LobbyEntityPosition, LobbyKillFeedEntry, LobbyPlayerPosition, LobbyState, MissionDocument, MissionInfo, TuningGroup } from "../types";
 import {
   buildMissionMarkers,
   buildMissionPolylines,
@@ -276,6 +276,44 @@ export default function Lobbies({ retail, custom, onError }: Props) {
           nextLobbies[lobbyIndex] = lobbyState;
           return nextLobbies;
         });
+      } else if (lobbyEvent.type === "player_positions") {
+        const lobbyId = typeof lobbyEvent.lobby_id === "number" ? lobbyEvent.lobby_id : null;
+        if (lobbyId !== null && Array.isArray(lobbyEvent.positions)) {
+          const positions = lobbyEvent.positions as LobbyPlayerPosition[];
+          setLobbies((currentLobbies) => currentLobbies.map((lobby) =>
+            lobby.lobby_id === lobbyId ? { ...lobby, positions } : lobby,
+          ));
+        }
+      } else if (lobbyEvent.type === "entity_positions") {
+        const lobbyId = typeof lobbyEvent.lobby_id === "number" ? lobbyEvent.lobby_id : null;
+        if (lobbyId !== null && Array.isArray(lobbyEvent.entities)) {
+          // Same merge the server's cache applies: full emissions replace,
+          // delta entries upsert live objects and remove dead ones. A lobby
+          // snapshot racing ahead of in-flight deltas can briefly revert
+          // movers; the ten-second full resync is the repair for either form.
+          const delta = lobbyEvent.entities as LobbyEntityPosition[];
+          const full = lobbyEvent.full === true;
+          setLobbies((currentLobbies) => currentLobbies.map((lobby) => {
+            if (lobby.lobby_id !== lobbyId) return lobby;
+            if (full) return { ...lobby, entities: delta.filter((entity) => entity.alive) };
+            const merged = new Map((lobby.entities ?? []).map((entity) => [entity.id, entity]));
+            for (const entity of delta) {
+              if (entity.alive) merged.set(entity.id, entity);
+              else merged.delete(entity.id);
+            }
+            return { ...lobby, entities: [...merged.values()] };
+          }));
+        }
+      } else if (lobbyEvent.type === "kill_feed") {
+        const lobbyId = typeof lobbyEvent.lobby_id === "number" ? lobbyEvent.lobby_id : null;
+        if (lobbyId !== null && Array.isArray(lobbyEvent.entries)) {
+          const entries = lobbyEvent.entries as LobbyKillFeedEntry[];
+          setLobbies((currentLobbies) => currentLobbies.map((lobby) => {
+            if (lobby.lobby_id !== lobbyId) return lobby;
+            const merged = [...(lobby.kill_feed ?? []), ...entries];
+            return { ...lobby, kill_feed: merged.slice(-25) };
+          }));
+        }
       }
     });
     return () => ws.close();
@@ -330,12 +368,22 @@ export default function Lobbies({ retail, custom, onError }: Props) {
   }, [detail, retail, missionDoc]);
 
   const connectedPlayerCount = Math.max(1, Math.min(10, detail?.roster.length ?? 1));
+  const running = detail?.state === "running";
   const mapUnits = useMemo(
     () => [
-      ...buildMissionUnits(missionDoc, catalogUnits, { playerCount: connectedPlayerCount }),
+      // While the epoch runs, mobile placements (aircraft/vehicles/player
+      // spawns) are represented by the live telemetry layer instead — the
+      // static spawn markers only mislead once units move or die. Structures,
+      // ordnance placements, and everything immobile stay on the static layer.
+      ...buildMissionUnits(missionDoc, catalogUnits, {
+        playerCount: connectedPlayerCount,
+        includeCategory: running
+          ? (category) => category !== "aircraft" && category !== "vehicle" && category !== "player"
+          : undefined,
+      }),
       ...liveMapUnits(detail),
     ],
-    [missionDoc, catalogUnits, detail, connectedPlayerCount],
+    [missionDoc, catalogUnits, detail, connectedPlayerCount, running],
   );
   const mapPolylines = useMemo(() => buildMissionPolylines(missionDoc), [missionDoc]);
   const mapMarkers = useMemo(() => buildMissionMarkers(missionDoc), [missionDoc]);
@@ -660,6 +708,32 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                 : ""}{" "}
               · map tiers for {connectedPlayerCount} connected player{connectedPlayerCount === 1 ? "" : "s"}
             </div>
+            {running && (detail.kill_feed?.length ?? 0) > 0 && (
+              <div className="max-h-28 shrink-0 overflow-y-auto rounded border border-neutral-800 bg-neutral-950 p-2 font-mono text-[11px] leading-4">
+                {[...(detail.kill_feed ?? [])].reverse().map((entry, index) => {
+                  const attackerName = entry.attacker_wingman === true
+                    ? "Griffin 2-7"
+                    : entry.attacker_player != null
+                      ? detail.roster.find((rosterEntry) => rosterEntry.slot === entry.attacker_player)?.name ?? `p${entry.attacker_player}`
+                      : "AI";
+                  const victimName = entry.victim_wingman === true
+                    ? "Griffin 2-7"
+                    : entry.victim_player != null
+                      ? detail.roster.find((rosterEntry) => rosterEntry.slot === entry.victim_player)?.name ?? `p${entry.victim_player}`
+                      : missionDoc?.ai_types[entry.victim_type_index] ?? `unit#${entry.victim_type_index}`;
+                  const playerInvolved = entry.victim_player != null || entry.attacker_player != null;
+                  return (
+                    <div
+                      key={`${entry.tick}-${index}`}
+                      className={entry.victim_player != null ? "text-red-300" : playerInvolved ? "text-neutral-300" : "text-neutral-500"}
+                    >
+                      <span className="text-neutral-600">t{entry.tick}</span>{" "}
+                      {attackerName} <span className="text-neutral-600">▸</span> {victimName}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <TacticalMapCanvas
               terrainUrl={liveTerrain}
               units={mapUnits}

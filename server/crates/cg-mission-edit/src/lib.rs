@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod document;
+pub mod map_glyph;
 pub mod ops;
 pub mod pff_write;
 pub mod preview;
@@ -28,7 +29,8 @@ pub use document::{
 };
 pub use ops::{apply_op, apply_op_with_team, EditDiff, EditOp, OpError};
 pub use serialize::{
-    export_dir, export_pff, export_zip, export_zip_with_extra, MissionBundle, SerializeError,
+    export_dir, export_pff, export_zip, export_zip_with_extra, validate_document_bounds,
+    MissionBundle, SerializeError,
 };
 pub use terrain_map::{
     render_terrain_map_png, MapMarker, MapOptions, MapOverlay, MapPolyline, MapStyle, MapUnit,

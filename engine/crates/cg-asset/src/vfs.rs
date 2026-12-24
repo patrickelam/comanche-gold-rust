@@ -6,6 +6,7 @@
 //! case-insensitive name-to-bytes operation.
 
 use crate::pff::{Pff, PffError};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
 #[cfg(test)]
@@ -35,6 +36,9 @@ impl<R: Read + Seek> AssetSource for Pff<R> {
 enum Layer {
     Loose(PathBuf),
     Archive(Pff<Box<dyn ReadSeek>>),
+    /// In-memory flat file set used for verified network mission bundles.
+    /// Keys are uppercase ASCII because asset lookup is case-insensitive.
+    Memory(HashMap<String, std::sync::Arc<Vec<u8>>>),
     /// Oracle user-mission override slot: one archive or loose directory
     /// mounted above the ordinary asset stack while user-mission selection
     /// is active. `FUN_004da9f0` closes the previous slot before
@@ -75,7 +79,7 @@ impl Vfs {
     pub fn replace_loose(&mut self, dir: PathBuf) {
         self.layers.retain(|layer| match layer {
             Layer::Loose(existing) => existing != &dir,
-            Layer::Archive(_) | Layer::UserLoose(_) | Layer::UserArchive(_) => true,
+            Layer::Archive(_) | Layer::Memory(_) | Layer::UserLoose(_) | Layer::UserArchive(_) => true,
         });
         self.layers.insert(0, Layer::Loose(dir));
     }
@@ -117,6 +121,17 @@ impl Vfs {
         Ok(())
     }
 
+    /// Insert a flat in-memory file set above all existing layers. Network
+    /// mission bundles use this so epochs never need predictable temporary
+    /// extraction directories for data that is already process memory.
+    pub fn mount_memory_files_override(&mut self, files: Vec<(String, Vec<u8>)>) {
+        let files = files
+            .into_iter()
+            .map(|(name, bytes)| (name.to_ascii_uppercase(), std::sync::Arc::new(bytes)))
+            .collect();
+        self.layers.insert(0, Layer::Memory(files));
+    }
+
     /// Insert an in-memory archive above all existing layers. Primarily for
     /// tests, but useful for generated mission packages too.
     #[cfg(test)]
@@ -137,7 +152,7 @@ impl Vfs {
         self.layers.iter_mut().any(|layer| match layer {
             Layer::UserArchive(pff) => pff.lookup(name).is_some(),
             Layer::UserLoose(dir) => loose_lookup(dir, name).is_some(),
-            Layer::Archive(_) | Layer::Loose(_) => false,
+            Layer::Archive(_) | Layer::Loose(_) | Layer::Memory(_) => false,
         })
     }
 }
@@ -194,6 +209,11 @@ impl AssetSource for Vfs {
                         return Ok(Some(bytes));
                     }
                 }
+                Layer::Memory(files) => {
+                    if let Some(bytes) = files.get(&name.to_ascii_uppercase()) {
+                        return Ok(Some(bytes.as_ref().clone()));
+                    }
+                }
             }
         }
         Ok(None)
@@ -203,6 +223,7 @@ impl AssetSource for Vfs {
         self.layers.iter_mut().any(|layer| match layer {
             Layer::Archive(pff) | Layer::UserArchive(pff) => pff.lookup(name).is_some(),
             Layer::Loose(dir) | Layer::UserLoose(dir) => loose_lookup(dir, name).is_some(),
+            Layer::Memory(files) => files.contains_key(&name.to_ascii_uppercase()),
         })
     }
 }
@@ -250,6 +271,17 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn memory_files_override_archives_case_insensitively() {
+        let archive = build_archive(&[("FOO.TXT", b"archive"), ("SHARED.TXT", b"shared")]);
+        let mut vfs = Vfs::new();
+        vfs.mount_memory_override(archive).unwrap();
+        vfs.mount_memory_files_override(vec![("foo.txt".to_string(), b"memory".to_vec())]);
+        assert_eq!(vfs.extract("FOO.TXT").unwrap().unwrap(), b"memory");
+        assert_eq!(vfs.extract("shared.txt").unwrap().unwrap(), b"shared");
+        assert!(vfs.exists("fOo.TxT"));
     }
 
     #[test]

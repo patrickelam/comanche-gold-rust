@@ -536,11 +536,19 @@ pub struct TriggerRuntime {
     /// First terminal result latch. Oracle WIN and LOSE are mutually
     /// exclusive: whichever latch is written first suppresses the other.
     terminal_latch: Option<TerminalLatch>,
-    /// End tick of the logical trigger-audio voice. A sound emission first
-    /// marks the voice busy provisionally; the host replaces that with the
-    /// decoded sample duration through `trigger_sound_started`. Hosts with a
-    /// real channel can override it through `set_trigger_voice_active`.
+    /// End tick of the logical trigger-audio voice. At emission the runtime
+    /// writes the deterministic serialization deadline derived from the
+    /// mission-build duration table; hosts with a real channel can still
+    /// override it afterward through `trigger_sound_started` (wall-clock
+    /// start) or `set_trigger_voice_active` (mixer scan).
     trigger_voice_busy_until: i64,
+    /// Decoded sample durations in fixed 60 Hz sim ticks for every PLAY
+    /// asset in the compiled rules, measured once at mission build. The
+    /// table is static mission data, so it never participates in state
+    /// hashing. Hosts without any audio output (dedicated servers) rely on
+    /// it entirely: the emission-time deadline is the only voice-clock
+    /// write their channel ever sees.
+    sound_durations: std::collections::HashMap<[u8; 12], i64>,
     /// Host-reported channel activity, analogous to the oracle's mixer-voice
     /// scan. Duration is a fallback for hosts that do not report completion.
     trigger_voice_host_active: bool,
@@ -572,9 +580,36 @@ impl TriggerRuntime {
             target_slot_cache: 0,
             terminal_latch: None,
             trigger_voice_busy_until: 0,
+            sound_durations: std::collections::HashMap::new(),
             trigger_voice_host_active: false,
             pend_channel_deadline: 0,
             flash_busy_until: [0; 15],
+        }
+    }
+
+    /// Install the mission-build sound duration table used for the
+    /// deterministic emission-time voice deadline.
+    pub fn install_sound_durations(&mut self, durations: std::collections::HashMap<[u8; 12], i64>) {
+        self.sound_durations = durations;
+    }
+
+    /// Write the deterministic serialization deadline at sound emission.
+    /// The oracle's busy channel outlasts the sample by the
+    /// cadence-quantized mixer scan, which the doubled sample length
+    /// reproduces without any wall-clock input. Hosts with a real mixer
+    /// overwrite this through `trigger_sound_started` using the same 2x
+    /// measure from the same decode, so the write is identical wherever
+    /// it happens. Assets with no decodable duration leave the channel
+    /// free - the same end state a host reaches through
+    /// `trigger_sound_unplayed`.
+    fn mark_voice_busy(
+        sound_durations: &std::collections::HashMap<[u8; 12], i64>,
+        busy_until: &mut i64,
+        asset: &crate::trigger::SoundName,
+        current_tick: i64,
+    ) {
+        if let Some(duration) = sound_durations.get(&asset.0) {
+            *busy_until = current_tick.saturating_add(duration.saturating_mul(2).max(1));
         }
     }
 
@@ -870,7 +905,7 @@ impl TriggerRuntime {
                             // the evaluation retries after the voice becomes free.
                             remaining.push(pending);
                         } else {
-                            self.trigger_voice_busy_until = i64::MAX;
+                            Self::mark_voice_busy(&self.sound_durations, &mut self.trigger_voice_busy_until, &pending.asset, current_tick);
                             effects.push(Effect::PlaySound { asset: pending.asset, trigger: true });
                             pend_fired = true;
                         }
@@ -948,7 +983,7 @@ impl TriggerRuntime {
                                 // byte when the active-sound scan is busy, so
                                 // a single-action PLAY rule retries later.
                             } else {
-                                self.trigger_voice_busy_until = i64::MAX;
+                                Self::mark_voice_busy(&self.sound_durations, &mut self.trigger_voice_busy_until, asset, current_tick);
                                 effects.push(Effect::PlaySound { asset: *asset, trigger: true });
                                 state.sound_latched[action_index] = true;
                                 // The edge byte is written before the oracle's
@@ -992,7 +1027,7 @@ impl TriggerRuntime {
                         && !self.trigger_voice_host_active
                     {
                         state.cooldown_until = current_tick + cooldown_ticks;
-                        self.trigger_voice_busy_until = i64::MAX;
+                        Self::mark_voice_busy(&self.sound_durations, &mut self.trigger_voice_busy_until, asset, current_tick);
                         effects.push(Effect::PlaySound { asset: *asset, trigger: true });
                     }
                 }
@@ -1041,7 +1076,25 @@ mod tests {
 
     fn compile(script: &[&str]) -> TriggerRuntime {
         let owned: Vec<String> = script.iter().map(|text| text.to_string()).collect();
-        TriggerRuntime::new(compile_section(&owned).unwrap())
+        let rules = compile_section(&owned).unwrap();
+        let mut runtime = TriggerRuntime::new(rules);
+        // Mirror the production mission-build bake: every sound asset gets
+        // a nominal decodable duration so emission busies the voice channel.
+        // Tests driving host callbacks overwrite these deadlines exactly as
+        // interactive hosts do.
+        let mut durations = std::collections::HashMap::new();
+        for rule in &runtime.rules {
+            for action in &rule.actions {
+                match action {
+                    Verb::Play { asset } | Verb::Squa { asset, .. } | Verb::Pend { asset, .. } => {
+                        durations.insert(asset.0, 8);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        runtime.install_sound_durations(durations);
+        runtime
     }
 
     #[test]

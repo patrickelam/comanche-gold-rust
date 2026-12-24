@@ -539,13 +539,33 @@ impl GameApp {
         const WIDTH: usize = 640;
         const HEIGHT: usize = 480;
         let visuals = self.menu_visuals();
+        let notice_line = self.notice.as_ref().map(|notice| ScriptLineView {
+            expanded: fontmgr::ExpandedLine {
+                spans: vec![fontmgr::TextSpan {
+                    text: notice.clone(),
+                    color: fontmgr::TextColor::Green,
+                    font_digit: 0,
+                }],
+                visible: true,
+                separator: false,
+                grid_state: None,
+                inline_images: Vec::new(),
+                truncated: false,
+            },
+            action: None,
+            item_index: None,
+            initial_font_digit: 0,
+            justification: fontmgr::justification::CENTER,
+        });
+        let line_refs: Vec<&ScriptLineView> = lines.iter().chain(notice_line.as_ref()).collect();
         let fallback_measure = |line: &ScriptLineView| OracleLineMeasure {
             width: line.expanded.plain_text().chars().count() as i32 * 8,
             cell_height: 16,
             baseline_offset: 12,
         };
-        let measures: Vec<OracleLineMeasure> = lines
+        let measures: Vec<OracleLineMeasure> = line_refs
             .iter()
+            .copied()
             .map(|line| {
                 measure_menu_spans_oracle(
                     &self.menu_fonts,
@@ -671,7 +691,7 @@ impl GameApp {
         let text_left = frame.x + 4;
         let text_right = frame.x + frame.w - 4;
         let mut cumulative_y = 0i32;
-        for (line, measure) in lines.iter().zip(&measures) {
+        for (line, measure) in line_refs.iter().copied().zip(&measures) {
             let line_top = frame.y + 3 + cumulative_y;
             if line.expanded.separator {
                 if line.expanded.visible && !line.expanded.truncated {
@@ -749,10 +769,6 @@ impl GameApp {
                 );
             }
             cumulative_y += measure.cell_height + 1;
-        }
-
-        if let Some(notice) = self.notice.as_ref() {
-            draw_centered(out, WIDTH as i32, HEIGHT as i32, notice, 320, 2, 5);
         }
     }
 

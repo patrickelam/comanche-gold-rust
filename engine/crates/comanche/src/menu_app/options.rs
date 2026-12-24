@@ -35,7 +35,8 @@ impl GameApp {
     const OPTION_OBJECT_DISTANCE: usize = 18;
     const OPTION_SHOW_FPS: usize = 19;
     const OPTION_GPU_RENDERER: usize = 20;
-    const OPTION_GPU_ANTI_ALIASING: usize = 21;
+    const OPTION_GPU_MSAA: usize = 21;
+    const OPTION_GPU_FXAA: usize = 22;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -159,10 +160,8 @@ impl GameApp {
                     "GPU Renderer".to_string(),
                     adjust(Self::OPTION_GPU_RENDERER),
                 ),
-                (
-                    "GPU Anti-Aliasing".to_string(),
-                    adjust(Self::OPTION_GPU_ANTI_ALIASING),
-                ),
+                ("GPU MSAA".to_string(), adjust(Self::OPTION_GPU_MSAA)),
+                ("GPU FXAA".to_string(), adjust(Self::OPTION_GPU_FXAA)),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Flight => vec![
@@ -196,6 +195,20 @@ impl GameApp {
                 ),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
+        }
+    }
+
+    /// Whether a value row can be adjusted in the current presentation
+    /// configuration. GPU AA rows remain visible while the CPU renderer is
+    /// selected, but render dim and reject activation.
+    fn options_row_enabled(&self, row: usize) -> bool {
+        match row {
+            Self::OPTION_GPU_MSAA => {
+                self.enhancements.gpu_renderer
+                    && (self.gpu_capabilities.msaa_2x || self.gpu_capabilities.msaa_4x)
+            }
+            Self::OPTION_GPU_FXAA => self.enhancements.gpu_renderer,
+            _ => true,
         }
     }
 
@@ -246,9 +259,16 @@ impl GameApp {
                 render_distance_level_label(self.enhancements.object_distance_level).to_string()
             }
             Self::OPTION_GPU_RENDERER => on_off_label(self.enhancements.gpu_renderer).to_string(),
-            Self::OPTION_GPU_ANTI_ALIASING => {
-                on_off_label(self.enhancements.gpu_anti_aliasing).to_string()
-            }
+            Self::OPTION_GPU_MSAA => self
+                .enhancements
+                .gpu_msaa
+                .supported_fallback(
+                    self.gpu_capabilities.msaa_2x,
+                    self.gpu_capabilities.msaa_4x,
+                )
+                .label()
+                .to_string(),
+            Self::OPTION_GPU_FXAA => on_off_label(self.enhancements.gpu_fxaa).to_string(),
             row if row >= Self::OPTION_TUNING_BASE => {
                 let Some((side, field)) = self.tuning_row_target(row) else {
                     return None;
@@ -316,7 +336,11 @@ impl GameApp {
             let line = match entry {
                 OptionsEntry::Adjust(row) => {
                     let state = self.options_adjust_state(*row).unwrap_or_default();
-                    format!("  |g{label:<24}|b{state}")
+                    if self.options_row_enabled(*row) {
+                        format!("  |g{label:<24}|b{state}")
+                    } else {
+                        format!("  |d{label:<24}|d{state}")
+                    }
                 }
                 OptionsEntry::Back => "  |wBack".to_string(),
                 _ => format!("  |g{label}"),
@@ -354,6 +378,9 @@ impl GameApp {
     }
 
     pub(crate) fn adjust_options_row(&mut self, row: usize, forward: bool) {
+        if !self.options_row_enabled(row) {
+            return;
+        }
         match row {
             Self::OPTION_SOUND_VOLUME => {
                 self.save_files.prefs.cycle_sound_volume(forward);
@@ -463,8 +490,16 @@ impl GameApp {
                 self.enhancements.gpu_renderer = !self.enhancements.gpu_renderer;
                 self.persist_enhancement_settings();
             }
-            Self::OPTION_GPU_ANTI_ALIASING => {
-                self.enhancements.gpu_anti_aliasing = !self.enhancements.gpu_anti_aliasing;
+            Self::OPTION_GPU_MSAA => {
+                self.enhancements.gpu_msaa = self.enhancements.gpu_msaa.cycle(
+                    forward,
+                    self.gpu_capabilities.msaa_2x,
+                    self.gpu_capabilities.msaa_4x,
+                );
+                self.persist_enhancement_settings();
+            }
+            Self::OPTION_GPU_FXAA => {
+                self.enhancements.gpu_fxaa = !self.enhancements.gpu_fxaa;
                 self.persist_enhancement_settings();
             }
             row if row >= Self::OPTION_TUNING_BASE => {

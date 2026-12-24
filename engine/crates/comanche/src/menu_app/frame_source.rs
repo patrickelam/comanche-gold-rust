@@ -53,6 +53,10 @@ impl FrameSource for GameApp {
             None
         };
         let input = menu_input.as_ref().unwrap_or(input);
+        let gpu_capabilities = self.gpu_capabilities;
+        if let AppMode::Mission { session, .. } = &mut self.mode {
+            session.gpu_capabilities = gpu_capabilities;
+        }
         let preflight_stores = self.preflight_stores();
         let mut launch = false;
         let mut running: bool;
@@ -206,9 +210,10 @@ impl FrameSource for GameApp {
                     }
                 }
                 if anti_aliasing_dirty {
-                    if let Err(error) =
-                        config_store::persist_gpu_anti_aliasing(session.gpu_anti_aliasing)
-                    {
+                    if let Err(error) = config_store::persist_gpu_antialiasing_settings(
+                        session.gpu_msaa,
+                        session.gpu_fxaa,
+                    ) {
                         eprintln!("warning: could not write comanche.cfg anti-aliasing: {error}");
                     }
                 }
@@ -331,6 +336,13 @@ impl FrameSource for GameApp {
                         mp_kicked = net.kicked;
                         if debrief_exit || lobby_reset_unwind {
                             mp_client_recovered = Some(net.client);
+                            // The lobby connection survives for a rematch,
+                            // but this client is no longer flying: release
+                            // its in-mission presence so the server can stop
+                            // the epoch once every player has unwound.
+                            if let Some(client) = mp_client_recovered.as_mut() {
+                                let _ = client.send_mission_exit();
+                            }
                         } else {
                             net.disconnect();
                         }
@@ -585,6 +597,10 @@ impl FrameSource for GameApp {
         Some(self.display_palette.as_ref())
     }
 
+    fn gamepad_host_config(&self) -> cg_shell::GamepadHostConfig {
+        self.gamepad_host_config.clone()
+    }
+
     /// BAR6 `|Y.0` Full Screen: the runtime video-variable bank is the
     /// owned state; the shell applies the window transition on the next
     /// presented frame - identical to the direct-mission host.
@@ -599,6 +615,13 @@ impl FrameSource for GameApp {
     fn os_cursor_visible(&self) -> bool {
         !matches!(&self.mode, AppMode::Cinematic(_))
             && !matches!(&self.mode, AppMode::Menu if matches!(self.screen, MenuScreen::Preflight | MenuScreen::Credits))
+    }
+
+    fn set_gpu_display_capabilities(&mut self, capabilities: cg_shell::GpuDisplayCapabilities) {
+        self.gpu_capabilities = capabilities;
+        if let AppMode::Mission { session, .. } = &mut self.mode {
+            session.gpu_capabilities = capabilities;
+        }
     }
 
     fn gpu_world_requested(&self) -> bool {

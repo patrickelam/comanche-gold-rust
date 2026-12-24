@@ -177,6 +177,8 @@ pub struct LobbySummary {
 /// Default cg-server game port - applied when the user supplies a bare
 /// host or DNS name with no `:port` suffix.
 const DEFAULT_SERVER_PORT: u16 = 7777;
+const JOIN_AUTH_SCHEME: &str = "cg-join-auth-v1";
+const CAPABILITY_JOIN_AUTH: &str = "join_auth";
 
 /// Resolve a user-supplied server address to one socket address. Accepts
 /// `host:port`, bare IPv4/IPv6 literals, bracketed IPv6, and DNS names;
@@ -358,27 +360,51 @@ impl NetClient {
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
         stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-        write_frame(
-            &mut stream,
-            &Frame::json(
-                ty::JOIN,
-                json!({
-                    "version": PROTO_VERSION,
-                    "lobby_id": lobby_id,
-                    "player_name": player_name,
-                    "password": password,
-                    "mission_sha256": "",
-                    // Capabilities this build understands. `mission_sync`
-                    // is mandatory for every lobby; the optional gameplay
-                    // tokens admit this client to lobbies whose START-locked
-                    // enhancements require them.
-                    "capabilities": ["enhanced_rockets", "advanced_cannon", "gameplay_tuning", "mission_sync", "loadout_selection", cg_netproto::CAPABILITY_MULTIPLAYER],
-                    "modern_codec_version": cg_netproto::CODEC_VERSION,
-                }),
-            ),
-        )?;
-        let first =
+        let join_value = json!({
+            "version": PROTO_VERSION,
+            "lobby_id": lobby_id,
+            "player_name": player_name,
+            // Passwords are never sent in JOIN. A protected lobby answers
+            // with JOIN_CHALLENGE and the password is used only in the
+            // local nonce-bound proof below.
+            "password": "",
+            "mission_sha256": "",
+            // Capabilities this build understands. `mission_sync`
+            // is mandatory for every lobby; the optional gameplay
+            // tokens admit this client to lobbies whose START-locked
+            // enhancements require them.
+            "capabilities": ["enhanced_rockets", "advanced_cannon", "gameplay_tuning", "mission_sync", "loadout_selection", cg_netproto::CAPABILITY_MULTIPLAYER, CAPABILITY_JOIN_AUTH],
+            "modern_codec_version": cg_netproto::CODEC_VERSION,
+        });
+        let join_frame = Frame::json(ty::JOIN, join_value);
+        let join_sha256 = sha256_hex(&join_frame.payload);
+        write_frame(&mut stream, &join_frame)?;
+        let mut first =
             read_frame(&mut stream)?.ok_or_else(|| "server closed during join".to_string())?;
+        if first.ty == ty::JOIN_CHALLENGE {
+            let challenge: serde_json::Value = serde_json::from_slice(&first.payload)
+                .map_err(|error| format!("JOIN_CHALLENGE json: {error}"))?;
+            if challenge["scheme"].as_str() != Some(JOIN_AUTH_SCHEME) {
+                return Err(format!(
+                    "join rejected: unsupported password authentication scheme {:?}",
+                    challenge["scheme"].as_str().unwrap_or_default()
+                ));
+            }
+            if challenge["join_sha256"].as_str() != Some(join_sha256.as_str()) {
+                return Err("join rejected: password challenge does not match JOIN transcript".to_string());
+            }
+            let salt = challenge["password_salt"].as_str().unwrap_or_default();
+            let nonce = challenge["nonce"].as_str().unwrap_or_default();
+            let password_hash = sha256_hex(format!("{salt}{password}").as_bytes());
+            let proof_input = format!("{JOIN_AUTH_SCHEME}|{nonce}|{join_sha256}|{password_hash}");
+            let response = sha256_hex(proof_input.as_bytes());
+            write_frame(
+                &mut stream,
+                &Frame::json(ty::JOIN_AUTH, json!({"response": response})),
+            )?;
+            first = read_frame(&mut stream)?
+                .ok_or_else(|| "server closed during join authentication".to_string())?;
+        }
         let accept: JoinAccept = match first.ty {
             ty::JOIN_ACCEPT => {
                 let json: serde_json::Value = serde_json::from_slice(&first.payload)
@@ -1002,6 +1028,20 @@ impl NetClient {
             },
         )
     }
+
+    /// Best-effort in-mission presence release: the shell unwound from the
+    /// mission back to the lobby/menu while the lobby connection stays
+    /// open for a rematch. The server drops the running epoch once every
+    /// seated player reports out.
+    pub fn send_mission_exit(&mut self) -> Result<(), String> {
+        write_frame(
+            &mut self.stream,
+            &Frame {
+                ty: ty::MISSION_EXIT,
+                payload: Vec::new(),
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1601,7 +1641,8 @@ mod tests {
                 "gameplay_tuning",
                 "mission_sync",
                 "loadout_selection",
-                "modern_mp_v2"
+                "modern_mp_v2",
+                "join_auth"
             ])
         );
     }

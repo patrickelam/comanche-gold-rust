@@ -5,19 +5,55 @@
 use cg_server::{AppState, ServerConfig};
 use std::path::PathBuf;
 
+/// Optional production-only admin credential source. This is the single
+/// sanctioned environment-variable exception: operators can avoid the
+/// first-run password-claim window without adding interactive setup flags.
+/// The password itself is never persisted; only its Argon2id hash is kept in
+/// process memory for login verification.
+const ADMIN_PASSWORD_ENV: &str = "CG_SERVER_ADMIN_PASSWORD";
+
+fn apply_runtime_admin_password(state: &AppState) {
+    let password = match std::env::var(ADMIN_PASSWORD_ENV) {
+        Ok(password) => password,
+        Err(std::env::VarError::NotPresent) => return,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("cg-server: {ADMIN_PASSWORD_ENV} must be valid UTF-8");
+            std::process::exit(1);
+        }
+    };
+    if password.len() < 8 {
+        eprintln!("cg-server: {ADMIN_PASSWORD_ENV} must be at least 8 characters");
+        std::process::exit(1);
+    }
+    match cg_server::auth::hash_password(&password) {
+        Ok(hash) => {
+            state.set_runtime_admin_password_hash(hash);
+            eprintln!("cg-server: admin credential source={ADMIN_PASSWORD_ENV}");
+        }
+        Err(error) => {
+            eprintln!("cg-server: unable to hash {ADMIN_PASSWORD_ENV}: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "cg-server — Comanche Gold dedicated server\n\n\
          USAGE:\n  \
          cg-server serve [--assets <dir>] [--data <dir>] \\\n    \
-         [--admin-bind <addr>] [--game-bind <addr>] [--web-dir <dir>]\n  \
+         [--admin-bind <addr>] [--game-bind <addr>] [--web-dir <dir>] \\\n    \
+         [--secure-cookies]\n  \
          cg-server mcp   [--assets <dir>] [--data <dir>] \\\n    \
          [--server-url <url> --token <token>]\n\n\
          Flags: --assets/--data apply to both subcommands. --admin-bind,\n\
-         --game-bind, --web-dir are serve-only; --server-url/--token are\n\
-         mcp-only (proxy mode, must be given together).\n\n\
+         --game-bind, --web-dir, --secure-cookies are serve-only;\n\
+         --server-url/--token are mcp-only (proxy mode, must be given\n\
+         together). Use --secure-cookies only behind HTTPS termination.\n\n\
          Defaults: --data data --admin-bind 127.0.0.1:8080 --game-bind 0.0.0.0:7777\n\
-         Assets resolve in order: --assets, /assets, <data>/assets."
+         Assets resolve in order: --assets, /assets, <data>/assets.\n\
+         Production may set CG_SERVER_ADMIN_PASSWORD to provide the admin\n\
+         credential for the lifetime of the serve process."
     );
     std::process::exit(2)
 }
@@ -55,6 +91,7 @@ fn parse_args(argv: &[String]) -> Args {
                 })
             }
             "--web-dir" => cfg.web_dir = Some(PathBuf::from(value(&mut index))),
+            "--secure-cookies" => cfg.secure_cookies = true,
             "--server-url" => server_url = Some(value(&mut index)),
             "--token" => token = Some(value(&mut index)),
             other => {
@@ -80,6 +117,7 @@ async fn main() {
     match command.as_str() {
         "serve" => {
             let state = AppState::init(args.cfg.clone());
+            apply_runtime_admin_password(&state);
             let mode = if state.password_set() { "ready" } else { "setup" };
             eprintln!(
                 "cg-server: mode={mode} admin={} game={} assets={}",
@@ -143,7 +181,12 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            {
                 eprintln!("cg-server: admin serve: {e}");
                 std::process::exit(1);
             }

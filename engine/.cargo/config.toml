@@ -4,3 +4,9 @@
 # <repo>/build/target.
 [build]
 target-dir = "../build/target"
+
+# The Windows 7 compatibility target must be self-contained: a stock or
+# minimally serviced Windows 7 installation cannot be assumed to carry the
+# dynamically linked Universal CRT / Visual C++ runtime.
+[target.x86_64-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

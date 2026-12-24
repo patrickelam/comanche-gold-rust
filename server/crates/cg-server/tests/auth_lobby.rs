@@ -224,6 +224,34 @@ async fn lobby_end_to_end() {
     let baseline = baseline.expect("initial baseline never completed");
     assert!(saw_world_delta, "no world delta received");
 
+    // Administrative observer telemetry follows the same authoritative epoch:
+    // both START lanes surface as live player positions in the lobby snapshot,
+    // alongside the mission's non-player mobile entities.
+    let mut saw_positions = false;
+    let mut saw_entities = false;
+    for _ in 0..30 {
+        let snapshot = lobby.snapshot_json();
+        if snapshot["positions"].as_array().is_some_and(|positions| {
+            positions.len() == 2
+                && positions
+                    .iter()
+                    .all(|position| position["x"].is_number() && position["z"].is_number())
+        }) {
+            saw_positions = true;
+        }
+        if snapshot["entities"].as_array().is_some_and(|entities| {
+            entities.iter().any(|entity| entity["kind"].as_str() == Some("vehicle") && entity["team"].is_string())
+        }) {
+            saw_entities = true;
+        }
+        if saw_positions && saw_entities {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_positions, "lobby snapshot never carried both player positions");
+    assert!(saw_entities, "lobby snapshot never carried mission vehicle entities");
+
     p0.send_state_frame(
         ty::BASELINE_ACK,
         cg_netproto::encode_baseline_ack(&cg_netproto::BaselineAck {
@@ -330,4 +358,108 @@ async fn lobby_end_to_end() {
         }
     }
     assert!(closed, "no CLOSE after lobby stop");
+}
+
+/// Entity telemetry end-to-end: the C1M3 (Air Combat) epoch surfaces enemy
+/// aircraft with correct team classification, and airborne maneuvering shows
+/// up as changing object positions in the lobby snapshot feed. Movement
+/// magnitudes here are loiter-scale because the bot pilot never engages;
+/// the assertion is only that the feed is position-faithful, not stationary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entity_telemetry_tracks_aircraft_positions() {
+    let Some(dir) = assets_dir() else { return };
+    let mgr = LobbyManager::new();
+    mgr.set_asset_dir(dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_game(listener, mgr.clone()));
+
+    let lobby = mgr
+        .create(cg_server::lobby::NewLobby {
+            name: "probe".into(),
+            mode: "coop".into(),
+            min_players: 1,
+            max_players: 4,
+            join_password: None,
+            mission_ref: "retail:C1M3".into(),
+            mission_bytes: Vec::new(),
+            modifiers: proto::Modifiers::default(),
+            enhanced_rockets: false,
+            advanced_cannon: false,
+            allow_enhanced_render_distance: false,
+            gameplay_tuning: None,
+            sync_mode: "modern".into(),
+        })
+        .unwrap();
+    let caps = [proto::CAPABILITY_MISSION_SYNC, proto::CAPABILITY_MULTIPLAYER];
+    let mut p0 = Bot::join(&addr.to_string(), lobby.id, "p0", &caps).await.expect("p0 join");
+    p0.ready().await;
+    for _ in 0..10 {
+        p0.request_start().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if lobby.is_running() {
+            break;
+        }
+    }
+    assert!(lobby.is_running(), "lobby never started");
+
+    let sample = |label: &str| {
+        let snapshot = lobby.snapshot_json();
+        let entities = snapshot["entities"].as_array().cloned().unwrap_or_default();
+        let mut kinds: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut positions: std::collections::HashMap<u64, (i64, i64)> = std::collections::HashMap::new();
+        for entity in &entities {
+            *kinds.entry(entity["kind"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+            positions.insert(
+                entity["id"].as_u64().unwrap_or(0),
+                (entity["x"].as_i64().unwrap_or(0), entity["z"].as_i64().unwrap_or(0)),
+            );
+        }
+        eprintln!("[{label}] entities={} kinds={kinds:?}", entities.len());
+        for entity in &entities {
+            if entity["kind"].as_str() == Some("aircraft") {
+                eprintln!(
+                    "[{label}]   aircraft id={} team={} x={} z={} alt={}",
+                    entity["id"], entity["team"], entity["x"], entity["z"], entity["alt"]
+                );
+            }
+        }
+        positions
+    };
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let first = sample("t0");
+    let first_snapshot = lobby.snapshot_json();
+    let first_entities = first_snapshot["entities"].as_array().cloned().unwrap_or_default();
+    assert!(
+        first_entities
+            .iter()
+            .any(|entity| entity["kind"].as_str() == Some("aircraft") && entity["team"].as_str() == Some("red")),
+        "C1M3 should surface enemy aircraft in the entity feed: {first_entities:?}"
+    );
+    // Moving-map glyph data: mission-placed objects are type-registered, so
+    // aircraft carry a nonzero object class (2 fixed-wing, 3 helicopter) and
+    // every entry carries the velocity lanes the velocity-vector strokes use.
+    assert!(
+        first_entities.iter().any(|entity| {
+            entity["kind"].as_str() == Some("aircraft") && entity["class"].as_i64().is_some_and(|class| class > 0)
+        }),
+        "registered aircraft should carry a nonzero object class: {first_entities:?}"
+    );
+    assert!(
+        first_entities.iter().all(|entity| entity["vx"].is_number() && entity["vz"].is_number()),
+        "every entity should carry velocity lanes: {first_entities:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let second = sample("t1");
+
+    let mut moved = 0usize;
+    for (id, pos) in &second {
+        if first.get(id).is_some_and(|previous| *previous != *pos) {
+            moved += 1;
+        }
+    }
+    assert!(moved > 0, "no entity position changed over eight seconds of epoch time");
+
+    lobby.stop();
 }

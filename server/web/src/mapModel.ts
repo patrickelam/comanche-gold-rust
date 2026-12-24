@@ -8,7 +8,6 @@ import type { CatalogUnit, MissionDocument, Placement } from "./types";
 import type { MapMarkerT, MapPolyT, MapUnitT } from "./components/TacticalMapCanvas";
 import {
   ANGLE_U32_MAX,
-  CELL_TO_OBJ,
   decodeRouteByte,
   degToFullCircle,
   posToCell,
@@ -57,6 +56,37 @@ export const UNIT_COLORS: Record<string, [string, string]> = {
   ordnance: ["#ff5a5a", "#ffdcd2"],
   other: ["#dcdcdc", "#fafafa"],
 };
+
+/** Retail moving-map pen colors, byte-decoded from the oracle's standard
+ *  color table (`comanche/src/mission_session/mfd_tads.rs` +
+ *  `comanche/src/mfd.rs::draw_map_objects`): hostile objects scan red,
+ *  scanned friendlies green, player-team/mission-critical objects cyan
+ *  (overriding the scan pens), everything else gray, and velocity-vector
+ *  strokes dim gray. */
+export const MAP_PEN = {
+  hostile: "#ff6767",
+  scanValid: "#33ff33",
+  friendly: "#33cbff",
+  normal: "#c1c1c1",
+  velocity: "#a1a1a1",
+} as const;
+
+/** Map pen color for a team side — red team hostile, blue-team AI
+ *  friendlies scan green, neutral/both unscanned gray. Player-team
+ *  aircraft (humans, wingmen) override to the cyan mission/player pen at
+ *  the call site, matching the oracle's `mission_or_player` precedence. */
+export const teamPenColor = (team: TeamSide): string =>
+  team === "red" ? MAP_PEN.hostile : team === "blue" ? MAP_PEN.scanValid : MAP_PEN.normal;
+
+/** Retail moving-map object glyph: the oracle draws font character
+ *  `object_class + 1` — class 0 generic boxed-X, 1 tracked vehicles,
+ *  2 fixed-wing, 3 helicopters, 4 guns, 5 missile launchers, 6 the FARP.
+ *  Served white-on-transparent at `/api/map-glyphs/{code}` and tinted
+ *  client-side with the team pen color. */
+export const mapGlyphUrl = (objectClass: number | undefined | null): string | undefined =>
+  objectClass === undefined || objectClass === null || objectClass < 0 || objectClass > 30
+    ? undefined
+    : `/api/map-glyphs/${Math.round(objectClass) + 1}`;
 
 /** Effective faction of a placement: the packed `team_bits` override
  *  (0x40 Enemy/Red, 0x80 Friendly/Blue, 0xc0 both) wins; `0x00` inherits
@@ -171,7 +201,7 @@ export function buildMissionUnits(
     .map((placement) => {
       const catalogUnit = catalogUnitFor(missionDoc, units, placement.type_index);
       const category = catalogUnit?.category ?? "other";
-      const [color, outline] = UNIT_COLORS[category] ?? UNIT_COLORS.other;
+      const [, outline] = UNIT_COLORS[category] ?? UNIT_COLORS.other;
       const team = effectiveTeam(placement, catalogUnit);
       const { group, ordinal } = decodeRouteByte(placement.route);
       const groupLabel = placement.route
@@ -180,6 +210,16 @@ export function buildMissionUnits(
       const cellX = wrapWorld(posToCell(placement.x));
       const cellY = wrapWorld(posToCell(placement.z));
       opts?.onPlaced?.(placement.id, cellX, cellY);
+      // Retail moving-map rendering: the type's object-class font glyph
+      // tinted with the team pen color. Units without a class keep the
+      // procedural category glyph fallback in the canvas.
+      const glyph = mapGlyphUrl(catalogUnit?.object_class);
+      // Oracle pen precedence, applied statically: player assets (the
+      // PLAYER.AI spawn pads) and blue-team WING wingmen draw the cyan
+      // mission/player pen even before the epoch starts, matching how the
+      // live telemetry layer colors the same objects once running.
+      const isPlayerAsset = catalogUnit?.stem.toUpperCase() === "PLAYER";
+      const isWingmanAsset = team === "blue" && catalogUnit?.move_verb.toUpperCase() === "WING";
       return {
         id: placement.id,
         x: cellX,
@@ -187,10 +227,10 @@ export function buildMissionUnits(
         yaw: placement.yaw,
         label: `${missionDoc?.ai_types[placement.type_index] ?? "?"} #${placement.id}${groupLabel}`,
         kind: category,
-        color,
+        color: isPlayerAsset || isWingmanAsset ? MAP_PEN.friendly : teamPenColor(team),
         outline,
-        icon: unitIconUrl(catalogUnit, category, placement.yaw, team),
-        teamColor: TEAM_META[team].color,
+        icon: glyph,
+        maskIcon: glyph !== undefined,
       };
     });
 }
@@ -288,21 +328,17 @@ export function missionContentFocus(
 }
 
 // ---- live telemetry (lobby snapshot) ------------------------------------
-// Live entity positions are not part of the lobby wire contract. These
-// helpers consume whatever optional entity feed the lobby snapshot may
-// carry — several plausible field names/shapes are tolerated and anything
-// unrecognized is ignored, so the map degrades gracefully to static mission
-// placements.
+// `positions` is the server's live player-position contract: fixed-point
+// object-position lanes on x/z and u32 full-circle yaw. A few legacy/generic
+// entity array names are still tolerated so diagnostic feeds can overlay on
+// the same canvas; anything unrecognized is ignored and the map degrades to
+// static mission placements.
 
 const finiteNumber = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
 
-/** Normalize a coordinate that may be a world cell (0..8191) or a raw
- *  object-position unit (cell = pos >> OBJ_POS_SHIFT, position-units spec). */
-const liveCell = (value: number): number => {
-  const cell = Math.abs(value) > 1_000_000 ? Math.floor(value / CELL_TO_OBJ) : value;
-  return wrapWorld(cell);
-};
+/** Fixed-point object position → wrapped world cell (position-units spec). */
+const liveCell = (value: number): number => wrapWorld(posToCell(value));
 
 /** Normalize a yaw that may be a u32 full-circle angle, degrees, or
  *  radians into the u32 full-circle form `MapUnitT.yaw` expects.
@@ -325,53 +361,111 @@ const pickString = (record: Record<string, unknown>, candidateKeys: string[]): s
   return undefined;
 };
 
-/** Extract live entity blips from a lobby snapshot. Tolerates the
- *  plausible payload shapes (`telemetry`/`units`/`entities`/`positions`
- *  arrays of `{x,z,yaw,...}` objects, or per-player position fields on
- *  roster entries) until the server contract settles. */
+/** Resolve a live entry's map position. The server contract uses fixed-point
+ *  x/z object-position lanes; explicit cell fields remain cell units for the
+ *  tolerated generic feeds. */
+const liveCoordinates = (entryRecord: Record<string, unknown>): { x: number; y: number } | null => {
+  const fixedX = finiteNumber(entryRecord.x ?? entryRecord.wx);
+  const fixedZ = finiteNumber(entryRecord.z ?? entryRecord.wz);
+  if (fixedX !== null && fixedZ !== null) return { x: liveCell(fixedX), y: liveCell(fixedZ) };
+  const cellX = finiteNumber(entryRecord.cx ?? entryRecord.cell_x);
+  const cellZ = finiteNumber(entryRecord.cy ?? entryRecord.cell_z ?? entryRecord.y);
+  if (cellX !== null && cellZ !== null) return { x: wrapWorld(Math.floor(cellX)), y: wrapWorld(Math.floor(cellZ)) };
+  return null;
+};
+
+/** Extract live entity blips from a lobby snapshot. `positions` is the
+ *  server's player contract; the other tolerated arrays use the same entry
+ *  shape and are useful for diagnostic overlays. */
 export function liveMapUnits(lobby: unknown): MapUnitT[] {
   if (!lobby || typeof lobby !== "object") return [];
   const lobbyRecord = lobby as Record<string, unknown>;
   const mapUnits: MapUnitT[] = [];
   let contactIndex = 0;
 
-  const pushEntry = (entry: unknown) => {
+  const roster = lobbyRecord.roster ?? lobbyRecord.players;
+  const rosterNames = new Map<number, string>();
+  if (Array.isArray(roster)) {
+    for (const rosterEntry of roster) {
+      if (!rosterEntry || typeof rosterEntry !== "object") continue;
+      const entryRecord = rosterEntry as Record<string, unknown>;
+      const slot = finiteNumber(entryRecord.slot);
+      const name = pickString(entryRecord, ["name", "label"]);
+      if (slot !== null && name) rosterNames.set(slot, name);
+    }
+  }
+
+  const pushEntry = (entry: unknown, fallbackKind = "other", fullCircleYaw = false) => {
     if (!entry || typeof entry !== "object") return;
     const entryRecord = entry as Record<string, unknown>;
-    const rawX = finiteNumber(entryRecord.x ?? entryRecord.cx ?? entryRecord.cell_x ?? entryRecord.wx);
-    const rawZ = finiteNumber(entryRecord.z ?? entryRecord.y ?? entryRecord.cy ?? entryRecord.cell_z ?? entryRecord.wz);
-    if (rawX === null || rawZ === null) return;
-    const rawKind = (pickString(entryRecord, ["kind", "category", "class", "type"]) ?? "other").toLowerCase();
+    if (entryRecord.alive === false) return;
+    const coordinates = liveCoordinates(entryRecord);
+    if (!coordinates) return;
+    const slot = finiteNumber(entryRecord.slot);
+    const rawKind = (pickString(entryRecord, ["kind", "category", "class", "type"]) ?? fallbackKind).toLowerCase();
     const kind = LIVE_KINDS.has(rawKind) ? rawKind : "other";
-    const [defaultColor, defaultOutline] = UNIT_COLORS[kind] ?? UNIT_COLORS.other;
+    const [, defaultOutline] = UNIT_COLORS[kind] ?? UNIT_COLORS.other;
     const rawYaw = finiteNumber(entryRecord.yaw ?? entryRecord.heading);
+    const yaw = rawYaw === null ? 0 : fullCircleYaw ? Math.round(rawYaw) >>> 0 : liveYaw(rawYaw);
+    // Server entity entries carry an explicit team; players are always
+    // friendly, and generic diagnostic entries fall back to neutral.
+    const teamField = pickString(entryRecord, ["team"]);
+    const teamSide: TeamSide =
+      teamField === "red" || teamField === "blue" || teamField === "both"
+        ? teamField
+        : kind === "player" ? "blue" : "neutral";
+    // Entity entries are keyed by object-table slot rather than player slot;
+    // both stay negative and the ranges cannot collide with placement ids.
+    const objectId = finiteNumber(entryRecord.id);
     contactIndex += 1;
+    // Retail moving-map rendering: object-class font glyph tinted with the
+    // team pen color. Ordnance is the exception — missiles are transient
+    // and unregistered (class 0), so they keep the small procedural dot
+    // rather than a field of identical boxed-X markers.
+    const objectClass = finiteNumber(entryRecord.class);
+    const glyph = kind === "ordnance" ? undefined : mapGlyphUrl(objectClass);
     mapUnits.push({
-      id: -contactIndex, // negative ids never collide with placement ids
-      x: liveCell(rawX),
-      y: liveCell(rawZ),
-      yaw: rawYaw === null ? 0 : liveYaw(rawYaw),
+      id: slot !== null ? -10_000 - slot : objectId !== null ? -20_000 - objectId : -contactIndex,
+      x: coordinates.x,
+      y: coordinates.y,
+      yaw,
       label:
         pickString(entryRecord, ["label", "name", "stem", "unit", "unit_name", "display_name"]) ??
-        `contact ${contactIndex}`,
+        (slot !== null
+          ? rosterNames.get(slot) ?? `player ${slot}`
+          : objectId !== null
+            ? `${kind} ${objectId}`
+            : `contact ${contactIndex}`),
       kind,
-      color: pickString(entryRecord, ["color"]) ?? defaultColor,
+      // Oracle pen precedence: player-team aircraft (human players,
+      // registered wingmen) draw cyan regardless of scan state; other
+      // blue-team friendlies stay scan green.
+      color:
+        kind === "player" || entryRecord.wingman === true
+          ? MAP_PEN.friendly
+          : teamPenColor(teamSide),
       outline: pickString(entryRecord, ["outline"]) ?? defaultOutline,
-      teamColor: pickString(entryRecord, ["team_color", "teamColor", "faction_color"]),
+      icon: pickString(entryRecord, ["icon"]) ?? glyph,
+      maskIcon: glyph !== undefined,
+      vx: finiteNumber(entryRecord.vx) ?? undefined,
+      vz: finiteNumber(entryRecord.vz) ?? undefined,
     });
   };
 
   for (const payloadKey of ["telemetry", "units", "entities", "positions", "live_units", "blips"]) {
     const entries = lobbyRecord[payloadKey];
-    if (Array.isArray(entries)) entries.forEach(pushEntry);
+    if (Array.isArray(entries)) entries.forEach((entry) => pushEntry(
+      entry,
+      payloadKey === "positions" ? "player" : "other",
+      payloadKey === "positions" || payloadKey === "entities",
+    ));
   }
   // Roster-style feed: players carrying their own position fields.
-  const roster = lobbyRecord.roster ?? lobbyRecord.players;
   if (Array.isArray(roster)) {
     for (const rosterEntry of roster) {
       if (rosterEntry && typeof rosterEntry === "object") {
         const entryRecord = rosterEntry as Record<string, unknown>;
-        if (finiteNumber(entryRecord.x) !== null && finiteNumber(entryRecord.z ?? entryRecord.y) !== null) pushEntry(entryRecord);
+        if (liveCoordinates(entryRecord)) pushEntry(entryRecord, "player");
       }
     }
   }

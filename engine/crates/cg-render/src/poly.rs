@@ -30,7 +30,10 @@ pub use diagnostics::{
     poly_render_stats, reset_poly_render_stats, with_triangle_row_clip,
     with_triangle_row_stripes, PolyRenderStats,
 };
-pub use lighting::evaluate_face_corner_lighting;
+pub use lighting::{
+    evaluate_face_corner_lighting, evaluate_face_corner_lighting_with_instance, instance_lighting,
+    InstanceLighting,
+};
 pub use projection::{
     oracle_roll_shear_coefficients, projection_coefficients, projection_coefficients_zoom,
     roll_composite_transform, roll_cos30, roll_shear_coefficients,

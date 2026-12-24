@@ -276,7 +276,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
 
     // Open BAR0 on the tab bar and step across GAME/CONTROL/OPTIONS/DETAIL
     // to VIDEO. VIDEO rows are Full Screen, Gamma, Resolution, GPU Renderer,
-    // Anti-Aliasing, Terrain Distance, Object Detail/Dist; the first Down
+    // MSAA, FXAA, Terrain Distance, Object Detail/Dist; the first Down
     // enters item focus and the next three reach GPU Renderer.
     open_pause_category(&mut session, 4);
     for _ in 0..4 {
@@ -317,22 +317,46 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     assert!(session.gpu_renderer_config_dirty);
     let _ = session.take_config_persistence_flags();
 
-    // The Anti-Aliasing row sits immediately below GPU Renderer. It flips
-    // the live MSAA bit in both directions and raises only its own
-    // persistence flag.
-    assert!(!session.gpu_anti_aliasing);
+    // The MSAA row sits immediately below GPU Renderer. While the CPU backend
+    // is active it is visible but disabled: activation neither changes the
+    // setting nor raises a persistence write.
+    assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::Off);
     assert!(session.advance(&key_edge_input(Key::ArrowDown)));
     assert!(session.advance(&key_edge_input(Key::Enter)));
-    assert!(session.gpu_anti_aliasing);
+    assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::Off);
+    assert!(!session.anti_aliasing_config_dirty);
+
+    // Re-enable GPU presentation, return to MSAA, and cycle only the modes
+    // the reported adapter format supports. With 2x/4x both present the row
+    // runs OFF -> 2X -> 4X -> OFF and raises only its own persistence flag.
+    session.gpu_capabilities = cg_shell::GpuDisplayCapabilities {
+        msaa_2x: true,
+        msaa_4x: true,
+    };
+    assert!(session.advance(&key_edge_input(Key::ArrowUp)));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.renderer_mode, RendererMode::Gpu);
+    assert!(session.advance(&key_edge_input(Key::ArrowDown)));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::X2);
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::X4);
+    assert!(session.anti_aliasing_config_dirty);
+    let flags = session.take_config_persistence_flags();
+    assert_eq!(flags, (false, false, false, true, true, false));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::Off);
+    let _ = session.take_config_persistence_flags();
+
+    // FXAA is independent of MSAA and remains a two-state row.
+    assert!(session.advance(&key_edge_input(Key::ArrowDown)));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert!(session.gpu_fxaa);
     assert!(session.anti_aliasing_config_dirty);
     let flags = session.take_config_persistence_flags();
     assert_eq!(flags, (false, false, false, false, true, false));
-    assert!(session.advance(&key_edge_input(Key::Enter)));
-    assert!(!session.gpu_anti_aliasing);
-    assert!(session.anti_aliasing_config_dirty);
-    let _ = session.take_config_persistence_flags();
 
-    // The host-only distance rows sit immediately below Anti-Aliasing. They
+    // The host-only distance rows sit immediately below FXAA. They
     // cycle live presentation state in both directions and raise the host's
     // render-distance persistence flag without touching video/backend flags.
     assert_eq!(session.terrain_distance_level, 0);

@@ -23,7 +23,7 @@ predict only their own airframe.
   it; prediction never decides hits, damage, deaths, objectives, mission end,
   or remote entity state.
 
-## 2. Versioning and mode selection
+## 2. Versioning, admission, and mode selection
 
 - Lobbies use `sync_mode: "modern"` and require the capability token
   `modern_mp_v2`. Join is rejected clearly when the token is absent.
@@ -31,20 +31,62 @@ predict only their own airframe.
   lobby omits `sync_mode`; the legacy mode names `"lockstep"` and
   `"authoritative"`, and clients without `modern_mp_v2`, receive explicit
   rejections rather than a fallback.
-- Modern wire frames occupy `0x40..=0x4f`.
-- JOIN carries the outer `PROTO_VERSION` and the client's exact
-  `MODERN_CODEC_VERSION`. The server rejects a missing or mismatched codec
-  before seating with a reason naming both revisions, and JOIN_ACCEPT echoes
-  the server codec for the client to verify. `MODERN_CODEC_VERSION` is also
-  carried in every modern state message; a post-negotiation decode mismatch
-  is corrupt or hostile traffic rather than a supported peer configuration.
-  The current version is 6; version 6 lane entries add the per-player
-  active-waypoint cursor.
+- The outer lobby control frames occupy the `0x01..=0x22` range; modern
+  epoch state occupies `0x40..=0x4f`.
+- A client requests a seat with `JOIN` (`0x01`). Its JSON payload carries
+  the outer `PROTO_VERSION`, `lobby_id`, `player_name`, `capabilities`,
+  `mission_sha256`, and `modern_codec_version`. The legacy `password`
+  field remains in the schema, but current clients leave it empty.
+- The server answers with `JOIN_ACCEPT` (`0x02`) or `JOIN_REJECT`
+  (`0x03`). Acceptance carries the assigned slot, lobby identity and
+  state, roster, mission reference/hash/size, modifiers, enhancement
+  permissions, optional UDP port/token, `sync_mode`, and the server codec
+  revision. Rejection carries a JSON `reason` string.
+- `JOIN` advertises the capability tokens the client understands.
+  `"mission_sync"` and `"modern_mp_v2"` are mandatory for every lobby:
+  the former certifies the mission-bundle transfer/hash handshake, and the
+  latter certifies the thin-client wire family. `"join_auth"` is required
+  only when the target lobby has a join password.
+- `JOIN` carries the client's exact `MODERN_CODEC_VERSION`. The server
+  rejects a missing or mismatched codec before seating with a reason
+  naming both revisions, and `JOIN_ACCEPT` echoes the server codec for the
+  client to verify. `MODERN_CODEC_VERSION` is also carried in every modern
+  state message; a post-negotiation decode mismatch is corrupt or hostile
+  traffic rather than a supported peer configuration. The current version
+  is 6; version 6 lane entries add the per-player active-waypoint cursor.
 - `PROTO_VERSION` has one shared definition in `cg-netproto`; client and
   server do not maintain independent copies.
 - Epochs use the existing lobby epoch counter. Entity identity is always
   `(object_index, generation)`; a recycled slot with a new generation is a
   new entity and must not inherit interpolation, events, or render state.
+
+### Password-protected join handshake
+
+A lobby with `join_password` never accepts the password on the wire. The
+client must advertise `join_auth`, leave `JOIN.password` empty, and answer
+the server's challenge:
+
+1. The server sends `JOIN_CHALLENGE` (`0x21`) as JSON:
+   `{scheme, password_salt, nonce, join_sha256}`.
+2. `scheme` is `cg-join-auth-v1`. `password_salt` is the lobby verifier's
+   salt. `nonce` is fresh for the challenge. `join_sha256` is the SHA-256
+   of the exact JOIN payload bytes, binding the proof to that request.
+3. The client computes `password_hash` as the lowercase hex SHA-256 of
+   the UTF-8 bytes of `password_salt` followed by the UTF-8 password
+   bytes, then computes `response` as the lowercase hex SHA-256 of the
+   UTF-8 bytes of `"cg-join-auth-v1|" + nonce + "|" + join_sha256 + "|" +
+   password_hash`.
+4. The client sends `JOIN_AUTH` (`0x22`) as JSON `{response}`. The server
+   recomputes the expected proof from the stored salted verifier and
+   compares it in constant time; the plaintext password and verifier hash
+   never leave the server.
+
+A nonempty `JOIN.password`, a missing `join_auth` capability, a malformed
+challenge response, or a response for different JOIN bytes is rejected
+before seating. This handshake prevents password transmission and casual
+replay, but it is not transport encryption: a passive observer can still
+offline-guess a weak lobby password from the visible challenge/proof.
+Operators should use strong unique lobby passwords.
 
 ## 3. Input transport and application policy
 

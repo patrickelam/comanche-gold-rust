@@ -7,6 +7,7 @@ use crate::{clock, security};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -34,6 +35,111 @@ pub fn verify_password(password: &str, password_hash: &str) -> bool {
     argon2::Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+/// Per-source failed-login throttle. Argon2id is intentionally expensive,
+/// so even wrong-password attempts must be scarce; locking out briefly is
+/// preferable to letting an Internet client turn verification into a CPU
+/// amplification primitive.
+pub(crate) struct LoginThrottle {
+    inner: Mutex<HashMap<IpAddr, LoginFailures>>,
+    global: Mutex<(Instant, u32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoginFailures {
+    count: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        LoginThrottle {
+            inner: Mutex::new(HashMap::new()),
+            global: Mutex::new((Instant::now(), 0)),
+        }
+    }
+}
+
+impl LoginThrottle {
+    const WINDOW: Duration = Duration::from_secs(10 * 60);
+    const LOCKOUT: Duration = Duration::from_secs(10 * 60);
+    const MAX_FAILURES: u32 = 5;
+    const MAX_TRACKED_ADDRS: usize = 4096;
+    const GLOBAL_WINDOW: Duration = Duration::from_secs(60);
+    const MAX_GLOBAL_ATTEMPTS_PER_WINDOW: u32 = 12;
+
+    /// `Err(secs)` means the source or the login endpoint as a whole is
+    /// currently locked out. The global window is deliberately small: this
+    /// server has one interactive administrator, while unrestricted parallel
+    /// attempts would otherwise keep the bounded Argon2 workers saturated.
+    pub(crate) fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.len() > Self::MAX_TRACKED_ADDRS {
+                inner.retain(|_, failure| {
+                    failure.locked_until.is_some_and(|until| until > now)
+                        || failure.window_start.elapsed() < Self::WINDOW
+                });
+            }
+            if let Some(failure) = inner.get(&ip) {
+                if let Some(locked_until) = failure.locked_until {
+                    if locked_until > now {
+                        return Err(locked_until.duration_since(now).as_secs().max(1));
+                    }
+                }
+            }
+        }
+
+        // Count only sources that pass their per-IP lockout. Otherwise one
+        // already-throttled address could keep the global window saturated
+        // with cheap requests and lock the legitimate administrator out.
+        let mut global = self.global.lock().unwrap();
+        if now.duration_since(global.0) >= Self::GLOBAL_WINDOW {
+            *global = (now, 0);
+        }
+        if global.1 >= Self::MAX_GLOBAL_ATTEMPTS_PER_WINDOW {
+            let retry_after = Self::GLOBAL_WINDOW
+                .saturating_sub(now.duration_since(global.0))
+                .as_secs()
+                .max(1);
+            return Err(retry_after);
+        }
+        global.1 += 1;
+        Ok(())
+    }
+
+    pub(crate) fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.len() >= Self::MAX_TRACKED_ADDRS && !inner.contains_key(&ip) {
+            // A flood of spoofed/NATed source addresses must not turn the
+            // throttle table itself into unbounded memory. Dropping new
+            // entries is safe because the expensive verify is still globally
+            // bounded; existing abusive sources remain locked.
+            return;
+        }
+        let failure = inner.entry(ip).or_insert(LoginFailures {
+            count: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if failure.window_start.elapsed() >= Self::WINDOW {
+            failure.count = 0;
+            failure.window_start = now;
+            failure.locked_until = None;
+        }
+        failure.count = failure.count.saturating_add(1);
+        if failure.count >= Self::MAX_FAILURES {
+            failure.locked_until = Some(now + Self::LOCKOUT);
+        }
+    }
+
+    pub(crate) fn record_success(&self, ip: IpAddr) {
+        self.inner.lock().unwrap().remove(&ip);
+    }
 }
 
 /// One persisted session row in `<data>/sessions.json`. Only the SHA-256 of
@@ -117,13 +223,11 @@ impl Sessions {
                 .collect(),
         };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = security::create_private_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_vec_pretty(&file) {
             let tmp_path = path.with_extension("json.tmp");
-            if std::fs::write(&tmp_path, json).is_ok() {
-                let _ = std::fs::rename(&tmp_path, path);
-            }
+            let _ = security::write_private_atomic(path, &tmp_path, &json);
         }
     }
 
@@ -202,6 +306,30 @@ pub fn mint_bearer() -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_throttle_locks_after_repeated_failures_and_success_clears() {
+        let throttle = LoginThrottle::default();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        for _ in 0..LoginThrottle::MAX_FAILURES {
+            assert!(throttle.check(ip).is_ok());
+            throttle.record_failure(ip);
+        }
+        assert!(throttle.check(ip).is_err());
+        throttle.record_success(ip);
+        assert!(throttle.check(ip).is_ok());
+    }
+
+    #[test]
+    fn login_throttle_has_a_distributed_attempt_ceiling() {
+        let throttle = LoginThrottle::default();
+        for octet in 0..LoginThrottle::MAX_GLOBAL_ATTEMPTS_PER_WINDOW {
+            let ip = IpAddr::from([192, 0, 2, octet as u8]);
+            assert!(throttle.check(ip).is_ok());
+        }
+        let another_ip = IpAddr::from([192, 0, 2, 250]);
+        assert!(throttle.check(another_ip).is_err());
+    }
 
     #[test]
     fn sessions_survive_reload_and_revoke_persists() {

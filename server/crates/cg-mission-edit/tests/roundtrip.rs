@@ -507,6 +507,18 @@ fn export_rejects_unicode_scalars_outside_oracle_byte_range() {
     }
 }
 
+#[test]
+fn export_rejects_compact_pos_separator_expansion() {
+    let mut doc = doc_blank();
+    doc.trailing_separators = 1_000_000;
+    let err = cg_mission_edit::serialize::bundle_files(&doc)
+        .expect_err("huge compact separator counts must fail before allocation");
+    assert!(
+        matches!(err, cg_mission_edit::SerializeError::ResourceLimit(_)),
+        "unexpected export error: {err}"
+    );
+}
+
 fn doc_blank() -> MissionDocument {
     serde_json::from_str(
         &serde_json::to_string(&MissionDocument {

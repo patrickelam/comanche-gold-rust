@@ -1,7 +1,7 @@
 use cg_render::Terrain;
 use cg_shell::wgpu;
 
-use super::object::ObjectTextureAtlas;
+use super::object::{GpuObjectScratch, ObjectTextureAtlas};
 use super::uniforms::{write_u32_texture, write_u8_texture};
 use super::GpuScene;
 
@@ -39,12 +39,22 @@ pub(crate) struct GpuWorldRenderer {
     pub(crate) srgb_target: bool,
     pub(crate) target_format: wgpu::TextureFormat,
     pub(crate) sample_count: u32,
+    pub(crate) fxaa_enabled: bool,
+    pub(crate) fxaa_pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) fxaa_bind_group_layout: Option<wgpu::BindGroupLayout>,
+    pub(crate) fxaa_sampler: Option<wgpu::Sampler>,
+    pub(crate) world_texture: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup, u32, u32)>,
     pub(crate) bind_group: Option<wgpu::BindGroup>,
     pub(crate) tads_bind_group: Option<wgpu::BindGroup>,
     pub(crate) msaa_texture: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     pub(crate) depth_texture: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     pub(crate) vertex_buffer: Option<(wgpu::Buffer, usize)>,
     pub(crate) tads_vertex_buffer: Option<(wgpu::Buffer, usize)>,
+    pub(crate) palette_cache: Option<[[u8; 3]; 256]>,
+    pub(crate) shade_table_cache: Option<Option<std::sync::Arc<Vec<u8>>>>,
+    pub(crate) object_scratch: GpuObjectScratch,
+    pub(crate) object_opaque_bytes: Vec<u8>,
+    pub(crate) object_translucent_bytes: Vec<u8>,
 }
 
 impl GpuWorldRenderer {
@@ -368,8 +378,7 @@ fn terrain_detail_index(point: vec2<f32>, planar_depth: f32) -> u32 {
     // of output resolution: states -5/-4 use the 16x16 cache, -3/-2 the 4x4
     // cache, and -1 the 2x2 cache. uniforms.detail.x is already scaled by the
     // Terrain Distance preset, so these oracle fractions move outward by the
-    // user-selected 1.25x/1.5x/2x/3x/4x/5x range multiplier rather than by a
-    // hidden GPU-only constant.
+    // user-selected range multiplier rather than by a hidden GPU-only constant.
     let mip0 = max(uniforms.detail.x, 1.0);
     var cache_size = 16u;
     if planar_depth >= mip0 * 0.0625 {
@@ -899,8 +908,92 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
 }
 "#;
 
+    const FXAA_SHADER: &'static str = r#"
+@group(0) @binding(0) var world_tex: texture_2d<f32>;
+@group(0) @binding(1) var world_sampler: sampler;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: VertexOutput;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.uv = uvs[vertex_index];
+    return out;
+}
+
+fn luma(color: vec3<f32>) -> f32 {
+    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn world_sample(uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(world_tex, world_sampler, uv);
+}
+
+// FXAA edge reconstruction. The world image is the only input texture, so
+// cockpit/HUD/menu pixels composited later retain their indexed sharpness.
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(world_tex));
+    let texel = 1.0 / size;
+    let uv = in.uv;
+
+    let center = world_sample(uv);
+    let nw = world_sample(uv + vec2<f32>(-texel.x, -texel.y)).rgb;
+    let ne = world_sample(uv + vec2<f32>(texel.x, -texel.y)).rgb;
+    let sw = world_sample(uv + vec2<f32>(-texel.x, texel.y)).rgb;
+    let se = world_sample(uv + vec2<f32>(texel.x, texel.y)).rgb;
+    let rgb_m = center.rgb;
+
+    let luma_nw = luma(nw);
+    let luma_ne = luma(ne);
+    let luma_sw = luma(sw);
+    let luma_se = luma(se);
+    let luma_m = luma(rgb_m);
+    let luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    let range = luma_max - luma_min;
+    if range < max(0.0312, luma_max * 0.125) {
+        return center;
+    }
+
+    var dir = vec2<f32>(
+        -((luma_nw + luma_ne) - (luma_sw + luma_se)),
+        ((luma_nw + luma_sw) - (luma_ne + luma_se)),
+    );
+    let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
+    let reciprocal = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * reciprocal, vec2<f32>(-8.0, -8.0), vec2<f32>(8.0, 8.0)) * texel;
+
+    let rgb_a = 0.5 * (
+        world_sample(uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        world_sample(uv + dir * (2.0 / 3.0 - 0.5)).rgb
+    );
+    let rgb_b = rgb_a * 0.5 + 0.25 * (
+        world_sample(uv + dir * -0.5).rgb +
+        world_sample(uv + dir * 0.5).rgb
+    );
+    let luma_b = luma(rgb_b);
+    let rgb_out = select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
+    return vec4<f32>(rgb_out, center.a);
+}
+"#;
+
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        Self::new_with_sample_count(device, format, 1)
+        Self::new_with_config(device, format, 1, false)
     }
 
     pub(crate) fn new_with_sample_count(
@@ -908,7 +1001,19 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
         format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        let sample_count = if sample_count == 4 { 4 } else { 1 };
+        Self::new_with_config(device, format, sample_count, false)
+    }
+
+    pub(crate) fn new_with_config(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        fxaa_enabled: bool,
+    ) -> Self {
+        let sample_count = match sample_count {
+            2 | 4 => sample_count,
+            _ => 1,
+        };
         let multisample = wgpu::MultisampleState {
             count: sample_count,
             ..Default::default()
@@ -1045,10 +1150,17 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
             label: Some("comanche_gpu_cloud_shader"),
             source: wgpu::ShaderSource::Wgsl(Self::CLOUD_SHADER.into()),
         });
-        let depth_stencil = Some(wgpu::DepthStencilState {
+        let object_depth_stencil = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+        let terrain_depth_stencil = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Always,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         });
@@ -1065,7 +1177,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: depth_stencil.clone(),
+            depth_stencil: terrain_depth_stencil,
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &terrain_shader,
@@ -1127,7 +1239,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: depth_stencil.clone(),
+            depth_stencil: object_depth_stencil.clone(),
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &object_shader,
@@ -1196,6 +1308,77 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
             }),
             multiview: None,
         });
+        let (fxaa_pipeline, fxaa_bind_group_layout, fxaa_sampler) = if fxaa_enabled {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("comanche_gpu_fxaa_bind_group_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("comanche_gpu_fxaa_pipeline_layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("comanche_gpu_fxaa_shader"),
+                source: wgpu::ShaderSource::Wgsl(Self::FXAA_SHADER.into()),
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("comanche_gpu_fxaa_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_main",
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs_main",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("comanche_gpu_fxaa_sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            });
+            (Some(pipeline), Some(layout), Some(sampler))
+        } else {
+            (None, None, None)
+        };
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("comanche_gpu_world_uniforms"),
             size: 160,
@@ -1363,17 +1546,124 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
             srgb_target: format.is_srgb(),
             target_format: format,
             sample_count,
+            fxaa_enabled,
+            fxaa_pipeline,
+            fxaa_bind_group_layout,
+            fxaa_sampler,
+            world_texture: None,
             bind_group: None,
             tads_bind_group: None,
             msaa_texture: None,
             depth_texture: None,
             vertex_buffer: None,
             tads_vertex_buffer: None,
+            palette_cache: None,
+            shade_table_cache: None,
+            object_scratch: GpuObjectScratch::default(),
+            object_opaque_bytes: Vec::new(),
+            object_translucent_bytes: Vec::new(),
         }
     }
 
     pub(crate) fn sample_count(&self) -> u32 {
         self.sample_count
+    }
+
+    pub(crate) fn fxaa_enabled(&self) -> bool {
+        self.fxaa_enabled
+    }
+
+    /// Ensure the offscreen world color target used by the FXAA path. The
+    /// world passes render into this texture; only the post-process copy is
+    /// directed at the swapchain, so cockpit/HUD overlays stay unfiltered.
+    pub(crate) fn ensure_world_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if !self.fxaa_enabled {
+            self.world_texture = None;
+            return;
+        }
+        if self
+            .world_texture
+            .as_ref()
+            .is_some_and(|(_, _, _, stored_width, stored_height)| {
+                *stored_width == width && *stored_height == height
+            })
+        {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("comanche_gpu_world_postprocess_color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("comanche_gpu_fxaa_bind_group"),
+            layout: self
+                .fxaa_bind_group_layout
+                .as_ref()
+                .expect("FXAA layout exists when FXAA is enabled"),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(
+                        self.fxaa_sampler
+                            .as_ref()
+                            .expect("FXAA sampler exists when FXAA is enabled"),
+                    ),
+                },
+            ],
+        });
+        self.world_texture = Some((texture, view, bind_group, width, height));
+    }
+
+    /// Composite the completed offscreen world image through FXAA into the
+    /// presentation target. With FXAA disabled the world passes already wrote
+    /// the target directly and this is a no-op.
+    pub(crate) fn present_world(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) -> Result<(), String> {
+        if !self.fxaa_enabled {
+            return Ok(());
+        }
+        let Some(pipeline) = self.fxaa_pipeline.as_ref() else {
+            return Err("GPU FXAA pipeline was not created".to_string());
+        };
+        let Some((_, _, bind_group, _, _)) = self.world_texture.as_ref() else {
+            return Err("GPU FXAA world target was not created".to_string());
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("comanche_gpu_fxaa_present_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
     }
 
     pub(crate) fn ensure_clouds(
@@ -1671,10 +1961,17 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
         self.depth_texture = Some((texture, view, width, height));
     }
 
-    pub(crate) fn write_palette(&self, queue: &wgpu::Queue, palette: &[[u8; 3]; 256]) {
-        let mut bytes = Vec::with_capacity(1024);
-        for color in palette {
-            bytes.extend_from_slice(&[color[0], color[1], color[2], 255]);
+    pub(crate) fn write_palette(&mut self, queue: &wgpu::Queue, palette: &[[u8; 3]; 256]) {
+        if self.palette_cache.as_ref() == Some(palette) {
+            return;
+        }
+        let mut bytes = [0u8; 1024];
+        for (index, color) in palette.iter().enumerate() {
+            let offset = index * 4;
+            bytes[offset] = color[0];
+            bytes[offset + 1] = color[1];
+            bytes[offset + 2] = color[2];
+            bytes[offset + 3] = 255;
         }
         queue.write_texture(
             wgpu::ImageCopyTexture {
@@ -1695,15 +1992,27 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
                 depth_or_array_layers: 1,
             },
         );
+        self.palette_cache = Some(*palette);
     }
 
-    pub(crate) fn write_shade_table(&self, queue: &wgpu::Queue, scene: &GpuScene) {
-        let identity_storage;
-        let table = if let Some(table) = scene
+    pub(crate) fn write_shade_table(&mut self, queue: &wgpu::Queue, scene: &GpuScene) {
+        let table_source = scene
             .shade_table
             .as_ref()
             .filter(|table| table.len() >= 64 * 256)
-        {
+            .cloned();
+        let cache_hit = match (&self.shade_table_cache, &table_source) {
+            (Some(Some(cached)), Some(current)) => {
+                std::sync::Arc::ptr_eq(cached, current) || cached.as_slice() == current.as_slice()
+            }
+            (Some(None), None) => true,
+            _ => false,
+        };
+        if cache_hit {
+            return;
+        }
+        let identity_storage;
+        let table = if let Some(table) = table_source.as_ref() {
             table.as_slice()
         } else {
             let mut identity = vec![0u8; 64 * 256];
@@ -1734,5 +2043,6 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
                 depth_or_array_layers: 1,
             },
         );
+        self.shade_table_cache = Some(table_source);
     }
 }

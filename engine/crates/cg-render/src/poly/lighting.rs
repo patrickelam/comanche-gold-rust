@@ -1,7 +1,7 @@
 use super::{AttitudeEntry, ObjectLighting};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct InstanceLighting {
+pub struct InstanceLighting {
     pub(super) diffuse_scale: u32,
     pub(super) ambient_base: u32,
     pub(super) diffuse_light: [i32; 3],
@@ -102,7 +102,7 @@ pub(super) fn object_shadow_coefficients(
 /// shadow coefficients, world sun vector, view/sun half-vector, and inverse
 /// object-attitude transformation of both vectors. `attitude` is root-to-leaf,
 /// the same ordering used for vertex transformation.
-pub(super) fn instance_lighting(
+pub fn instance_lighting(
     env: &ObjectLighting,
     object_x: i64,
     object_y: i64,
@@ -258,6 +258,17 @@ pub(super) fn evaluate_object_vertex_light(
     illumination.min(494) << 5
 }
 
+pub fn evaluate_face_corner_lighting_with_instance(
+    lighting: &InstanceLighting,
+    face: &cg_asset::three_do::Face,
+    normals: [[i32; 3]; 3],
+    winding_polarity: u32,
+) -> [u32; 3] {
+    normals.map(|normal| {
+        evaluate_object_vertex_light(normal, face, lighting, winding_polarity, lighting.use_mmx)
+    })
+}
+
 /// Evaluate the oracle per-corner lighting coordinates for one face outside
 /// the scanline renderer. This exposes the same fixed-point object lighting
 /// chain to presentation backends that rasterize through hardware instead of
@@ -280,7 +291,5 @@ pub fn evaluate_face_corner_lighting(
     let lighting = instance_lighting(
         env, object_x, object_y, object_z, camera_x, camera_y, camera_z, attitude,
     );
-    normals.map(|normal| {
-        evaluate_object_vertex_light(normal, face, &lighting, winding_polarity, env.use_mmx)
-    })
+    evaluate_face_corner_lighting_with_instance(&lighting, face, normals, winding_polarity)
 }

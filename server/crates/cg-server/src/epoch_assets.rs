@@ -9,15 +9,15 @@
 use cg_asset::vfs::Vfs;
 use cg_mission_build::MissionBuildOptions;
 use cg_mission::LoadoutStores;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Everything needed to construct one server simulation epoch. Resolved by
 /// the lobby at START from the servable mission bundle and locked modifiers.
 pub struct EpochAssetConfig {
     /// Directory containing `Cgold.pff`/`Resource.pff`/`Kdv.pff`.
     pub asset_dir: PathBuf,
-    /// Servable mission bundle (stored zip). Extracted to a private loose
-    /// layer exactly like the client's verified download.
+    /// Servable mission bundle (stored zip). Parsed into a private in-memory
+    /// layer containing exactly the client's verified download bytes.
     pub mission_bytes: Vec<u8>,
     /// `retail:<stem>` or `custom:<id>` — stem resolution mirrors the
     /// client's `lobby_mission_stem`.
@@ -36,12 +36,14 @@ pub struct EpochAssetConfig {
     pub death_policy: String,
 }
 
-/// Extract a stored (uncompressed) ZIP bundle into `dir`. Flat names are
-/// required and traversal is rejected, matching the client's wrapper.
-fn extract_stored_zip(bundle: &[u8], dir: &Path) -> Result<Vec<String>, String> {
-    std::fs::create_dir_all(dir).map_err(|error| format!("mkdir {}: {error}", dir.display()))?;
+/// Parse a stored (uncompressed) ZIP bundle into a flat in-memory file set.
+/// Names are validated exactly as the former loose-file extraction layer
+/// validated them; keeping the layer in memory removes cross-lobby temp-dir
+/// collisions, cleanup lifetime, and shared-directory symlink concerns.
+fn parse_stored_zip(bundle: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let entries = cg_asset::stored_zip::parse(bundle).map_err(|error| error.to_string())?;
-    for entry in &entries {
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
         if entry.name.is_empty()
             || entry.name.contains('/')
             || entry.name.contains('\\')
@@ -49,15 +51,9 @@ fn extract_stored_zip(bundle: &[u8], dir: &Path) -> Result<Vec<String>, String> 
         {
             return Err(format!("unsafe zip entry name {:?}", entry.name));
         }
+        files.push((entry.name.to_string(), entry.data.to_vec()));
     }
-
-    let mut written = Vec::with_capacity(entries.len());
-    for entry in entries {
-        std::fs::write(dir.join(entry.name), entry.data)
-            .map_err(|error| format!("write {}: {error}", entry.name))?;
-        written.push(entry.name.to_string());
-    }
-    Ok(written)
+    Ok(files)
 }
 
 /// Mission stem resolution — identical to the client's `lobby_mission_stem`:
@@ -87,13 +83,9 @@ pub(crate) fn build_epoch_vfs(config: &EpochAssetConfig) -> Result<(Vfs, String)
     }
     let mut bundle_names = Vec::new();
     if !config.mission_bytes.is_empty() {
-        let dir = std::env::temp_dir().join(format!(
-            "cg-auth-{}-{}",
-            config.epoch,
-            std::process::id()
-        ));
-        bundle_names = extract_stored_zip(&config.mission_bytes, &dir)?;
-        vfs.replace_loose(dir);
+        let bundle_files = parse_stored_zip(&config.mission_bytes)?;
+        bundle_names = bundle_files.iter().map(|(name, _)| name.clone()).collect();
+        vfs.mount_memory_files_override(bundle_files);
     }
     let stem = resolve_stem(&config.mission_ref, &bundle_names).or_else(|_| {
         config

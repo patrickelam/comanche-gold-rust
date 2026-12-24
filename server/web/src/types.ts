@@ -189,6 +189,61 @@ export interface RosterEntry {
   mission_sync_error?: string;
 }
 
+/** Latest authoritative player-helicopter position sample. `x`, `z`, and
+ *  `alt` are the oracle's wrapping low-dword fixed-point object-position
+ *  lanes (`cell = pos >> 19`); `yaw` is the u32 full-circle angle. */
+export interface LobbyPlayerPosition {
+  slot: number;
+  x: number;
+  z: number;
+  alt: number;
+  yaw: number;
+  /** Oracle velocity lanes — the moving-map velocity-vector strokes. */
+  vx?: number;
+  vz?: number;
+  /** Registered `.AI` object class — retail map glyph is `class + 1`. */
+  class?: number;
+  alive: boolean;
+}
+
+export interface LobbyKillFeedEntry {
+  tick: number;
+  /** Lobby seat slot when the victim is a player lane; null/absent for AI
+   *  objects. */
+  victim_player?: number | null;
+  /** Lobby seat slot when the attacker is a player lane; null/absent for
+   *  AI objects and suicide/self damage. */
+  attacker_player?: number | null;
+  /** Mission type-table index of the victim at destruction — resolves to
+   *  a display name through the mission document's `.AI` type list. */
+  victim_type_index: number;
+  /** Victim instance flags at fatal damage (team/priority scanner bits). */
+  victim_flags: number;
+  /** Attacker resolved to a registered wingman object — display as
+   *  "Griffin 2-7" rather than a generic AI label. */
+  attacker_wingman?: boolean;
+  /** Victim is a registered wingman object. */
+  victim_wingman?: boolean;
+}
+
+export interface LobbyEntityPosition {
+  /** Oracle object-table slot — the merge key for delta updates. */
+  id: number;
+  x: number;
+  z: number;
+  alt: number;
+  yaw: number;
+  /** Oracle velocity lanes — the moving-map velocity-vector strokes. */
+  vx?: number;
+  vz?: number;
+  /** Registered `.AI` object class — retail map glyph is `class + 1`. */
+  class?: number;
+  kind: string;
+  /** `blue` friendly / `red` enemy / `neutral`. */
+  team: string;
+  alive: boolean;
+}
+
 export interface LobbyState {
   lobby_id: number;
   name: string;
@@ -201,6 +256,15 @@ export interface LobbyState {
   mission_sha256?: string;
   mission_size?: number;
   roster: RosterEntry[];
+  /** Latest live player positions while the epoch is running; empty or
+   *  absent before the first sample and after the epoch resets. */
+  positions?: LobbyPlayerPosition[];
+  /** Latest live non-player entity states (aircraft, vehicles, ordnance)
+   *  while the epoch is running; merged from the server's delta stream. */
+  entities?: LobbyEntityPosition[];
+  /** Rolling kill feed while the epoch is running; newest entries last,
+   *  capped server-side. Cleared when the epoch resets. */
+  kill_feed?: LobbyKillFeedEntry[];
   /** Server→client frames dropped at a saturated per-player queue —
    *  the slow-client backpressure signal. */
   outbound_drops?: number;

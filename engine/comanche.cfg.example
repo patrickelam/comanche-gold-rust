@@ -124,9 +124,9 @@ enhanced_rockets = false
 # ballistic arc to clear the terrain between shooter and target. Unguided
 # rounds are otherwise unchanged.
 advanced_cannon = false
-# Independent render-distance preset levels, 0-6:
+# Independent render-distance preset levels, 0-8:
 #   0 = stock/OFF, 1 = 1.25x, 2 = 1.5x, 3 = 2x,
-#   4 = 3x, 5 = 4x, 6 = 5x view range
+#   4 = 3x, 5 = 4x, 6 = 5x, 7 = 7.5x, 8 = 10x view range
 # terrain_distance stretches terrain mip transitions outward.
 # object_distance pushes object LOD transitions and visual culling outward.
 # Presentation only - never simulation, AI visibility, collision, RNG, or
@@ -140,11 +140,19 @@ object_distance = 0
 # Experimental hardware world renderer. CPU rendering remains the default
 # and the canonical renderer for replay/headless validation.
 gpu_renderer = false
-# Optional 4x MSAA for the experimental hardware world renderer.
-gpu_anti_aliasing = false
+# MSAA mode for the experimental hardware world renderer: off, 2x, or 4x.
+# Unsupported sample counts fall back to the nearest mode the display
+# adapter and surface format support.
+gpu_msaa = off
+# FXAA post-processing for the hardware world image. This is independent of
+# MSAA and does not filter cockpit, HUD, or menu overlays.
+gpu_fxaa = false
+# Legacy pre-split MSAA key. Existing true values migrate to gpu_msaa = 4x
+# when the explicit key is absent.
+#gpu_anti_aliasing = false
 
 [gamepad]
-# XInput/DirectInput gamepad settings. Every mapping is optional; deleting a
+# Gamepad, joystick, and HOTAS settings. Every mapping is optional; deleting a
 # key restores the compiled default shown here.
 #
 # Axis names: left_x, left_y, right_x, right_y, left_trigger, right_trigger,
@@ -153,6 +161,18 @@ gpu_anti_aliasing = false
 # dpad_right, left_trigger, right_trigger. Separate multiple buttons with
 # commas; use `none` to disable a binding. Keyboard input wins any flight
 # axis whenever nonzero.
+#
+# Joystick/HOTAS support has two layers. `device` selects the connected
+# device by the probe id, a case-insensitive name substring, or the 32-digit
+# UUID without hyphens. `sdl_mappings` accepts SDL GameControllerDB-style
+# lines separated by `||`; use `comanche gamepad-probe` to discover the
+# physical aN/bN indexes and the platform/UUID prefix for the line. Standard
+# gamepads normally need neither key.
+# device = none
+# Multiple mappings for one device family are joined with `||` on the same
+# value. The probe prints the UUID/name prefix and platform token to copy.
+# Restart after changing either key. Mapping names cannot contain commas or #.
+# sdl_mappings = <uuid>,Device Name,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,
 enabled = true
 # Oracle joystick deadzone ratio: 6.25 percent. Fractional values are
 # accepted. Applies to all stick axes.

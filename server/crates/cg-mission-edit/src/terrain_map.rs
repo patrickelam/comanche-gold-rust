@@ -344,11 +344,20 @@ pub fn cell_from_script(script: i32, map_size: usize) -> i32 {
 
 /// Encode RGB8 pixels as a PNG byte stream (zlib-compressed IDAT).
 pub fn encode_png_rgb(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
-    let row_len = width * 3;
+    encode_png(width, height, 3, 2, rgb)
+}
+
+/// Encode RGBA8 pixels as a PNG byte stream (zlib-compressed IDAT).
+pub fn encode_png_rgba(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    encode_png(width, height, 4, 6, rgba)
+}
+
+fn encode_png(width: usize, height: usize, channels: usize, color_type: u8, pixels: &[u8]) -> Vec<u8> {
+    let row_len = width * channels;
     let mut scanlines = Vec::with_capacity((row_len + 1) * height);
     for y in 0..height {
         scanlines.push(0u8);
-        scanlines.extend_from_slice(&rgb[y * row_len..(y + 1) * row_len]);
+        scanlines.extend_from_slice(&pixels[y * row_len..(y + 1) * row_len]);
     }
     let mut zlib_data = Vec::new();
     {
@@ -361,7 +370,7 @@ pub fn encode_png_rgb(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(width as u32).to_be_bytes());
     ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
     push_chunk(&mut png, b"IHDR", &ihdr);
     push_chunk(&mut png, b"IDAT", &zlib_data);
     push_chunk(&mut png, b"IEND", &[]);

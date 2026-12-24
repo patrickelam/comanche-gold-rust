@@ -123,6 +123,15 @@ pub mod ty {
     pub const LOADOUT: u8 = 30;
     /// C→S JSON `{name}` display-name edit in the waiting lobby.
     pub const RENAME: u8 = 31;
+    /// S→C JSON `{scheme,password_salt,nonce,join_sha256}` - password-proof
+    /// challenge for protected lobbies.
+    pub const JOIN_CHALLENGE: u8 = 33;
+    /// C→S JSON `{response}` - nonce-bound password proof.
+    pub const JOIN_AUTH: u8 = 34;
+    /// C→S empty - the sender unwound from the mission to its menu/lobby
+    /// shell. When every seated player has exited, the server resets the
+    /// running lobby to waiting rather than simulating an empty world.
+    pub const MISSION_EXIT: u8 = 35;
     pub const CLOSE: u8 = 127;
     /// C→S over UDP only - `u32 lobby_id | u8 slot | u64 token`, the
     /// first datagram binding this address to the joined slot.

@@ -73,6 +73,21 @@ jobs:
         working-directory: server
         run: cargo about generate --workspace --locked --fail about.hbs -o /tmp/server-third-party-notices.html
 
+      # RustSec advisory scan for both Cargo.lock files. Pin the audit tool
+      # so CI behavior does not change underneath a reproducible workspace.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.2
+
+      - name: Audit engine Rust dependencies
+        working-directory: engine
+        run: cargo audit
+
+      - name: Audit server Rust dependencies
+        working-directory: server
+        run: cargo audit
+
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:

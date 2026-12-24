@@ -26,12 +26,17 @@ export interface MapUnitT {
   kind: string;
   color: string;
   outline: string;
-  /** Retail editor bitmap URL (`/api/icons/{stem}`) — drawn in place
-   *  of the procedural glyph once loaded. */
+  /** Retail editor bitmap URL (`/api/icons/{stem}`) or moving-map font
+   *  glyph URL (`/api/map-glyphs/{code}`) — drawn in place of the
+   *  procedural glyph once loaded. */
   icon?: string;
-  /** Team badge color (Enemy/Red, Friendly/Blue, Neutral) — drawn as a
-   *  small corner pip so faction is readable at a glance. */
-  teamColor?: string;
+  /** The icon is a white-on-transparent font-glyph mask — tinted with
+   *  the unit's pen color at draw time (retail moving-map rendering). */
+  maskIcon?: boolean;
+  /** Oracle velocity lanes — live entities draw the retail moving-map
+   *  velocity-vector stroke when nonzero. */
+  vx?: number;
+  vz?: number;
 }
 
 export interface MapPolyT {
@@ -96,9 +101,39 @@ const DIRECTIONAL = new Set(["player", "aircraft", "vehicle"]);
  *  Entries start loading on first request; the onload callback bumps
  *  `iconVersion` so the canvas repaints when art arrives. */
 const iconCache = new Map<string, HTMLImageElement | "loading" | "error">();
-/** Icon footprint on screen — retail draws these at a fixed glyph size
- *  regardless of map zoom. */
-const ICON_PX = 26;
+/** Tinted variants of white-on-transparent font-glyph masks, keyed
+ *  `url|color` — `source-in` repaints the mask in the pen color while
+ *  preserving alpha, matching the oracle's one-bit glyph + pen model. */
+const tintedIconCache = new Map<string, HTMLCanvasElement>();
+const tintedIconFor = (url: string, color: string, base: HTMLImageElement): HTMLCanvasElement => {
+  const key = `${url}|${color}`;
+  const cached = tintedIconCache.get(key);
+  if (cached) return cached;
+  const tinted = document.createElement("canvas");
+  tinted.width = base.width;
+  tinted.height = base.height;
+  const tintContext = tinted.getContext("2d");
+  if (tintContext) {
+    tintContext.drawImage(base, 0, 0);
+    tintContext.globalCompositeOperation = "source-in";
+    tintContext.fillStyle = color;
+    tintContext.fillRect(0, 0, tinted.width, tinted.height);
+  }
+  tintedIconCache.set(key, tinted);
+  return tinted;
+};
+/** Icon footprint scaling — glyphs are world-anchored so they grow as
+ *  you zoom in and shrink as you zoom out, but clamped to a screen-px
+ *  band so they never vanish at full-map zoom or swamp the tactical
+ *  view when zoomed deep. `ICON_WORLD` is the nominal world-cell
+ *  footprint: at zoom 1 (1 px/cell) an icon is that many screen px. */
+const ICON_WORLD = 24;
+const MIN_ICON_PX = 10;
+const MAX_ICON_PX = 24;
+/** Clamped icon footprint in world units for the current zoom — the
+ *  value all glyph drawing is sized from. */
+const iconFootprintWorld = (zoom: number) =>
+  Math.min(MAX_ICON_PX, Math.max(MIN_ICON_PX, ICON_WORLD * zoom)) / zoom;
 
 export default function TacticalMapCanvas(props: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -116,7 +151,7 @@ export default function TacticalMapCanvas(props: Props) {
   const [marquee, setMarquee] = useState<{ startX: number; startY: number; endX: number; endY: number } | null>(null);
   const cycleRef = useRef<{ clickX: number; clickY: number; unitIds: number[]; cycleIndex: number } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const [canvasSize, setCanvasSize] = useState({ width: 600, height: 400 });
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [iconVersion, setIconVersion] = useState(0);
 
   /** Retail icon bitmap for a unit, or null while loading / on 404. */
@@ -162,16 +197,34 @@ export default function TacticalMapCanvas(props: Props) {
     return () => resizeObserver.disconnect();
   }, []);
 
-  // Default view on first render / resize: ~DEFAULT_FIT_TILES terrain
-  // squares across the smaller dimension, centered on the world. The
-  // `focus` effect below overrides this when content bounds exist.
+  // Default view on first real measurement: ~DEFAULT_FIT_TILES terrain
+  // squares across the smaller dimension, centered on the world. Later
+  // resizes — the kill feed or roster panels changing the container —
+  // preserve the map point at screen center instead of resetting zoom;
+  // only the first measure and explicit `focus` changes re-fit.
+  const prevCanvasSize = useRef<{ width: number; height: number } | null>(null);
   useEffect(() => {
-    const span = DEFAULT_FIT_TILES * MAP_SIZE;
-    const zoom = Math.min(canvasSize.width, canvasSize.height) / span;
-    setViewport({
-      offsetX: canvasSize.width / 2 - (WORLD / 2) * zoom,
-      offsetY: canvasSize.height / 2 - (WORLD / 2) * zoom,
-      zoom,
+    if (canvasSize.width === 0 || canvasSize.height === 0) return;
+    const previous = prevCanvasSize.current;
+    prevCanvasSize.current = { width: canvasSize.width, height: canvasSize.height };
+    if (previous === null) {
+      const span = DEFAULT_FIT_TILES * MAP_SIZE;
+      const zoom = Math.min(canvasSize.width, canvasSize.height) / span;
+      setViewport({
+        offsetX: canvasSize.width / 2 - (WORLD / 2) * zoom,
+        offsetY: canvasSize.height / 2 - (WORLD / 2) * zoom,
+        zoom,
+      });
+      return;
+    }
+    setViewport((current) => {
+      const mapX = (previous.width / 2 - current.offsetX) / current.zoom;
+      const mapY = (previous.height / 2 - current.offsetY) / current.zoom;
+      return {
+        offsetX: canvasSize.width / 2 - mapX * current.zoom,
+        offsetY: canvasSize.height / 2 - mapY * current.zoom,
+        zoom: current.zoom,
+      };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasSize.width, canvasSize.height]);
@@ -231,30 +284,46 @@ export default function TacticalMapCanvas(props: Props) {
     unitY: number,
     glyphRadius: number,
   ) => {
-      // Team pip — screen-fixed badge at the glyph's upper-right so
-      // faction reads at any zoom, above both icons and glyphs.
-      const drawTeamPip = () => {
-        if (!unit.teamColor) return;
-        const pipOffset = ICON_PX * 0.42 / viewport.zoom;
-        const pipX = unitX + pipOffset;
-        const pipY = unitY - pipOffset;
-        const pipRadius = 3.2 / viewport.zoom;
+      // Moving-map velocity-vector stroke. The oracle projects velocity
+      // through the world position scale, but that proportion is invisible
+      // at the strategic zooms this map serves — so the stroke is
+      // screen-fixed instead: direction from the velocity lanes (the map
+      // is north-up, no heading rotation), length proportional to speed
+      // and clamped to a readable band. Pen is the oracle's dim gray.
+      const velocityX = unit.vx ?? 0;
+      const velocityZ = unit.vz ?? 0;
+      const speed = Math.hypot(velocityX, velocityZ);
+      if (speed > 0) {
+        const lengthWorld = Math.min(32, Math.max(4, speed / 256)) / viewport.zoom;
+        const velocityScale = lengthWorld / speed;
         context.beginPath();
-        context.arc(pipX, pipY, pipRadius, 0, Math.PI * 2);
-        context.fillStyle = unit.teamColor;
-        context.fill();
-        context.strokeStyle = "#0a0a0a";
-        context.lineWidth = 1 / viewport.zoom;
+        context.moveTo(unitX, unitY);
+        context.lineTo(unitX + velocityX * velocityScale, unitY + velocityZ * velocityScale);
+        context.strokeStyle = "#a1a1a1";
+        context.lineWidth = 1.5 / viewport.zoom;
         context.stroke();
-      };
-      // Retail editor bitmap when one is mapped and loaded — fixed
-      // screen footprint like the retail map, aspect preserved.
+      }
+      // Bitmap icon when one is mapped and loaded — world-anchored
+      // footprint clamped to the screen-px band, aspect preserved.
+      // Font-glyph masks (`maskIcon`) are white-on-transparent and tinted
+      // with the unit's team pen color — the oracle's one-bit glyph +
+      // pen model.
       const loadedIcon = unit.icon ? iconFor(unit.icon) : null;
       if (unit.icon) ensureIcon(unit.icon);
+      const footprintWorld = iconFootprintWorld(viewport.zoom);
       if (loadedIcon) {
-        const iconWidth = ICON_PX / viewport.zoom;
-        const iconHeight = (iconWidth * loadedIcon.height) / loadedIcon.width;
-        context.drawImage(loadedIcon, unitX - iconWidth / 2, unitY - iconHeight / 2, iconWidth, iconHeight);
+        const iconImage = unit.maskIcon ? tintedIconFor(unit.icon!, unit.color, loadedIcon) : loadedIcon;
+        // Fit the footprint by the larger dimension — font glyphs are
+        // tight-cropped and mostly taller than wide, so a pure width fit
+        // would blow them up far past the bitmap resolution.
+        const fit = footprintWorld / Math.max(iconImage.width, iconImage.height);
+        const iconWidth = iconImage.width * fit;
+        const iconHeight = iconImage.height * fit;
+        // Font glyphs are one-bit pixel art — nearest-neighbor keeps them
+        // crisp at the upscaled screen footprint.
+        context.imageSmoothingEnabled = !unit.maskIcon;
+        context.drawImage(iconImage, unitX - iconWidth / 2, unitY - iconHeight / 2, iconWidth, iconHeight);
+        context.imageSmoothingEnabled = true;
         if (selected) {
           context.beginPath();
           context.ellipse(unitX, unitY, iconWidth / 2 + 2 / viewport.zoom, iconHeight / 2 + 2 / viewport.zoom, 0, 0, Math.PI * 2);
@@ -262,81 +331,88 @@ export default function TacticalMapCanvas(props: Props) {
           context.lineWidth = 2 / viewport.zoom;
           context.stroke();
         }
-        drawTeamPip();
         return;
       }
-      // Heading tick for directional categories. Oracle yaw 0 points
-      // north and the nose vector is (−sin yaw, −cos yaw) in world
+      // Procedural fallback glyphs scale on the same world-anchored
+      // clamped curve as the bitmap icons — `glyphRadius` is the radius
+      // at the minimum clamp (where footprintWorld·zoom = MIN_ICON_PX),
+      // so this reduces to the old screen-fixed size at full-map zoom
+      // and grows with zoom exactly like the bitmaps.
+      const radius = (glyphRadius * footprintWorld) / MIN_ICON_PX;
+      const lineWidth = (selected ? 2 : 1) / viewport.zoom;
+      // Directional categories draw rotated to face their heading (the
+      // shape itself carries direction — no separate tick). Oracle yaw 0
+      // points north and the nose vector is (−sin yaw, −cos yaw) in world
       // (x, z); map space is cx = +x right, cy = +z down (same fix as
       // cg-mission-edit terrain_map.rs). Canvas rotate() is
       // clockwise-positive on a y-down surface, so the angle is negated —
       // rotate(+heading) mirrored every heading left↔right.
+      context.save();
+      context.translate(unitX, unitY);
       if (DIRECTIONAL.has(unit.kind)) {
-        const heading = yawToRadians(unit.yaw);
-        context.save();
-        context.translate(unitX, unitY);
-        context.rotate(-heading);
-        context.beginPath();
-        context.moveTo(0, -glyphRadius - 3);
-        context.lineTo(0, -glyphRadius - 0.5);
-        context.strokeStyle = unit.outline;
-        context.lineWidth = 1.5 / viewport.zoom;
-        context.stroke();
-        context.restore();
+        context.rotate(-yawToRadians(unit.yaw));
       }
       context.beginPath();
       switch (unit.kind) {
-        case "player": {
-          // Helicopter: diamond body + rotor cross.
-          context.moveTo(unitX, unitY - glyphRadius);
-          context.lineTo(unitX + glyphRadius, unitY);
-          context.lineTo(unitX, unitY + glyphRadius);
-          context.lineTo(unitX - glyphRadius, unitY);
+        case "player":
+          // Helicopter: diamond body.
+          context.moveTo(0, -radius);
+          context.lineTo(radius, 0);
+          context.lineTo(0, radius);
+          context.lineTo(-radius, 0);
           context.closePath();
-          context.fillStyle = unit.color;
-          context.fill();
-          context.strokeStyle = selected ? "#ffffff" : unit.outline;
-          context.lineWidth = (selected ? 2 : 1) / viewport.zoom;
-          context.stroke();
-          context.beginPath();
-          context.moveTo(unitX - glyphRadius * 1.4, unitY);
-          context.lineTo(unitX + glyphRadius * 1.4, unitY);
-          context.moveTo(unitX, unitY - glyphRadius * 1.4);
-          context.lineTo(unitX, unitY + glyphRadius * 1.4);
-          context.strokeStyle = unit.outline;
-          context.lineWidth = 1 / viewport.zoom;
-          context.stroke();
-          return;
-        }
+          break;
         case "aircraft":
-          context.moveTo(unitX, unitY - glyphRadius);
-          context.lineTo(unitX + glyphRadius, unitY + glyphRadius);
-          context.lineTo(unitX, unitY + glyphRadius * 0.4);
-          context.lineTo(unitX - glyphRadius, unitY + glyphRadius);
+          // Arrowhead pointing north — rotated into the heading above.
+          context.moveTo(0, -radius);
+          context.lineTo(radius, radius);
+          context.lineTo(0, radius * 0.4);
+          context.lineTo(-radius, radius);
           context.closePath();
           break;
         case "vehicle":
-          context.rect(unitX - glyphRadius, unitY - glyphRadius * 0.7, glyphRadius * 2, glyphRadius * 1.4);
+          context.rect(-radius, -radius * 0.7, radius * 2, radius * 1.4);
           break;
         case "structure":
-          context.rect(unitX - glyphRadius, unitY - glyphRadius * 0.85, glyphRadius * 1.7, glyphRadius * 1.7);
+          context.rect(-radius, -radius * 0.85, radius * 1.7, radius * 1.7);
           break;
         case "ordnance":
-          context.arc(unitX, unitY, glyphRadius * 0.55, 0, Math.PI * 2);
+          context.arc(0, 0, radius * 0.55, 0, Math.PI * 2);
           break;
         default:
-          context.arc(unitX, unitY, glyphRadius * 0.75, 0, Math.PI * 2);
+          context.arc(0, 0, radius * 0.75, 0, Math.PI * 2);
       }
       context.fillStyle = unit.color;
       context.fill();
       context.strokeStyle = selected ? "#ffffff" : unit.outline;
-      context.lineWidth = (selected ? 2 : 1) / viewport.zoom;
+      context.lineWidth = lineWidth;
       context.stroke();
+      if (unit.kind === "player") {
+        // Rotor cross — the longitudinal blade extends further forward
+        // so the heading reads on the rotated glyph.
+        context.beginPath();
+        context.moveTo(-radius * 1.4, 0);
+        context.lineTo(radius * 1.4, 0);
+        context.moveTo(0, radius * 1.1);
+        context.lineTo(0, -radius * 1.7);
+        context.strokeStyle = unit.outline;
+        context.lineWidth = 1 / viewport.zoom;
+        context.stroke();
+      }
+      if (unit.kind === "vehicle") {
+        // Barrel line toward the nose so facing reads on the rectangle.
+        context.beginPath();
+        context.moveTo(0, -radius * 0.2);
+        context.lineTo(0, -radius * 1.3);
+        context.strokeStyle = unit.outline;
+        context.lineWidth = 1.5 / viewport.zoom;
+        context.stroke();
+      }
       if (unit.kind === "structure") {
         context.fillStyle = unit.outline;
-        context.fillRect(unitX - 1 / viewport.zoom, unitY - 1 / viewport.zoom, 2 / viewport.zoom, 2 / viewport.zoom);
+        context.fillRect(-1 / viewport.zoom, -1 / viewport.zoom, 2 / viewport.zoom, 2 / viewport.zoom);
       }
-      drawTeamPip();
+      context.restore();
   };
 
   const draw = useCallback(() => {

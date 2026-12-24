@@ -19,6 +19,10 @@ pub struct ServerConfig {
     pub game_bind: SocketAddr,
     /// Optional override for the compiled web bundle directory.
     pub web_dir: Option<PathBuf>,
+    /// Mark session cookies `Secure` for deployments terminated by HTTPS.
+    /// This is deliberately a serve-mode CLI flag: local plaintext development
+    /// must keep the default, while production operators opt in explicitly.
+    pub secure_cookies: bool,
 }
 
 impl Default for ServerConfig {
@@ -29,6 +33,7 @@ impl Default for ServerConfig {
             admin_bind: "127.0.0.1:8080".parse().unwrap(),
             game_bind: "0.0.0.0:7777".parse().unwrap(),
             web_dir: None,
+            secure_cookies: false,
         }
     }
 }
@@ -143,11 +148,14 @@ impl ServerData {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(data_dir)?;
+        crate::security::create_private_dir_all(data_dir)?;
         let path = Self::path(data_dir);
         let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(&tmp_path, &path)?;
+        crate::security::write_private_atomic(
+            &path,
+            &tmp_path,
+            &serde_json::to_vec_pretty(self).unwrap_or_default(),
+        )?;
         Ok(())
     }
 }

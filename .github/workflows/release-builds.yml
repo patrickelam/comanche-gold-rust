@@ -71,9 +71,11 @@ jobs:
           echo "tag=v${version}" >> "$GITHUB_OUTPUT"
           echo "server_image=ghcr.io/${image_repository,,}" >> "$GITHUB_OUTPUT"
 
+  # The client build lives in client-build.yml so the macOS leg can run as a
+  # separate job: a stalled macos-latest runner must not hold the release
+  # hostage. publish-macos attaches the macOS archive once it is built.
   client:
     name: ${{ matrix.platform }} client
-    runs-on: ${{ matrix.os }}
     needs: version
     permissions:
       contents: read
@@ -89,10 +91,6 @@ jobs:
             platform: linux-x64
             binary: comanche
             binary_path: build/target/release/comanche
-          - os: macos-latest
-            platform: macos-aarch64
-            binary: comanche
-            binary_path: build/target/release/comanche
           # Windows 7 support uses Rust's Tier 3 win7 target, whose standard
           # library is not distributed through rustup. A dated nightly is
           # pinned here because build-std remains an unstable cargo feature.
@@ -101,143 +99,27 @@ jobs:
             binary: comanche.exe
             binary_path: build/target/x86_64-win7-windows-msvc/release/comanche.exe
             win7_toolchain: nightly-2026-12-15
-    steps:
-      - uses: actions/checkout@v7
+    uses: ./.github/workflows/client-build.yml
+    with:
+      os: ${{ matrix.os }}
+      platform: ${{ matrix.platform }}
+      binary: ${{ matrix.binary }}
+      binary_path: ${{ matrix.binary_path }}
+      win7_toolchain: ${{ matrix.win7_toolchain || '' }}
+      version: ${{ needs.version.outputs.version }}
 
-      # No explicit toolchain install: rustup is preinstalled on the runner
-      # and auto-installs the version pinned in rust-toolchain.toml. This
-      # step forces that resolution up front and proves which compiler ran.
-      - name: Verify pinned Rust toolchain
-        run: rustc --version --verbose
-
-      - name: Install Windows 7 Rust toolchain
-        if: matrix.platform == 'windows-7-x64'
-        run: rustup toolchain install ${{ matrix.win7_toolchain }} --profile minimal --component rust-src,llvm-tools
-
-      - name: Install native dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: engine-release
-          workspaces: engine -> ../build/target
-
-      - name: Build comanche client
-        if: matrix.platform != 'windows-7-x64'
-        working-directory: engine
-        run: cargo build --release --locked --bin comanche
-
-      - name: Build Windows 7 comanche client
-        if: matrix.platform == 'windows-7-x64'
-        working-directory: engine
-        run: cargo +${{ matrix.win7_toolchain }} build --release --locked --bin comanche --target x86_64-win7-windows-msvc -Z build-std
-
-      # The Windows 7 target only fixes the standard library's compatibility
-      # behavior; dependencies can still import newer operating-system APIs
-      # directly. Treat this as a conservative release gate. It intentionally
-      # rejects those names anywhere in the import dump, including delay-load
-      # tables, until a concrete need for a guarded delay-load exists.
-      - name: Verify Windows 7 import compatibility
-        if: matrix.platform == 'windows-7-x64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sysroot=$(cygpath -u "$(rustc +${{ matrix.win7_toolchain }} --print sysroot)")
-          readobj="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-readobj.exe"
-          imports=$("$readobj" --coff-imports "${{ matrix.binary_path }}")
-          printf '%s\n' "$imports"
-          forbidden_functions=(
-            CreateFile2
-            GetSystemTimePreciseAsFileTime
-            GetTempPath2W
-            GetThreadDescription
-            IsWow64Process2
-            ProcessPrng
-            SetThreadDescription
-            WaitOnAddress
-            WakeByAddressAll
-            WakeByAddressSingle
-          )
-          for function in "${forbidden_functions[@]}"; do
-            if grep -q "Symbol: ${function} (" <<<"$imports"; then
-              echo "error: Windows 7 artifact imports post-Windows-7 API ${function}" >&2
-              exit 1
-            fi
-          done
-          if grep -Eiq 'Name: (API-MS-WIN-CRT-|API-MS-WIN-CORE-SYNCH-L1-2-0|BCRYPTPRIMITIVES|UCRTBASE|VCRUNTIME|MSVCP)' <<<"$imports"; then
-            echo "error: Windows 7 artifact depends on a runtime or system DLL unavailable in Windows 7" >&2
-            exit 1
-          fi
-
-      # cargo-about audits the engine workspace license accept list as it
-      # generates, so packaging fails rather than shipping unlicensed or
-      # copyleft dependencies. The notices always reflect the exact lockfile
-      # being packaged — nothing to maintain by hand.
-      - name: Install cargo-about
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-
-      - name: Generate third-party notices
-        working-directory: engine
-        run: cargo about generate --workspace --locked --fail about.hbs -o ../THIRD_PARTY_NOTICES.html
-
-      - name: Stage artifact contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist/comanche-gold/docs
-          cp "${{ matrix.binary_path }}" dist/comanche-gold/
-          cp LICENSE README.md THIRD_PARTY_NOTICES.html dist/comanche-gold/
-          cp engine/comanche.cfg.example dist/comanche-gold/
-          cp docs/cli.md docs/controls.md docs/mission-manifest.md docs/recording-replay-integration.md dist/comanche-gold/docs/
-          printf '%s\n' '${{ needs.version.outputs.version }}' > dist/comanche-gold/VERSION
-          files=(
-            "${{ matrix.binary }}"
-            LICENSE
-            README.md
-            THIRD_PARTY_NOTICES.html
-            VERSION
-            comanche.cfg.example
-            docs/cli.md
-            docs/controls.md
-            docs/mission-manifest.md
-            docs/recording-replay-integration.md
-          )
-          (
-            cd dist/comanche-gold
-            if [ "${{ runner.os }}" = "macOS" ]; then
-              shasum -a 256 "${files[@]}" > SHA256SUMS
-            else
-              sha256sum "${files[@]}" > SHA256SUMS
-            fi
-          )
-
-      - name: Package archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = "dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.zip"
-          Compress-Archive -Path dist/comanche-gold -DestinationPath $archive -Force
-
-      - name: Package archive (Linux/macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.tar.gz"
-          tar -czf "$archive" -C dist comanche-gold
-
-      - name: Upload client package
-        uses: actions/upload-artifact@v7
-        with:
-          name: client-${{ matrix.platform }}
-          path: dist/comanche-gold-${{ needs.version.outputs.version }}-${{ matrix.platform }}.*
-          if-no-files-found: error
+  client-macos:
+    name: macos-aarch64 client
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client-build.yml
+    with:
+      os: macos-latest
+      platform: macos-aarch64
+      binary: comanche
+      binary_path: build/target/release/comanche
+      version: ${{ needs.version.outputs.version }}
 
   server-image:
     name: Publish server image
@@ -288,7 +170,9 @@ jobs:
       - name: Download client packages
         uses: actions/download-artifact@v8
         with:
-          pattern: client-*
+          # client-macos-* is excluded on purpose: the macOS package is
+          # attached by publish-macos after this release exists.
+          pattern: client-[!m]*
           path: release-assets
           merge-multiple: true
 
@@ -346,3 +230,29 @@ jobs:
           make_latest: true
           fail_on_unmatched_files: true
           files: release-assets/*
+
+  # Attaches the macOS package to the release created by publish. Needs both
+  # the macOS build and the release itself, so a stalled macos-latest runner
+  # delays only this asset — never the release, server image, or other
+  # client packages. If the macOS build fails this job is skipped.
+  publish-macos:
+    name: Publish macOS package
+    runs-on: ubuntu-24.04
+    needs: [version, client-macos, publish]
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS package
+        uses: actions/download-artifact@v8
+        with:
+          pattern: client-macos-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attach macOS package to release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: release-assets/*
+          fail_on_unmatched_files: true

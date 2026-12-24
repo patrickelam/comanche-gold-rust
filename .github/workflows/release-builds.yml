@@ -176,8 +176,9 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      # Optional hand-written highlights: commit release-notes/<tag>.md (the
-      # exact tag this run will allocate, e.g. release-notes/v2026.12.2.md)
+      # Optional hand-written highlights: commit docs/release-notes/<tag>.md
+      # (the exact tag this run will allocate, e.g.
+      # docs/release-notes/v2026.12.2.md)
       # and its contents head the release body. The client-package and server
       # sections below are always appended, and generate_release_notes adds
       # GitHub's commit/PR summary on top. Without a matching file the release
@@ -191,7 +192,7 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          notes_file="release-notes/${TAG}.md"
+          notes_file="docs/release-notes/${TAG}.md"
           {
             if [ -f "$notes_file" ]; then
               cat "$notes_file"

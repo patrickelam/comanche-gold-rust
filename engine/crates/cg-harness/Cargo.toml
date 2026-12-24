@@ -9,4 +9,4 @@ cg-asset = { path = "../cg-asset" }
 cg-core = { path = "../cg-core" }
 cg-render = { path = "../cg-render" }
 flate2 = "=1.1.2"
-serde_json = "=1.0.117"
+serde_json = "=1.0.157"

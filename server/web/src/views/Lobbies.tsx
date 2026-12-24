@@ -2,7 +2,7 @@
 // picker (retail + custom, 1–10 players incl. solo-on-server, join
 // password, modifiers), live detail panel fed by /ws/lobbies.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, openLobbyWs } from "../api";
 import type { CatalogMission, CatalogUnit, GameplayTuning, LobbyDefaults, LobbyEntityPosition, LobbyKillFeedEntry, LobbyPlayerPosition, LobbyState, MissionDocument, MissionInfo, TuningGroup } from "../types";
 import {
@@ -239,6 +239,9 @@ export default function Lobbies({ retail, custom, onError }: Props) {
   const [showCreate, setShowCreate] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  // Synchronous in-flight guard: `creating` state only disables the button
+  // after a re-render, so a fast double-click could otherwise POST twice.
+  const creatingRef = useRef(false);
   const [lobbyDefaults, setLobbyDefaults] = useState<LobbyDefaults | null>(null);
   const [useSavedTuning, setUseSavedTuning] = useState(true);
   const [createForm, setCreateForm] = useState(() => createFormState(null));
@@ -401,10 +404,12 @@ export default function Lobbies({ retail, custom, onError }: Props) {
       setCreateError("players: 1 ≤ min ≤ max ≤ 10");
       return;
     }
+    if (creatingRef.current) return;
+    creatingRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
-      await api.createLobby({
+      const created = await api.createLobby({
         name: createForm.name,
         mode: createForm.mode,
         min_players: createForm.min_players,
@@ -425,11 +430,13 @@ export default function Lobbies({ retail, custom, onError }: Props) {
         allow_enhanced_render_distance: createForm.allow_enhanced_render_distance,
       });
       setShowCreate(false);
+      setSelected(created.id);
       onError(""); // clear any stale global error
       refresh();
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : "create failed");
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };

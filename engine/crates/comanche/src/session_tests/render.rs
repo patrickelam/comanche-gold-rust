@@ -714,11 +714,11 @@ fn gpu_scene_extracts_visible_mission_polygon_objects_and_enhanced_distance() {
         "extracted object parts must carry polygon triangles"
     );
 
-    session.terrain_distance_level = 8;
+    session.terrain_distance_level = 9;
     let enhanced_scene = session.extract_gpu_scene();
     assert!(
-        (enhanced_scene.max_distance_cells / stock_scene.max_distance_cells - 10.0).abs() < 0.001,
-        "the top Terrain Distance level must extend the GPU terrain far range by 10x"
+        (enhanced_scene.max_distance_cells / stock_scene.max_distance_cells - 15.0).abs() < 0.001,
+        "the top Terrain Distance level must extend the GPU terrain far range by 15x"
     );
     assert!(
         enhanced_scene.terrain_detail_cutoff_cells > stock_scene.terrain_detail_cutoff_cells,

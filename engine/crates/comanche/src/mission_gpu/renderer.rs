@@ -16,6 +16,8 @@ pub(crate) struct GpuWorldRenderer {
     pub(crate) terrain_texture: Option<wgpu::Texture>,
     pub(crate) terrain_token: u64,
     pub(crate) terrain_coarse_shift: u32,
+    pub(crate) terrain_intermediate_shift: Option<u32>,
+    pub(crate) test_disable_intermediate_rejection: bool,
     pub(crate) terrain_max_height: f32,
     pub(crate) palette_texture: wgpu::Texture,
     pub(crate) object_atlas: ObjectTextureAtlas,
@@ -55,6 +57,42 @@ pub(crate) struct GpuWorldRenderer {
     pub(crate) object_scratch: GpuObjectScratch,
     pub(crate) object_opaque_bytes: Vec<u8>,
     pub(crate) object_translucent_bytes: Vec<u8>,
+}
+
+/// Padded intermediate maximum-height mip: each texel is the maximum height
+/// field over the corner lattice of its 2^shift x 2^shift cell footprint
+/// plus one lattice step in each axis, so the bilinear surface anywhere
+/// inside the footprint can never exceed it. The refinement loop skips
+/// level-0 height samples whose ray height is provably above this bound.
+/// Stored as (height << 8) so the shader decodes it through the same
+/// terrain_height conversion as level 0.
+pub(crate) fn padded_intermediate_mip(
+    level0: &[cg_render::TerrainCell],
+    size: usize,
+    shift: u32,
+) -> Vec<u32> {
+    let int_size = (size >> shift).max(1);
+    let footprint = 1usize << shift;
+    let mut padded = vec![0u32; int_size * int_size];
+    for z in 0..int_size {
+        for x in 0..int_size {
+            let base_x = x << shift;
+            let base_z = z << shift;
+            let mut max_height = 0u32;
+            for dz in 0..=footprint {
+                for dx in 0..=footprint {
+                    let lattice_x = (base_x + dx) & (size - 1);
+                    let lattice_z = (base_z + dz) & (size - 1);
+                    let height = level0[lattice_z * size + lattice_x].raw() >> 8;
+                    if height > max_height {
+                        max_height = height;
+                    }
+                }
+            }
+            padded[z * int_size + x] = max_height << 8;
+        }
+    }
+    padded
 }
 
 impl GpuWorldRenderer {
@@ -123,6 +161,22 @@ fn coarse_terrain_height(x: i32, z: i32) -> f32 {
     let coarse_size = level0_size / scale;
     let sx = level0_size + i32(u32(x) & u32(coarse_size - 1));
     let sz = i32(u32(z) & u32(coarse_size - 1));
+    let packed = textureLoad(terrain_tex, vec2<i32>(sx, sz), 0).r;
+    return terrain_height(packed);
+}
+
+// Padded maximum-height bound from the intermediate mip annex. Each texel
+// covers a 2^shift x 2^shift level-0 cell footprint plus one lattice step of
+// padding in each axis, so the bilinear surface inside the footprint can
+// never exceed it. Layout: x offset is level-0 side plus coarse annex side.
+fn intermediate_terrain_bound(x: i32, z: i32) -> f32 {
+    let dims = textureDimensions(terrain_tex);
+    let level0_size = i32(dims.y);
+    let scale = i32(uniforms.misc.y);
+    let coarse_size = level0_size / scale;
+    let int_size = level0_size >> u32(uniforms.detail.z);
+    let sx = level0_size + coarse_size + (x & (int_size - 1));
+    let sz = z & (int_size - 1);
     let packed = textureLoad(terrain_tex, vec2<i32>(sx, sz), 0).r;
     return terrain_height(packed);
 }
@@ -534,26 +588,56 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
                 refined = true;
                 hit_t = t_enter;
             } else {
+                // Conservative intermediate-mip rejection. A sample whose ray
+                // height exceeds the padded maximum height of its mip cell is
+                // a proven non-hit: the bilinear surface there can never
+                // reach the ray. Skipping its level-0 evaluation cannot
+                // change the output - the lattice positions, first-hit index,
+                // and bisection interval are identical because previous_t is
+                // still advanced for every skipped sample exactly as the
+                // unevaluated original did. The small epsilon covers f32
+                // rounding inside the bilinear mixes; it only ever reduces
+                // rejection, never correctness.
+                let int_shift = u32(uniforms.detail.z);
+                let rejection_enabled = uniforms.detail.w > 0.5;
+                var last_mx = 0;
+                var last_mz = 0;
+                var last_bound = 0.0;
+                var have_bound = false;
                 for (var step = 1; step <= 24; step = step + 1) {
                     let sample_t = t_enter + (t_exit - t_enter) * f32(step) / 24.0;
                     let pos = camera + direction * sample_t;
-                    let sample_height = terrain_bilinear_height(pos.xy);
-                    if pos.z <= sample_height {
-                        var low = previous_t;
-                        var high = sample_t;
-                        for (var iteration = 0; iteration < 6; iteration = iteration + 1) {
-                            let middle = (low + high) * 0.5;
-                            let middle_pos = camera + direction * middle;
-                            let middle_height = terrain_bilinear_height(middle_pos.xy);
-                            if middle_pos.z <= middle_height {
-                                high = middle;
-                            } else {
-                                low = middle;
-                            }
+                    var evaluate = true;
+                    if rejection_enabled {
+                        let mip_x = i32(floor(pos.x)) >> int_shift;
+                        let mip_z = i32(floor(pos.y)) >> int_shift;
+                        if !have_bound || mip_x != last_mx || mip_z != last_mz {
+                            last_bound = intermediate_terrain_bound(mip_x, mip_z);
+                            last_mx = mip_x;
+                            last_mz = mip_z;
+                            have_bound = true;
                         }
-                        hit_t = high;
-                        refined = true;
-                        break;
+                        evaluate = pos.z <= last_bound + 0.001;
+                    }
+                    if evaluate {
+                        let sample_height = terrain_bilinear_height(pos.xy);
+                        if pos.z <= sample_height {
+                            var low = previous_t;
+                            var high = sample_t;
+                            for (var iteration = 0; iteration < 6; iteration = iteration + 1) {
+                                let middle = (low + high) * 0.5;
+                                let middle_pos = camera + direction * middle;
+                                let middle_height = terrain_bilinear_height(middle_pos.xy);
+                                if middle_pos.z <= middle_height {
+                                    high = middle;
+                                } else {
+                                    low = middle;
+                                }
+                            }
+                            hit_t = high;
+                            refined = true;
+                            break;
+                        }
                     }
                     previous_t = sample_t;
                 }
@@ -1523,6 +1607,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             terrain_texture: None,
             terrain_token: 0,
             terrain_coarse_shift: 0,
+            terrain_intermediate_shift: None,
+            test_disable_intermediate_rejection: false,
             terrain_max_height: 0.0,
             palette_texture,
             object_atlas,
@@ -1724,7 +1810,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             .unwrap_or(0.0);
         let coarse_shift = 4u32.min(terrain.mips.len().saturating_sub(1) as u32);
         let coarse_size = (terrain.size >> coarse_shift).max(1) as u32;
-        let width = size + coarse_size;
+        // Intermediate maximum-height mip used for conservative per-sample
+        // rejection inside the coarse-cell refinement loop. Shift 1 (2x2
+        // level-0 cells per texel) gives the tightest useful bound; it is
+        // only worthwhile when strictly finer than the coarse march level.
+        let intermediate_shift = 1u32;
+        let intermediate_enabled = terrain.size >= 4 && intermediate_shift < coarse_shift;
+        let intermediate_size = if intermediate_enabled {
+            (terrain.size >> intermediate_shift).max(1) as u32
+        } else {
+            0
+        };
+        let width = size + coarse_size + intermediate_size;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("comanche_gpu_terrain_cells"),
             size: wgpu::Extent3d {
@@ -1757,6 +1854,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     bytes[target..target + 4]
                         .copy_from_slice(&coarse_level[source].raw().to_ne_bytes());
                 }
+            }
+        }
+        if intermediate_enabled {
+            let padded = padded_intermediate_mip(&terrain.mips[0], terrain.size, intermediate_shift);
+            for (texel_index, value) in padded.iter().enumerate() {
+                let x = texel_index % intermediate_size as usize;
+                let z = texel_index / intermediate_size as usize;
+                let target =
+                    z * padded_row_bytes + (size as usize + coarse_size as usize + x) * 4;
+                bytes[target..target + 4].copy_from_slice(&value.to_ne_bytes());
             }
         }
         queue.write_texture(
@@ -1899,6 +2006,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         self.terrain_texture = Some(texture);
         self.terrain_token = terrain.cache_token();
         self.terrain_coarse_shift = coarse_shift;
+        self.terrain_intermediate_shift = intermediate_enabled.then_some(intermediate_shift);
     }
 
     pub(crate) fn ensure_msaa(&mut self, device: &wgpu::Device, width: u32, height: u32) {

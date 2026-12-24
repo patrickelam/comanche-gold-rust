@@ -1055,12 +1055,12 @@ mod tests {
         let migrated = EnhancementSettings::from_config(Some(&int_config));
         assert_eq!(migrated.terrain_distance_level, 4);
         assert_eq!(migrated.object_distance_level, 4);
-        let max_config = Config::parse("[enhancements]\nterrain_distance = 8\nobject_distance = 99\n");
+        let max_config = Config::parse("[enhancements]\nterrain_distance = 9\nobject_distance = 99\n");
         let migrated = EnhancementSettings::from_config(Some(&max_config));
-        assert_eq!(migrated.terrain_distance_level, 8);
-        assert_eq!(migrated.object_distance_level, 8);
+        assert_eq!(migrated.terrain_distance_level, 9);
+        assert_eq!(migrated.object_distance_level, 9);
         // Existing level-6 configurations retain their original 5x meaning;
-        // the added high-end options occupy levels 7 and 8.
+        // the added high-end options occupy levels 7, 8, and 9.
         let level6_config = Config::parse("[enhancements]\nobject_distance = 6\n");
         assert_eq!(
             EnhancementSettings::from_config(Some(&level6_config)).object_distance_level,

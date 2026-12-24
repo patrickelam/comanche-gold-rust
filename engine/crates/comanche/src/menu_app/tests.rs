@@ -1289,24 +1289,24 @@ use super::*;
         // writes `object_distance = 8` while `terrain_distance` stays 0.
         app.options_page = OptionsPage::Video;
         app.options_selected = 5; // Object Detail/Dist
-        for _ in 0..8 {
+        for _ in 0..9 {
             app.advance(&key_tap(Key::ArrowRight));
         }
         assert_eq!(app.enhancements.terrain_distance_level, 0);
-        assert_eq!(app.enhancements.object_distance_level, 8);
+        assert_eq!(app.enhancements.object_distance_level, 9);
         let text = std::fs::read_to_string(&cfg).expect("object level must persist");
         assert!(text.contains("terrain_distance = 0"), "{text}");
-        assert!(text.contains("object_distance = 8"), "{text}");
+        assert!(text.contains("object_distance = 9"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
         assert_eq!(app.enhancements.terrain_distance_level, 0);
-        assert_eq!(app.enhancements.object_distance_level, 8);
+        assert_eq!(app.enhancements.object_distance_level, 9);
         app.options_page = OptionsPage::Video;
         let rows = app.options_record_lines();
         let objects = rows
             .iter()
             .find(|(label, _)| label.contains("Object Detail"))
             .expect("object distance row");
-        assert!(objects.0.contains("10X"), "row shows 10X: {}", objects.0);
+        assert!(objects.0.contains("15X"), "row shows 15X: {}", objects.0);
         let terrain = rows
             .iter()
             .find(|(label, _)| label.contains("Terrain Distance"))

@@ -22,7 +22,7 @@ use cg_asset::three_do::Model;
 use cg_mission::TransformEntry;
 
 pub(crate) use offscreen::render_scene_offscreen;
-pub(crate) use renderer::GpuWorldRenderer;
+pub(crate) use renderer::{padded_intermediate_mip, GpuWorldRenderer};
 
 const WORLD_UNITS_PER_CELL: f32 = 524288.0;
 const OBJECT_SCALE: i64 = cg_mission::position_units_for_feet(1);

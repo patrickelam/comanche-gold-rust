@@ -98,6 +98,7 @@ pub(crate) fn uniform_bytes(
     terrain_detail: bool,
     terrain_max_height: f32,
     clouds: Option<&cg_render::CloudLayer>,
+    intermediate_shift: Option<u32>,
 ) -> Vec<u8> {
     let aspect = viewport.source_width.max(1) as f32 / viewport.source_height.max(1) as f32;
     let focal_x = scene.zoom_focal_scale.max(0.1);
@@ -139,8 +140,8 @@ pub(crate) fn uniform_bytes(
     push_vec4(&mut bytes, [
         scene.terrain_detail_mip0_cells.max(1.0),
         scene.terrain_detail_cutoff_cells.max(1.0),
-        0.0,
-        0.0,
+        intermediate_shift.unwrap_or(0) as f32,
+        if intermediate_shift.is_some() { 1.0 } else { 0.0 },
     ]);
     bytes
 }

@@ -124,9 +124,9 @@ enhanced_rockets = false
 # ballistic arc to clear the terrain between shooter and target. Unguided
 # rounds are otherwise unchanged.
 advanced_cannon = false
-# Independent render-distance preset levels, 0-8:
+# Independent render-distance preset levels, 0-9:
 #   0 = stock/OFF, 1 = 1.25x, 2 = 1.5x, 3 = 2x,
-#   4 = 3x, 5 = 4x, 6 = 5x, 7 = 7.5x, 8 = 10x view range
+#   4 = 3x, 5 = 4x, 6 = 5x, 7 = 7.5x, 8 = 10x, 9 = 15x view range
 # terrain_distance stretches terrain mip transitions outward.
 # object_distance pushes object LOD transitions and visual culling outward.
 # Presentation only - never simulation, AI visibility, collision, RNG, or

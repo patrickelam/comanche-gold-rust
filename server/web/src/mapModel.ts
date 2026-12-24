@@ -214,11 +214,14 @@ export function buildMissionUnits(
       // tinted with the team pen color. Units without a class keep the
       // procedural category glyph fallback in the canvas.
       const glyph = mapGlyphUrl(catalogUnit?.object_class);
-      // Oracle pen precedence, applied statically: player assets (the
-      // PLAYER.AI spawn pads) and blue-team WING wingmen draw the cyan
-      // mission/player pen even before the epoch starts, matching how the
-      // live telemetry layer colors the same objects once running.
-      const isPlayerAsset = catalogUnit?.stem.toUpperCase() === "PLAYER";
+      // Oracle pen precedence, applied statically: player spawn slots
+      // (mission type-table index 0 — the player type record — plus the
+      // PLAYER.AI stem for custom docs) and blue-team WING wingmen draw
+      // the cyan mission/player pen even before the epoch starts,
+      // matching how the live telemetry layer colors the same objects
+      // once running.
+      const isPlayerAsset =
+        placement.type_index === 0 || catalogUnit?.stem.toUpperCase() === "PLAYER";
       const isWingmanAsset = team === "blue" && catalogUnit?.move_verb.toUpperCase() === "WING";
       return {
         id: placement.id,

@@ -105,6 +105,11 @@ impl GpuWorldRenderer {
                 self.terrain_detail_enabled,
                 self.terrain_max_height,
                 clouds,
+                if self.test_disable_intermediate_rejection {
+                    None
+                } else {
+                    self.terrain_intermediate_shift
+                },
             ),
         );
 

@@ -91,10 +91,22 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         sample_count: u32,
         fxaa: bool,
     ) -> Option<Vec<u8>> {
+        render_test_frame_sequence_full(passes, palette, with_tads, sample_count, fxaa, false)
+    }
+
+    fn render_test_frame_sequence_full(
+        passes: &[(&Terrain, &GpuScene)],
+        palette: &[[u8; 3]; 256],
+        with_tads: bool,
+        sample_count: u32,
+        fxaa: bool,
+        disable_intermediate_rejection: bool,
+    ) -> Option<Vec<u8>> {
         let _gpu_lock = gpu_test_lock();
         let (_adapter, device, queue) = test_device()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = GpuWorldRenderer::new_with_config(&device, format, sample_count, fxaa);
+        renderer.test_disable_intermediate_rejection = disable_intermediate_rejection;
         let target_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gpu_test_target"),
             size: wgpu::Extent3d {
@@ -695,5 +707,121 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         assert!(
             count_rgb(&pixels, [0, 0, 255]) > 0,
             "stale depth from the earlier hilly pass must not occlude the far object"
+        );
+    }
+
+    fn rough_terrain(size: usize) -> Terrain {
+        // Deterministic pseudo-random ridged heightfield: much rougher than
+        // the occlusion fixture so the raymarcher exercises both rejection
+        // and hit paths across every coarse cell.
+        let mut elevations = vec![0u8; size * size];
+        for z in 0..size {
+            for x in 0..size {
+                let hash = (x as u32)
+                    .wrapping_mul(1664525)
+                    .wrapping_add((z as u32).wrapping_mul(1013904223))
+                    ^ 0x5bf0_3635;
+                let ridge = ((x as u32).wrapping_mul(7) + (z as u32).wrapping_mul(3)) % 11;
+                elevations[z * size + x] = 8 + ((hash >> 13) as u8 % 24) + ridge as u8;
+            }
+        }
+        Terrain::from_oracle_maps(
+            size,
+            &elevations,
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        )
+    }
+
+    #[test]
+    fn padded_intermediate_mip_bounds_every_bilinear_corner_in_its_footprint() {
+        let size = 16usize;
+        let terrain = rough_terrain(size);
+        let level0 = &terrain.mips[0];
+        let shift = 1u32;
+        let padded = padded_intermediate_mip(level0, size, shift);
+        let int_size = size >> shift;
+        let height_at = |x: usize, z: usize| level0[(z & (size - 1)) * size + (x & (size - 1))].raw() >> 8;
+        for mz in 0..int_size {
+            for mx in 0..int_size {
+                let bound = padded[mz * int_size + mx] >> 8;
+                assert!(bound > 0, "rough terrain must produce nonzero bounds");
+                let footprint = 1usize << shift;
+                for cz in (mz << shift)..(mz << shift) + footprint {
+                    for cx in (mx << shift)..(mx << shift) + footprint {
+                        for (corner_x, corner_z) in
+                            [(cx, cz), (cx + 1, cz), (cx, cz + 1), (cx + 1, cz + 1)]
+                        {
+                            assert!(
+                                height_at(corner_x, corner_z) <= bound,
+                                "corner height {} at ({corner_x},{corner_z}) exceeds padded bound {bound} of mip cell ({mx},{mz})",
+                                height_at(corner_x, corner_z)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_intermediate_mip_rejection_is_pixel_identical() {
+        let size = 16usize;
+        let terrain = rough_terrain(size);
+        let mut palette = [[0u8; 3]; 256];
+        for index in 1..=16usize {
+            palette[index] = [(16 * index) as u8, 8 * index as u8, 128 + index as u8];
+        }
+        palette[1] = [255, 0, 0];
+        palette[2] = [0, 0, 255];
+        palette[3] = [0, 255, 0];
+        palette[4] = [112, 142, 158];
+        palette[5] = [78, 116, 174];
+        // A low grazing camera just above the ridges: rays skim across many
+        // coarse cells, so the refinement loop runs constantly and the
+        // intermediate mip rejects large fractions of the sample lattice.
+        let scene = GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 14 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 4 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0xf800_0000,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            objects: vec![billboard_part(1, 11), billboard_part(2, 6)],
+        };
+        let passes = [(&terrain, &scene)];
+        let Some(rejected) =
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, false)
+        else {
+            return;
+        };
+        let Some(reference) =
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, true)
+        else {
+            return;
+        };
+        let distinct = reference
+            .chunks_exact(4)
+            .map(|pixel| (pixel[0], pixel[1], pixel[2]))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(
+            distinct > 2,
+            "control frame must contain meaningful terrain and sky content, not a vacuous clear"
+        );
+        assert_eq!(
+            rejected, reference,
+            "intermediate-mip rejection must be pixel-identical to the unevaluated reference"
         );
     }

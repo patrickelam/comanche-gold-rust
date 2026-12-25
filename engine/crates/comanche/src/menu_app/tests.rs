@@ -1082,12 +1082,23 @@ use super::*;
         use cg_shell::gamepad_button as gpb;
         // Entering the Options screen reloads the gamepad settings from
         // comanche.cfg, so the standard layout must come from a real config
-        // file; the example config is its canonical source.
+        // file: unified action lines carrying the stock gamepad tokens.
         let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = config_store::config_location().path;
         let original_config = std::fs::read_to_string(&cfg).ok();
-        std::fs::write(&cfg, include_str!("../../../../comanche.cfg.example"))
-            .expect("write example config");
+        std::fs::write(
+            &cfg,
+            "[menu]\n\
+             menu_up = Up,gamepad:dpad_up\n\
+             menu_down = Down,gamepad:dpad_down\n\
+             menu_left = Left,gamepad:dpad_left\n\
+             menu_right = Right,gamepad:dpad_right\n\
+             menu_accept = Enter,gamepad:south\n\
+             menu_back = Escape,gamepad:east\n\
+             [gamepad]\n\
+             menu_axis = left_y\n",
+        )
+        .expect("write test config");
         let mut app = test_app();
         assert_eq!(app.screen, MenuScreen::Main);
         let pad = |buttons: u64, events: u64, stick_y: f32| InputState {
@@ -1101,12 +1112,19 @@ use super::*;
                 button_events: events,
                 ..Default::default()
             },
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
-        // D-pad down steps the selection once; a held button does not repeat.
-        app.advance(&pad(0, gpb::DPAD_DOWN, 0.0));
+        // D-pad down steps the selection once on the press; a short hold
+        // does not repeat before the scroll delay elapses. The press frame
+        // carries the button in both the held level and the edge set, the
+        // way the shell actually delivers it.
+        app.advance(&pad(gpb::DPAD_DOWN, gpb::DPAD_DOWN, 0.0));
         let selected_after_down = app.selected;
         app.advance(&pad(gpb::DPAD_DOWN, 0, 0.0));
+        app.advance(&pad(gpb::DPAD_DOWN, 0, 0.0));
         let selected_after_hold = app.selected;
+        app.advance(&pad(0, 0, 0.0));
         // Face buttons: south (A) accepts like Enter, east (B) backs out.
         app.advance(&pad(gpb::SOUTH, gpb::SOUTH, 0.0));
         let screen_after_accept = app.screen.clone();
@@ -1217,33 +1235,21 @@ use super::*;
         assert_eq!(app.screen, MenuScreen::Main);
     }
 
-    /// Options → Host page → Key Bindings / Host Configuration → Back
-    /// returns to Options: the subsection plumbing keeps one return target
-    /// per entry, matching the HostConfig precedent.
+    /// Options hub → Edit Key Bindings → Back returns to the Options hub:
+    /// the keybind editor is a direct hub entry now that its configuration
+    /// rows live on the categorized pages.
     #[test]
     fn options_subsections_return_to_options() {
         let mut app = test_app();
         app.enter_options(Some(MenuScreen::Main));
-        app.options_selected = 4; // Host
-        app.advance(&key_tap(Key::Enter));
-        assert_eq!(app.options_page, OptionsPage::Host);
-
-        app.options_selected = 0; // Edit Key Bindings
+        app.options_selected = 4; // Edit Key Bindings
         app.advance(&key_tap(Key::Enter));
         assert_eq!(app.screen, MenuScreen::HostKeybinds);
         app.advance(&key_tap(Key::Escape));
         assert_eq!(app.screen, MenuScreen::Options);
-        assert_eq!(app.options_page, OptionsPage::Host);
-
-        app.options_selected = 1; // Host Configuration
-        app.advance(&key_tap(Key::Enter));
-        assert_eq!(app.screen, MenuScreen::HostConfig);
-        app.advance(&key_tap(Key::Escape));
-        assert_eq!(app.screen, MenuScreen::Options);
-
-        // ESC walks Host page → hub → out.
-        app.advance(&key_tap(Key::Escape));
         assert_eq!(app.options_page, OptionsPage::Hub);
+
+        // ESC walks hub → out.
         app.advance(&key_tap(Key::Escape));
         assert_eq!(app.screen, MenuScreen::Main);
     }
@@ -1522,6 +1528,8 @@ use super::*;
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         let key = |k| InputState {
             events: vec![k],
@@ -1549,6 +1557,7 @@ use super::*;
         let Some(vfs) = asset_vfs() else { return };
         let mut app = GameApp::new(vfs, PathBuf::new());
         app.gamepad_settings = input::stock_gamepad_settings();
+        app.keybinds = input::stock_unified_keybinds();
         app.mission_token = "C1M1".to_string();
         app.enter_preflight(None);
         // One render so the briefing overflow flag reflects page 0. C1M1's
@@ -1560,6 +1569,8 @@ use super::*;
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         let pad = |events: u64, stick_y: f32| InputState {
             gamepad: cg_shell::GamepadState {
@@ -1575,9 +1586,9 @@ use super::*;
         app.advance(&empty);
         app.advance(&pad(gpb::DPAD_DOWN, 0.0));
         assert_eq!(page(&app), 0, "buffered quantum must not apply early");
-        app.advance(&empty);
-        assert_eq!(page(&app), 1, "D-pad down must page the briefing forward");
-        // Held without a fresh press edge: no auto-repeat.
+        // Real held input keeps the button in the level set every frame;
+        // only the edge bits clear. The buffered press applies on the next
+        // modal iteration.
         let held = InputState {
             gamepad: cg_shell::GamepadState {
                 connected: true,
@@ -1587,14 +1598,30 @@ use super::*;
             ..empty.clone()
         };
         app.advance(&held);
-        app.advance(&held);
-        app.advance(&held);
-        app.advance(&held);
-        assert_eq!(page(&app), 1, "held D-pad must not auto-repeat pages");
+        assert_eq!(page(&app), 1, "D-pad down must page the briefing forward");
+        // A short hold stays quiet: the scroll delay has not elapsed yet.
+        for _ in 0..8 {
+            app.advance(&held);
+        }
+        assert_eq!(page(&app), 1, "hold must not repeat before the scroll delay");
+        // Sustained holding crosses the delay and repeats the page step.
+        for _ in 0..48 {
+            app.advance(&held);
+        }
+        let page_after_repeat = page(&app);
+        assert!(
+            page_after_repeat > 1,
+            "sustained hold must auto-repeat after the delay, got page {page_after_repeat}"
+        );
         // A stick flick pages back the same way through the axis edge.
+        app.advance(&empty);
+        app.advance(&pad(0, 0.9));
         app.advance(&pad(0, 0.9));
         app.advance(&empty);
-        assert_eq!(page(&app), 0, "stick-up must page the briefing back");
+        assert!(
+            page(&app) < page_after_repeat,
+            "stick-up must page the briefing back"
+        );
     }
 
     /// The configured menu stick pans the map page like a held edge strip:
@@ -1607,6 +1634,7 @@ use super::*;
         let Some(vfs) = asset_vfs() else { return };
         let mut app = GameApp::new(vfs, PathBuf::new());
         app.gamepad_settings = input::stock_gamepad_settings();
+        app.keybinds = input::stock_unified_keybinds();
         app.mission_token = "C1M1".to_string();
         app.enter_preflight(None);
         let empty = InputState {
@@ -1614,6 +1642,8 @@ use super::*;
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         let stick_up = InputState {
             gamepad: cg_shell::GamepadState {
@@ -1694,6 +1724,8 @@ use super::*;
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         // One ordinary menu advance consumes the current gamma index into
         // the menu palette's scaled copy - the menu side rebuilds

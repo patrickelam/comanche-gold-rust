@@ -8,9 +8,8 @@ impl GameApp {
     // flight assists, BAR3 control inversions, and the keybind editor -
     // plus the `[enhancements]` toggles. Mission-only actions (restart,
     // quit, save objects, win flag) are deliberately absent: they have no
-    // meaning outside a running mission. Every row edits the same state the
-    // HostConfig page and BAR0 write, so there is exactly one copy of each
-    // setting.
+    // meaning outside a running mission. Every row edits the same state
+    // BAR0 writes, so there is exactly one copy of each setting.
 
     /// Row ids consumed by `adjust_options_row` - stable across pages so
     /// the edit logic stays a single flat match.
@@ -44,14 +43,13 @@ impl GameApp {
     const OPTION_TUNING_BASE: usize = 100;
     const TUNING_SIDE_STRIDE: usize = 16;
 
-    /// Options entry point shared by the MAIN record's injected `OPTS` row,
-    /// the prototype Main screen, and the HostConfig subsection. Like
-    /// `enter_host_config` the file is authoritative: every host-owned
-    /// setting is re-read on entry so edits made by BAR0 in a mission or by
-    /// hand are picked up.
+    /// Options entry point shared by the MAIN record's injected `OPTS` row
+    /// and the prototype Main screen. The file is authoritative: every
+    /// host-owned setting is re-read on entry so edits made by BAR0 in a
+    /// mission or by hand are picked up.
     pub(crate) fn enter_options(&mut self, return_screen: Option<MenuScreen>) {
         let config = config_store::load_config();
-        self.keybinds = Keybinds::from_config(config.as_ref());
+        self.keybinds = input::unified_keybinds(config.as_ref());
         self.gamepad_settings = input::GamepadSettings::from_config(config.as_ref());
         self.menu_map_free_pan = config
             .as_ref()
@@ -92,7 +90,7 @@ impl GameApp {
                     "Controls".to_string(),
                     OptionsEntry::Page(OptionsPage::Controls),
                 ),
-                ("Host".to_string(), OptionsEntry::Page(OptionsPage::Host)),
+                ("Edit Key Bindings".to_string(), OptionsEntry::KeyBinds),
                 (
                     "Enhancements".to_string(),
                     OptionsEntry::Page(OptionsPage::Enhancements),
@@ -177,11 +175,6 @@ impl GameApp {
                 ("Reverse Pitch".to_string(), adjust(Self::OPTION_INVERT_PITCH)),
                 ("Reverse Roll".to_string(), adjust(Self::OPTION_INVERT_ROLL)),
                 ("Reverse Yaw".to_string(), adjust(Self::OPTION_INVERT_YAW)),
-                ("Back".to_string(), OptionsEntry::Back),
-            ],
-            OptionsPage::Host => vec![
-                ("Edit Key Bindings".to_string(), OptionsEntry::KeyBinds),
-                ("Host Configuration".to_string(), OptionsEntry::HostConfig),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Enhancements => vec![
@@ -304,7 +297,6 @@ impl GameApp {
             OptionsPage::Video => "Video",
             OptionsPage::Flight => "Flight Assists",
             OptionsPage::Controls => "Controls",
-            OptionsPage::Host => "Host",
             OptionsPage::Enhancements => "Enhancements",
             OptionsPage::Tuning => "Gameplay Tuning",
             OptionsPage::TuningGroup(side) => side.label(),
@@ -628,7 +620,6 @@ impl GameApp {
                 self.keybind_capture_modifier = None;
                 self.notice = None;
             }
-            Some(OptionsEntry::HostConfig) => self.enter_host_config(Some(MenuScreen::Options)),
             Some(OptionsEntry::Back) => self.options_back(),
             Some(OptionsEntry::Adjust(row)) => self.adjust_options_row(row, true),
             None => {}
@@ -661,7 +652,6 @@ impl GameApp {
             OptionsPage::Video => "VIDEO",
             OptionsPage::Flight => "FLIGHT ASSISTS",
             OptionsPage::Controls => "CONTROLS",
-            OptionsPage::Host => "HOST",
             OptionsPage::Enhancements => "ENHANCEMENTS",
             OptionsPage::Tuning => "GAMEPLAY TUNING",
             OptionsPage::TuningGroup(side) => match side {

@@ -72,9 +72,10 @@ impl GameApp {
                         return (false, false);
                     }
                     "XCFG" => {
-                        self.enter_host_config(Some(MenuScreen::Script(
-                            current_record.to_string(),
-                        )));
+                        // Legacy configuration token: the host configuration
+                        // rows all live on the categorized Options pages, so
+                        // the token lands on the same screen as OPTS.
+                        self.enter_options(Some(MenuScreen::Script(current_record.to_string())));
                         return (true, false);
                     }
                     "OPTS" => {
@@ -330,6 +331,10 @@ impl GameApp {
                 .as_ref()
                 .unwrap_or(&self.visuals_fallback),
             MenuScreen::Multiplayer | MenuScreen::Options => &self.visuals_main,
+            // The key-binding editor is a host extension, but its chrome is
+            // the duty-roster family: same backdrop artwork, same negotiated
+            // palette, same FNT text as the retail menus.
+            MenuScreen::HostKeybinds => &self.visuals_main,
             _ => &self.visuals_fallback,
         }
     }
@@ -536,6 +541,22 @@ impl GameApp {
         layout_flags: [u8; 2],
         selected: usize,
     ) {
+        self.draw_native_menu_lines_floored(out, lines, layout_flags, selected, 0);
+    }
+
+    /// `draw_native_menu_lines` with a floor on the item-area width. The
+    /// oracle sizes the frame to the widest measured line, which makes a
+    /// scroll-windowed screen reframe whenever the widest row leaves the
+    /// window; the keybind editor passes the width of the widest row in
+    /// the whole table so the frame geometry is constant while scrolling.
+    pub(crate) fn draw_native_menu_lines_floored(
+        &self,
+        out: &mut [u8],
+        lines: &[ScriptLineView],
+        layout_flags: [u8; 2],
+        selected: usize,
+        min_item_width: i32,
+    ) {
         const WIDTH: usize = 640;
         const HEIGHT: usize = 480;
         let visuals = self.menu_visuals();
@@ -586,7 +607,8 @@ impl GameApp {
             .map(|measure| measure.width + 8)
             .max()
             .unwrap_or(8)
-            .max(8);
+            .max(8)
+            .max(min_item_width);
         let text_height: i32 = measures.iter().map(|measure| measure.cell_height + 1).sum();
         let mut frame_w = item_area_w + 8;
         let frame_h = text_height + 5;
@@ -821,7 +843,7 @@ impl GameApp {
                 "PREFLIGHT",
                 vec!["FLY MISSION".to_string(), "BACK".to_string()],
             ),
-            MenuScreen::HostConfig | MenuScreen::HostKeybinds => ("HOST CONFIGURATION", Vec::new()),
+            MenuScreen::HostKeybinds => ("KEY BINDINGS", Vec::new()),
             MenuScreen::Options => ("OPTIONS", Vec::new()),
             MenuScreen::Multiplayer => ("MULTIPLAYER", Vec::new()),
             MenuScreen::Credits => ("CREDITS", Vec::new()),
@@ -852,14 +874,6 @@ impl GameApp {
                 .clone()
                 .map(MenuScreen::Script)
                 .unwrap_or(MenuScreen::Training),
-            MenuScreen::HostConfig => self.host_config_return.take().unwrap_or_else(|| {
-                if self.mnu.is_some() {
-                    self.script_stack = vec!["NAME".to_string(), "MAIN".to_string()];
-                    MenuScreen::Script("MAIN".to_string())
-                } else {
-                    MenuScreen::Main
-                }
-            }),
             MenuScreen::HostKeybinds => self.keybinds_return.clone(),
             MenuScreen::Options => self.options_return.take().unwrap_or_else(|| {
                 if self.mnu.is_some() {
@@ -893,7 +907,12 @@ impl GameApp {
     /// preflight modal, and the pilot-name editor) shares one input path.
     /// Mission mode uses the sibling translation in `MissionSession`.
     pub(crate) fn menu_gamepad_input(&mut self, input: &InputState) -> Option<InputState> {
-        input::menu_gamepad_input(input, &self.gamepad_settings, &mut self.menu_axis_dir)
+        input::menu_gamepad_input(
+            input,
+            &self.keybinds,
+            &self.gamepad_settings,
+            &mut self.menu_pad_nav,
+        )
     }
 
     /// Update menu state. Returns (keep_running, launch_mission). The
@@ -902,10 +921,6 @@ impl GameApp {
     pub(crate) fn update_menu(&mut self, input: &InputState, mouse: &cg_shell::MouseState) -> (bool, bool) {
         if self.screen == MenuScreen::Preflight {
             return self.update_preflight(input, mouse);
-        }
-        if self.screen == MenuScreen::HostConfig {
-            self.update_host_config(input);
-            return (true, false);
         }
         if self.screen == MenuScreen::Options {
             self.update_options(input);
@@ -974,10 +989,6 @@ impl GameApp {
     pub(crate) fn draw_menu(&self, out: &mut [u8]) {
         if self.screen == MenuScreen::Preflight {
             self.draw_preflight(out);
-            return;
-        }
-        if self.screen == MenuScreen::HostConfig {
-            self.draw_host_config(out);
             return;
         }
         if self.screen == MenuScreen::Options {

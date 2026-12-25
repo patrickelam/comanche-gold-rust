@@ -3148,6 +3148,8 @@ mod tests {
             events: vec![key],
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         }
     }
 
@@ -3157,6 +3159,8 @@ mod tests {
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         }
     }
 

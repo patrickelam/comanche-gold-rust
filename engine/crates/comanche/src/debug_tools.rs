@@ -167,6 +167,8 @@ pub(crate) fn debug_gpu_frame(
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     session.advance(&input);
     let scene = session.extract_gpu_scene();
@@ -317,6 +319,8 @@ pub(crate) fn debug_frame(
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     if ticks > 1 {
         session.collective = 1023;

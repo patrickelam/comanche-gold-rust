@@ -53,9 +53,6 @@ enum MenuScreen {
     DutyRoster,
     Training,
     Preflight,
-    /// Host extension configuration: video and control options backed by
-    /// comanche.cfg rather than the fixed oracle C3.SAV variable set.
-    HostConfig,
     /// Host Options screen: the safe subset of the in-flight escape-menu
     /// settings (sound/music, video, flight assists, control inversions,
     /// keybinds) plus the `[enhancements]` toggles. Reached from the retail
@@ -85,7 +82,6 @@ enum OptionsPage {
     Video,
     Flight,
     Controls,
-    Host,
     Enhancements,
     /// Group picker for the `[tuning]` gameplay profiles.
     Tuning,
@@ -102,8 +98,6 @@ enum OptionsEntry {
     Page(OptionsPage),
     /// Opens the keybind editor with Options as its return screen.
     KeyBinds,
-    /// Opens Host Configuration with Options as its return screen.
-    HostConfig,
     /// Sub-page: back to the hub. Hub: leave Options entirely.
     Back,
 }
@@ -974,9 +968,9 @@ struct GameApp {
     /// Shell-side device/SDL mapping configuration for joysticks and HOTAS
     /// devices that need physical-element translation before sampling.
     gamepad_host_config: cg_shell::GamepadHostConfig,
-    /// Quantized direction of the configured menu axis on the previous
-    /// menu frame, for edge-without-repeat stick navigation.
-    menu_axis_dir: i8,
+    /// Hold-to-scroll state for gamepad menu navigation: per-direction
+    /// hold counters driving the delay-then-repeat step cadence.
+    menu_pad_nav: input::MenuPadNav,
     /// `[menu] map_free_pan` - host-side deviation from the oracle's
     /// recenter-on-selection map behavior; applied to each preflight flow
     /// at `enter_preflight`.
@@ -987,7 +981,6 @@ struct GameApp {
     /// source of truth.
     flight_tuning: FlightTuning,
     configured_resolution: (usize, usize),
-    host_selected: usize,
     keybind_selected: usize,
     keybind_capture: Option<usize>,
     keybind_capture_wait_release: bool,
@@ -1140,11 +1133,7 @@ struct GameApp {
     /// Screen the Options page returns to on ESC - the script record it was
     /// launched from, or the prototype Main screen.
     options_return: Option<MenuScreen>,
-    /// Screen the Host Configuration page returns to on ESC when it was
-    /// opened as an Options subsection rather than from the prototype Main
-    /// screen or a script `XCFG` token.
-    host_config_return: Option<MenuScreen>,
-    /// Immediate parent of the keybind editor - HostConfig or Options -
+    /// Immediate parent of the keybind editor - the Options screen -
     /// restored on ESC exactly like the other host screens' back edges.
     keybinds_return: MenuScreen,
     /// `[enhancements]` toggles as edited on the Options screen. Persisted
@@ -1590,7 +1579,7 @@ impl GameApp {
         );
         let visuals_fallback = MenuVisuals::fixed(None);
         let config = config_store::load_config();
-        let keybinds = Keybinds::from_config(config.as_ref());
+        let keybinds = input::unified_keybinds(config.as_ref());
         let gamepad_settings = input::GamepadSettings::from_config(config.as_ref());
         let gamepad_host_config = input::gamepad_host_config(config.as_ref());
         let flight_tuning = FlightTuning::from_config(config.as_ref());
@@ -1648,13 +1637,12 @@ impl GameApp {
             keybinds,
             gamepad_settings,
             gamepad_host_config,
-            menu_axis_dir: 0,
+            menu_pad_nav: input::MenuPadNav::default(),
             menu_map_free_pan: config
                 .as_ref()
                 .is_some_and(|config| config.bool_or("menu", "map_free_pan", false)),
             flight_tuning,
             configured_resolution,
-            host_selected: 0,
             keybind_selected: 0,
             keybind_capture: None,
             keybind_capture_wait_release: false,
@@ -1698,8 +1686,7 @@ impl GameApp {
             options_selected: 0,
             options_page: OptionsPage::Hub,
             options_return: None,
-            host_config_return: None,
-            keybinds_return: MenuScreen::HostConfig,
+            keybinds_return: MenuScreen::Options,
             enhancements,
             gpu_capabilities: cg_shell::GpuDisplayCapabilities::default(),
             show_fps,

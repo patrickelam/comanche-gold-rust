@@ -25,6 +25,26 @@
 # example Alt+E or Ctrl+F1. Generic Alt/Ctrl/Shift accept either side;
 # LeftAlt/RightAlt, LeftCtrl/RightCtrl, and LeftShift/RightShift are also
 # accepted. Use `none` or `unbound` to disable an action.
+#
+# Every action line accepts all input types in one comma-separated list -
+# one line per game function. Bare tokens and `keyboard:`-prefixed tokens
+# are keyboard keys or chords; the other input types need their namespace:
+#   mouse:left           mouse buttons: left, right, middle, back, forward
+#   gamepad:<element>    standard gamepad buttons - south, east, west,
+#                        north (Xbox A/B/X/Y positions), left_bumper,
+#                        right_bumper, back, start, dpad_up/down/left/right,
+#                        left_trigger, right_trigger
+#   gamepad:<stick>+/-   stick direction as a digital input: gamepad:left_y+
+#                        is active while the stick is pushed past half
+#                        travel upward (up/right positive). A bare stick
+#                        name activates on either half.
+#   sdl:bN               physical device button N in the probe's order,
+#                        bypassing gamepad translation - the direct
+#                        joystick/HOTAS channel
+#   sdl:aN+/-            physical device axis N digitized the same way -
+#                        the direct joystick/HOTAS axis-direction channel
+# For example: fire = Space,Numpad5,gamepad:right_trigger,mouse:left
+# Run `comanche gamepad-probe` to discover a joystick's bN indexes.
 
 [assets]
 # Directory containing the retail Cgold.pff and Resource.pff archives.
@@ -152,34 +172,25 @@ gpu_fxaa = false
 #gpu_anti_aliasing = false
 
 [gamepad]
-# Gamepad, joystick, and HOTAS settings. NOTHING is bound by default: a key
-# absent from this section maps no input at all, so no button or axis ever
-# acts through a compiled-in default. The values shown here are the
-# suggested standard-gamepad layout; copy what you want, delete what you
-# don't, and `none` disables a binding explicitly.
-#
-# Binding tokens are namespaced by input path, and comma-separated tokens
-# are alternatives (whichever device you own answers):
-#   gamepad:<element>  standard controller element after SDL translation:
-#                      left_x, left_y, right_x, right_y, left_trigger,
-#                      right_trigger for axes; south, east, west, north
-#                      (Xbox A/B/X/Y positions), left_bumper, right_bumper,
-#                      back, start, dpad_up/down/left/right, left_trigger,
-#                      right_trigger for buttons. The `gamepad:` prefix is
-#                      optional - a bare element name means the same thing.
-#   sdl:aN             physical device axis N in the probe's element order,
-#                      bypassing SDL translation entirely - the direct
-#                      joystick/HOTAS channel.
-#   sdl:bN             physical device button N in the probe's element order.
-# Run `comanche gamepad-probe` to discover the aN/bN indexes of a joystick:
-# it prints the connected devices and a line for every axis motion and
-# button press until Ctrl+C (or the given number of seconds).
-#
-# Axis bindings accept alternatives too: `collective_axis =
-# gamepad:right_y,sdl:a3` uses the first source deflected past the deadzone,
-# so a resting stick never shadows a live throttle. Stick-type sources are
-# normalized -1..1 with centre rest; trigger-type sources are 0..1.
-# Keyboard input wins any flight axis whenever nonzero.
+# Gamepad, joystick, and HOTAS device settings - axes and tuning only.
+# Button bindings do NOT live here: they are `gamepad:`/`sdl:bN` tokens on
+# the ordinary action lines throughout this file, one line per game
+# function, mixed freely with keyboard and mouse tokens. NOTHING is bound
+# by default, so no button or axis ever acts through a compiled-in default.
+# A standard-gamepad layout looks like:
+#   fire = Space,Numpad5,gamepad:right_trigger,gamepad:south
+#   target_cycle = Enter,CapsLock,gamepad:west
+#   menu_up = Up,gamepad:dpad_up        (and menu_down/left/right likewise)
+#   menu_accept = Enter,gamepad:south
+#   menu_back = Escape,gamepad:east
+#   mission_exit = Escape,gamepad:start
+#   view_cycle_next = gamepad:right_bumper
+#   view_cycle_previous = gamepad:left_bumper
+#   menu_tab_left = gamepad:left_bumper
+#   menu_tab_right = gamepad:right_bumper
+# Legacy `[gamepad] button_*` keys from older configs still parse - their
+# tokens fold into the matching action lines - but new configurations
+# should bind everything on the action lines directly.
 #
 # `device` selects the connected device by the probe id, a case-insensitive
 # name substring, or the 32-digit UUID without hyphens; absent selects the
@@ -209,7 +220,12 @@ yaw_sensitivity_percent = 200
 invert_pitch = false
 invert_roll = false
 invert_yaw = false
-# Physical axis assignments for the flight axes.
+# Physical axis assignments for the flight axes. Axis bindings accept
+# comma-separated alternatives in the same namespaces: `collective_axis =
+# gamepad:right_y,sdl:a3` uses the first source deflected past the
+# deadzone, so a resting stick never shadows a live throttle. Stick-type
+# sources are normalized -1..1 with centre rest; trigger-type sources are
+# 0..1. Keyboard input wins any flight axis whenever nonzero.
 cyclic_pitch_axis = left_y
 cyclic_roll_axis = left_x
 pedals_axis = right_x
@@ -224,55 +240,12 @@ collective_endpoint_margin_percent = 5
 # Reverse collective axis travel direction.
 invert_collective = false
 # Persistent collective lever rate in 10-bit units per tick while a
-# collective up/down button is held. 8 is approximately full range in two
+# collective up/down input is held. 8 is approximately full range in two
 # seconds.
 collective_rate = 8
-# Button bindings for the standard-gamepad layout.
-button_fire = right_trigger,south
-button_target_cycle = west
-button_target_break = east
-button_target_priority = dpad_left
-button_weapon_cycle_next = north
-button_weapon_cycle_previous = back
-button_collective_up = none
-button_collective_down = none
-button_collective_full = dpad_up
-button_collective_zero = dpad_down
-# Camera view-cycle edges stepping the `[camera] view_cycle` list.
-button_view_cycle_next = right_bumper
-button_view_cycle_previous = left_bumper
-# Flight-system actuator and waypoint-cycle edges joining the keyboard
-# actions.
-button_landing_gear = none
-button_bay_doors = none
-button_waypoint_cycle = none
-# In-flight escape-menu activation. The start button edge is translated
-# into Escape: it opens BAR0 while flying and closes BAR0 while the menu
-# is open.
-button_mission_exit = start
-# Mission-system actions - host-shell bindings only, never consumed by the
-# simulation. In this layout Back is both weapon-previous and pause; the
-# pause edge wins for that press. Rebind either action to avoid sharing.
-button_pause = back
-button_mission_end = south
-button_debrief_restart = south
-button_debrief_exit = east
-button_mp_respawn = south
-# Menu navigation - host-shell bindings only. These apply to script records,
-# host configuration, keybinds, multiplayer, preflight, and BAR0. The stick
-# bound by menu_axis steps up/down on its vertical travel and pans the
-# preflight map while held; `none` disables stick navigation and panning.
-button_menu_up = dpad_up
-button_menu_down = dpad_down
-button_menu_left = dpad_left
-button_menu_right = dpad_right
-button_menu_accept = south
-button_menu_back = east
-# BAR0 category-step bindings: the in-flight escape menu consumes these
-# edges directly so the shoulder buttons can step tabs alongside the
-# D-pad's left/right pair.
-button_menu_tab_left = left_bumper
-button_menu_tab_right = right_bumper
+# Menu navigation stick - host-shell input only. The stick bound by
+# menu_axis steps up/down on its vertical travel and pans the preflight
+# map while held; `none` disables stick navigation and panning.
 menu_axis = left_y
 
 [cyclic]
@@ -309,6 +282,13 @@ collective_preset_100 = 0,NumpadDivide        # internal 0x3ff
 # Momentary endpoints; down dominates when both are held.
 collective_momentary_up = Equal,NumpadAdd
 collective_momentary_down = Minus,NumpadSubtract
+# Momentary rate adjustment of the persistent lever - a rotorcraft throttle
+# lever has no analog home on digital inputs, so these slew the lever at
+# `[gamepad] collective_rate` per tick while held. Retail has no keyboard
+# rate keys, so both ship unbound; they exist for gamepad buttons or user
+# keyboard chords.
+collective_up = unbound
+collective_down = unbound
 
 [flight-system]
 # Inputs for actuator/flight-system paths.
@@ -425,6 +405,11 @@ menu_back = Escape
 # BAR0 options rows: decrement/increment keys for cyclic values.
 menu_decrement = Minus,NumpadSubtract
 menu_increment = Equal,NumpadAdd
+# BAR0 category steps - a non-oracle convenience pair so shoulder buttons
+# (or any input) can step tabs alongside the left/right navigation pair.
+# Both ship unbound.
+menu_tab_left = unbound
+menu_tab_right = unbound
 mission_exit = Escape
 # Preflight map pan: false is retail behavior - the overview recenters on
 # the selected marker shortly after pan input stops. true holds the panned

@@ -39,10 +39,16 @@ pub(crate) fn prompt_key_label(keybinds: &Keybinds, action: &str, fallback: &str
 }
 
 /// Parenthesized pad binding suffix for prompt text, hidden when pad input
-/// is disabled or the action is unbound.
-pub(crate) fn prompt_pad_hint(settings: &input::GamepadSettings, buttons: u64) -> String {
+/// is disabled or the action carries no gamepad tokens. The mask comes from
+/// the unified binding table: whatever gamepad elements the action lists
+/// are the inputs the hint names.
+pub(crate) fn prompt_pad_hint(
+    settings: &input::GamepadSettings,
+    keybinds: &Keybinds,
+    action: &str,
+) -> String {
     if settings.enabled {
-        input::pad_button_hint(buttons)
+        input::pad_button_hint(input::action_pad_mask(keybinds, action))
     } else {
         String::new()
     }

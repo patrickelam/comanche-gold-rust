@@ -457,12 +457,432 @@ impl KeyChord {
     }
 }
 
+/// One input-source token inside an action's binding list. Action lines are
+/// input-type unified: a single comma-separated list mixes keyboard chords,
+/// mouse buttons, standard gamepad elements, and raw device buttons, and
+/// every source edges/holds the action identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingInput {
+    /// Keyboard key or `Modifier+Key` chord.
+    Key(KeyChord),
+    /// Mouse button bit in the `cg_shell::mouse_button` layout.
+    Mouse(u8),
+    /// Gamepad button bitmask in the `GamepadState::buttons` layout:
+    /// logical elements in the low bits, raw physical buttons (`sdl:bN`)
+    /// from `gamepad_button::RAW_BASE` up.
+    Pad(u64),
+    /// Stick or device-axis deflection as a digital input: the shell
+    /// quantizes every axis into direction bits at half travel, so these
+    /// tokens edge and hold exactly like buttons. Written
+    /// `gamepad:left_y+` / `gamepad:left_y-` for logical stick directions
+    /// or `sdl:aN+` / `sdl:aN-` for raw device axes; a bare axis token
+    /// activates on either direction.
+    PadAxisDigital {
+        axis: PadAxis,
+        sign: AxisDigitalSign,
+    },
+}
+
+/// Direction half an axis-digital binding activates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisDigitalSign {
+    Positive,
+    Negative,
+    Either,
+}
+
+/// Direction bits of one axis inside the shell's quantized digital masks:
+/// `(levels_mask, events_mask)` selects between the logical and raw masks,
+/// and the returned pair is (positive bit, negative bit) within them.
+fn axis_digital_bits(axis: PadAxis) -> (bool, u64, u64) {
+    let (shift, raw) = match axis {
+        PadAxis::LeftX => (0u32, false),
+        PadAxis::LeftY => (2, false),
+        PadAxis::RightX => (4, false),
+        PadAxis::RightY => (6, false),
+        PadAxis::LeftTrigger => (8, false),
+        PadAxis::RightTrigger => (10, false),
+        PadAxis::Raw(index) => (2 * index as u32, true),
+        PadAxis::None => (0, false),
+    };
+    (raw, 1u64 << shift, 1u64 << (shift + 1))
+}
+
+/// Held/edge state of one axis-digital token in a sampled frame.
+fn axis_digital_active(
+    state: &cg_shell::GamepadState,
+    axis: PadAxis,
+    sign: AxisDigitalSign,
+    edge: bool,
+) -> bool {
+    if !state.connected || axis == PadAxis::None {
+        return false;
+    }
+    let (raw, positive, negative) = axis_digital_bits(axis);
+    let levels = match (raw, edge) {
+        (false, false) => state.axis_digital,
+        (false, true) => state.axis_digital_events,
+        (true, false) => state.raw_axis_digital,
+        (true, true) => state.raw_axis_digital_events,
+    };
+    let mask = match sign {
+        AxisDigitalSign::Positive => positive,
+        AxisDigitalSign::Negative => negative,
+        AxisDigitalSign::Either => positive | negative,
+    };
+    levels & mask != 0
+}
+
+/// Parse one mouse-button token body (`left`, `right`, `middle`, `back`,
+/// `forward`, plus the common `lmb`/`x1` aliases).
+fn parse_mouse_button(name: &str) -> Option<u8> {
+    use cg_shell::mouse_button as mb;
+    let compact: String = name
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    Some(match compact.as_str() {
+        "left" | "lmb" | "button1" => mb::LEFT,
+        "right" | "rmb" | "button2" => mb::RIGHT,
+        "middle" | "mmb" | "button3" => mb::MIDDLE,
+        "back" | "x1" | "button4" => mb::BACK,
+        "forward" | "x2" | "button5" => mb::FORWARD,
+        _ => return None,
+    })
+}
+
+/// Parse one unified binding token. Namespaced forms select their input
+/// type explicitly: `keyboard:<chord>`, `mouse:<button>`,
+/// `gamepad:<element>`, `sdl:bN` for a raw physical device button. A bare
+/// token is a keyboard chord (or plain key) for compatibility with the
+/// pre-unification config sections - gamepad and mouse inputs always need
+/// their namespace so tokens like `south` or `back` can never shadow a
+/// keyboard key.
+pub fn parse_binding_input(text: &str) -> Option<BindingInput> {
+    let trimmed = text.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lowered.strip_prefix("sdl:b") {
+        let index: usize = rest.trim().parse().ok()?;
+        return Some(BindingInput::Pad(cg_shell::gamepad_button::raw(index)));
+    }
+    if let Some(rest) = lowered.strip_prefix("sdl:a") {
+        let (index, sign) = parse_axis_digital_suffix(rest)?;
+        return Some(BindingInput::PadAxisDigital {
+            axis: PadAxis::Raw(index),
+            sign,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("gamepad:").or_else(|| trimmed.strip_prefix("Gamepad:"))
+    {
+        let mask = parse_pad_buttons(rest);
+        if mask != 0 {
+            return Some(BindingInput::Pad(mask));
+        }
+        // Not a button element: stick-axis directions digitize as
+        // `gamepad:left_y+` / `-`, bare names activate on either half.
+        let (body, sign) = split_direction_suffix(rest);
+        let axis = parse_pad_axis(body)?;
+        if matches!(axis, PadAxis::None | PadAxis::Raw(_) | PadAxis::LeftTrigger | PadAxis::RightTrigger)
+        {
+            // Triggers already digitize as ordinary pad buttons; raw axes
+            // must use their `sdl:aN` spelling.
+            return None;
+        }
+        return Some(BindingInput::PadAxisDigital { axis, sign });
+    }
+    if let Some(rest) = lowered.strip_prefix("mouse:") {
+        return parse_mouse_button(rest).map(BindingInput::Mouse);
+    }
+    if let Some(rest) = lowered.strip_prefix("keyboard:") {
+        return parse_chord(&trimmed[trimmed.len() - rest.len()..]).map(BindingInput::Key);
+    }
+    parse_chord(trimmed).map(BindingInput::Key)
+}
+
+/// Split a trailing direction sign off an axis token body. The sign must
+/// be the final character so negative numbers or hyphenated names never
+/// confuse it.
+fn split_direction_suffix(body: &str) -> (&str, AxisDigitalSign) {
+    let body = body.trim();
+    if let Some(stripped) = body.strip_suffix('+') {
+        (stripped, AxisDigitalSign::Positive)
+    } else if let Some(stripped) = body.strip_suffix('-') {
+        (stripped, AxisDigitalSign::Negative)
+    } else {
+        (body, AxisDigitalSign::Either)
+    }
+}
+
+/// Parse the `N`/`N+`/`N-` suffix of an `sdl:a` digital token.
+fn parse_axis_digital_suffix(rest: &str) -> Option<(u8, AxisDigitalSign)> {
+    let (digits, sign) = split_direction_suffix(rest);
+    let index: u8 = digits.trim().parse().ok()?;
+    Some((index, sign))
+}
+
 pub fn binding_down(input: &InputState, binding: &str) -> bool {
-    parse_chord(binding).is_some_and(|chord| chord.down(input))
+    match parse_binding_input(binding) {
+        Some(BindingInput::Key(chord)) => chord.down(input),
+        Some(BindingInput::Mouse(bit)) => input.mouse_buttons & bit != 0,
+        Some(BindingInput::Pad(mask)) => {
+            input.gamepad.connected && input.gamepad.buttons & mask != 0
+        }
+        Some(BindingInput::PadAxisDigital { axis, sign }) => {
+            axis_digital_active(&input.gamepad, axis, sign, false)
+        }
+        None => false,
+    }
 }
 
 pub fn binding_edge(input: &InputState, binding: &str) -> bool {
-    parse_chord(binding).is_some_and(|chord| chord.edge(input))
+    match parse_binding_input(binding) {
+        Some(BindingInput::Key(chord)) => chord.edge(input),
+        Some(BindingInput::Mouse(bit)) => input.mouse_button_events & bit != 0,
+        Some(BindingInput::Pad(mask)) => {
+            input.gamepad.connected && input.gamepad.pressed_edge(mask)
+        }
+        Some(BindingInput::PadAxisDigital { axis, sign }) => {
+            axis_digital_active(&input.gamepad, axis, sign, true)
+        }
+        None => false,
+    }
+}
+
+/// Gamepad button bits across every token of an action's binding list -
+/// the input the menu translation layer expresses as key events.
+pub fn action_pad_mask(keybinds: &Keybinds, action: &str) -> u64 {
+    keybinds
+        .keys(action)
+        .iter()
+        .filter_map(|binding| match parse_binding_input(binding) {
+            Some(BindingInput::Pad(mask)) => Some(mask),
+            _ => None,
+        })
+        .fold(0u64, |acc, mask| acc | mask)
+}
+
+/// Held state of any axis-digital token on an action's binding list. The
+/// menu translation layer folds these into its hold-to-scroll activation
+/// so a stick direction bound to `menu_up` repeats exactly like a held
+/// D-pad button.
+pub fn action_axis_digital_down(
+    state: &cg_shell::GamepadState,
+    keybinds: &Keybinds,
+    action: &str,
+) -> bool {
+    keybinds.keys(action).iter().any(|binding| {
+        match parse_binding_input(binding) {
+            Some(BindingInput::PadAxisDigital { axis, sign }) => {
+                axis_digital_active(state, axis, sign, false)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Canonical `gamepad:` token body for a single logical pad button bit -
+/// the inverse of the button half of `parse_pad_buttons`, used when
+/// capture serializes a pressed element into config text.
+pub fn canonical_pad_button_name(bit: u64) -> Option<&'static str> {
+    use cg_shell::gamepad_button as gpb;
+    Some(match bit {
+        gpb::SOUTH => "south",
+        gpb::EAST => "east",
+        gpb::WEST => "west",
+        gpb::NORTH => "north",
+        gpb::LEFT_BUMPER => "left_bumper",
+        gpb::RIGHT_BUMPER => "right_bumper",
+        gpb::BACK => "back",
+        gpb::START => "start",
+        gpb::DPAD_UP => "dpad_up",
+        gpb::DPAD_DOWN => "dpad_down",
+        gpb::DPAD_LEFT => "dpad_left",
+        gpb::DPAD_RIGHT => "dpad_right",
+        gpb::LEFT_TRIGGER => "left_trigger",
+        gpb::RIGHT_TRIGGER => "right_trigger",
+        _ => return None,
+    })
+}
+
+/// Canonical `mouse:` token body for one mouse button bit.
+pub fn canonical_mouse_button_name(bit: u8) -> Option<&'static str> {
+    use cg_shell::mouse_button as mb;
+    Some(match bit {
+        mb::LEFT => "left",
+        mb::RIGHT => "right",
+        mb::MIDDLE => "middle",
+        mb::BACK => "back",
+        mb::FORWARD => "forward",
+        _ => return None,
+    })
+}
+
+/// Canonical axis-digital token for one axis source and direction, the
+/// spelling `parse_binding_input` reads back: `gamepad:left_y+` for
+/// logical stick directions, `sdl:a3-` for raw device axes.
+pub fn canonical_axis_digital_token(axis: PadAxis, positive: bool) -> Option<String> {
+    let sign = if positive { "+" } else { "-" };
+    let body = match axis {
+        PadAxis::LeftX => format!("gamepad:left_x{sign}"),
+        PadAxis::LeftY => format!("gamepad:left_y{sign}"),
+        PadAxis::RightX => format!("gamepad:right_x{sign}"),
+        PadAxis::RightY => format!("gamepad:right_y{sign}"),
+        PadAxis::LeftTrigger => "gamepad:left_trigger".to_string(),
+        PadAxis::RightTrigger => "gamepad:right_trigger".to_string(),
+        PadAxis::Raw(index) => format!("sdl:a{index}{sign}"),
+        PadAxis::None => return None,
+    };
+    Some(body)
+}
+
+/// Scan a sampled frame for the dominant axis deflection and return its
+/// canonical digital token. Noise rejection is the digitize threshold
+/// itself: the shell only raises direction bits past half travel, so the
+/// small unintended wobble a stick pick up sideways never digitizes.
+/// Among the active directions the greatest raw deflection wins, so a
+/// slightly diagonal push still selects the intended axis. Logical stick
+/// axes are preferred over raw device axes when both digitize - the raw
+/// channel duplicates the same physical stick on a standard gamepad, and
+/// the logical token is the portable spelling.
+pub fn capture_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
+    if !state.connected {
+        return None;
+    }
+    let logical = [
+        (PadAxis::LeftX, state.left_stick[0], 0u32),
+        (PadAxis::LeftY, state.left_stick[1], 2),
+        (PadAxis::RightX, state.right_stick[0], 4),
+        (PadAxis::RightY, state.right_stick[1], 6),
+    ];
+    let mut best: Option<(PadAxis, f32, bool)> = None;
+    for (axis, value, shift) in logical {
+        let active_positive = state.axis_digital & (1 << shift) != 0;
+        let active_negative = state.axis_digital & (1 << (shift + 1)) != 0;
+        if !(active_positive || active_negative) {
+            continue;
+        }
+        if best.is_none_or(|(_, magnitude, _)| value.abs() > magnitude) {
+            best = Some((axis, value.abs(), active_positive));
+        }
+    }
+    if let Some((axis, _, positive)) = best {
+        return canonical_axis_digital_token(axis, positive);
+    }
+    let mut best_raw: Option<(u8, f32, bool)> = None;
+    for index in 0..cg_shell::RAW_AXIS_COUNT {
+        let value = state.raw_axes[index];
+        let active_positive = state.raw_axis_digital & (1 << (2 * index)) != 0;
+        let active_negative = state.raw_axis_digital & (1 << (2 * index + 1)) != 0;
+        if !(active_positive || active_negative) {
+            continue;
+        }
+        if best_raw.is_none_or(|(_, magnitude, _)| value.abs() > magnitude) {
+            best_raw = Some((index as u8, value.abs(), active_positive));
+        }
+    }
+    let (index, _, positive) = best_raw?;
+    canonical_axis_digital_token(PadAxis::Raw(index), positive)
+}
+
+/// Legacy `[gamepad] button_*` keys and the shared action they migrate
+/// into. The unified binding table keeps one line per action; these keys
+/// still parse so existing config files keep working, their tokens appended
+/// to the action's list as namespaced gamepad alternatives.
+pub(crate) const LEGACY_BUTTON_ACTIONS: &[(&str, &str)] = &[
+    ("button_fire", "fire"),
+    ("button_target_cycle", "target_cycle"),
+    ("button_target_break", "target_break"),
+    ("button_target_priority", "target_mode_toggle"),
+    ("button_weapon_cycle_next", "weapon_cycle_next"),
+    ("button_weapon_cycle_previous", "weapon_cycle_previous"),
+    ("button_collective_up", "collective_up"),
+    ("button_collective_down", "collective_down"),
+    ("button_collective_full", "collective_momentary_up"),
+    ("button_collective_zero", "collective_momentary_down"),
+    ("button_landing_gear", "landing_gear"),
+    ("button_bay_doors", "bay_doors"),
+    ("button_waypoint_cycle", "waypoint_cycle"),
+    ("button_view_cycle_next", "view_cycle_next"),
+    ("button_view_cycle_previous", "view_cycle_previous"),
+    ("button_mission_exit", "mission_exit"),
+    ("button_pause", "sim_pause"),
+    ("button_mission_end", "mission_end"),
+    ("button_debrief_restart", "debrief_restart"),
+    ("button_debrief_exit", "debrief_exit"),
+    ("button_mp_respawn", "mp_respawn"),
+    ("button_menu_up", "menu_up"),
+    ("button_menu_down", "menu_down"),
+    ("button_menu_left", "menu_left"),
+    ("button_menu_right", "menu_right"),
+    ("button_menu_accept", "menu_accept"),
+    ("button_menu_back", "menu_back"),
+    ("button_menu_tab_left", "menu_tab_left"),
+    ("button_menu_tab_right", "menu_tab_right"),
+];
+
+/// Canonical namespaced text for one legacy gamepad token. Bare element
+/// names and aliases (`south`, `a`, `cross`) normalize to `gamepad:<name>`;
+/// `sdl:bN` tokens keep their raw form. Unknown tokens drop out.
+fn canonical_pad_token(token: &str) -> Option<String> {
+    let compact: String = token
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(raw) = compact.strip_prefix("sdl:b") {
+        return raw.parse::<usize>().ok().map(|index| format!("sdl:b{index}"));
+    }
+    let body = compact.strip_prefix("gamepad:").unwrap_or(&compact);
+    let canonical = match body {
+        "south" | "a" | "cross" => "south",
+        "east" | "b" | "circle" => "east",
+        "west" | "x" | "square" => "west",
+        "north" | "y" | "triangle" => "north",
+        "leftbumper" | "lb" => "left_bumper",
+        "rightbumper" | "rb" => "right_bumper",
+        "back" | "select" => "back",
+        "start" => "start",
+        "dpadup" => "dpad_up",
+        "dpaddown" => "dpad_down",
+        "dpadleft" => "dpad_left",
+        "dpadright" => "dpad_right",
+        "lefttrigger" | "lt" => "left_trigger",
+        "righttrigger" | "rt" => "right_trigger",
+        _ => return None,
+    };
+    Some(format!("gamepad:{canonical}"))
+}
+
+/// Load the unified binding table: the standard `Keybinds::from_config`
+/// sections plus any legacy `[gamepad] button_*` keys folded into their
+/// shared actions as namespaced alternatives. New config should bind every
+/// input type directly on the action lines; the legacy keys keep working so
+/// existing comanche.cfg files do not break.
+pub fn unified_keybinds(config: Option<&cg_core::Config>) -> Keybinds {
+    let mut keybinds = Keybinds::from_config(config);
+    let Some(config) = config else {
+        return keybinds;
+    };
+    for (legacy_key, action) in LEGACY_BUTTON_ACTIONS {
+        let Some(value) = config.get("gamepad", legacy_key) else {
+            continue;
+        };
+        let mut keys: Vec<String> = keybinds.keys(action).to_vec();
+        for token in value.split(',') {
+            let Some(canonical) = canonical_pad_token(token) else {
+                continue;
+            };
+            if !keys.iter().any(|existing| existing == &canonical) {
+                keys.push(canonical);
+            }
+        }
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        keybinds.set_keys(action, &refs);
+    }
+    keybinds
 }
 
 pub fn action_down(input: &InputState, keybinds: &Keybinds, action: &str) -> bool {
@@ -521,6 +941,40 @@ pub fn action_event_matches(
         .keys(action)
         .iter()
         .any(|binding| parse_chord(binding).is_some_and(|chord| chord.event_matches(input, event)))
+}
+
+/// Unified per-quantum press count for an action: keyboard typematic events
+/// count individually like the oracle's count byte, while gamepad and mouse
+/// press edges contribute at most one each per quantum (they have no
+/// typematic channel). Multiple simultaneously hit pad bindings still count
+/// once - the count is semantic presses, not binding hits.
+pub fn action_press_count(input: &InputState, keybinds: &Keybinds, action: &str) -> u32 {
+    let count = action_event_count(input, keybinds, action);
+    let mut pad_hit = false;
+    let mut mouse_hit = false;
+    for binding in keybinds.keys(action) {
+        match parse_binding_input(binding) {
+            Some(BindingInput::Pad(mask)) => {
+                if input.gamepad.connected && input.gamepad.pressed_edge(mask) {
+                    pad_hit = true;
+                }
+            }
+            Some(BindingInput::Mouse(bit)) => {
+                if input.mouse_button_events & bit != 0 {
+                    mouse_hit = true;
+                }
+            }
+            Some(BindingInput::PadAxisDigital { axis, sign }) => {
+                // Axis-direction digitals have no typematic channel either:
+                // one semantic press per quantum like a pad button.
+                if axis_digital_active(&input.gamepad, axis, sign, true) {
+                    pad_hit = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    count + u32::from(pad_hit) + u32::from(mouse_hit)
 }
 
 /// An oracle control-record hit rectangle: the `(x0, y0, x1, y1)` dword quad
@@ -873,6 +1327,7 @@ impl PadAxisBinding {
         }
     }
 
+    #[cfg(test)]
     pub fn single(axis: PadAxis) -> Self {
         PadAxisBinding {
             alternatives: [axis, PadAxis::None, PadAxis::None, PadAxis::None],
@@ -1083,17 +1538,6 @@ pub fn pad_button_hint(mask: u64) -> String {
     }
 }
 
-/// Edge test for a host-shell pad binding. Unlike menu translation, mission
-/// actions consume the pad edge directly so they remain independent of the
-/// keyboard keybind table.
-pub fn pad_binding_edge(
-    state: &cg_shell::GamepadState,
-    settings: &GamepadSettings,
-    buttons: u64,
-) -> bool {
-    settings.enabled && state.connected && state.pressed_edge(buttons)
-}
-
 /// Host-independent gamepad settings, loadable from `[gamepad]` in
 /// comanche.cfg. Every axis assignment, button binding, per-axis
 /// sensitivity, and per-axis inversion is data. Sensitivity multiplies
@@ -1134,67 +1578,6 @@ pub struct GamepadSettings {
     pub invert_collective: bool,
     /// Collective lever rate in 10-bit units per tick at full adjustment.
     pub collective_rate: i32,
-    /// Button binding bitmasks in `GamepadState::buttons` bit positions:
-    /// logical elements in bits 0..=13, raw physical buttons (`sdl:bN`)
-    /// from bit `gamepad_button::RAW_BASE` up. Every binding compiles
-    /// unbound — a key absent from `[gamepad]` is unmapped, so no button
-    /// ever acts through a compiled default.
-    pub fire_buttons: u64,
-    pub target_cycle_buttons: u64,
-    pub target_break_buttons: u64,
-    /// Priority-targeting mode toggle joining the keyboard
-    /// `target_mode_toggle` action (oracle Q): flips TRGT PRIORITY on/off.
-    pub target_priority_buttons: u64,
-    pub weapon_next_buttons: u64,
-    pub weapon_prev_buttons: u64,
-    /// Momentary rate adjustment of the persistent collective lever.
-    pub collective_up_buttons: u64,
-    pub collective_down_buttons: u64,
-    /// Momentary endpoint overrides joining the keyboard endpoint actions.
-    pub collective_full_buttons: u64,
-    pub collective_zero_buttons: u64,
-    /// Flight-system actuator edges joining the keyboard `landing_gear` and
-    /// `bay_doors` actions.
-    pub gear_buttons: u64,
-    pub bay_door_buttons: u64,
-    /// Waypoint-cycle edge joining the keyboard `waypoint_cycle` action
-    /// (oracle W).
-    pub waypoint_buttons: u64,
-    /// Camera view-cycle edges stepping the configured `[camera] view_cycle`
-    /// list forward/backward - the non-oracle convenience pairing of the
-    /// keyboard `view_cycle_next`/`view_cycle_previous` actions.
-    pub view_next_buttons: u64,
-    pub view_prev_buttons: u64,
-    /// In-mission menu activation binding. This is host-shell input, never
-    /// simulation input: the mission layer translates its press edge into
-    /// the same key event the keyboard `mission_exit` action produces.
-    pub mission_exit_buttons: u64,
-    /// Host-shell mission action bindings consumed directly at their
-    /// matching input contexts. They mirror the keyboard `sim_pause`,
-    /// `mission_end`, debrief, and multiplayer-respawn actions without
-    /// depending on the keyboard keybind table.
-    pub pause_buttons: u64,
-    pub mission_end_buttons: u64,
-    pub debrief_restart_buttons: u64,
-    pub debrief_exit_buttons: u64,
-    pub mp_respawn_buttons: u64,
-    /// Menu navigation bindings. These are host-shell bindings, never
-    /// simulation input: most menu surfaces translate them into the same
-    /// key events the keyboard `menu_*` actions produce. `menu_left`/
-    /// `menu_right` keep that shared meaning everywhere except BAR0, where
-    /// the in-flight escape menu splits them by focus level: tab steps on
-    /// the category bar, option values inside the dropped submenu.
-    pub menu_up_buttons: u64,
-    pub menu_down_buttons: u64,
-    pub menu_left_buttons: u64,
-    pub menu_right_buttons: u64,
-    pub menu_accept_buttons: u64,
-    pub menu_back_buttons: u64,
-    /// BAR0 category-step bindings. The escape menu consumes these edges
-    /// directly so the shoulder buttons can step tabs alongside the D-pad's
-    /// left/right pair; other menu surfaces ignore them.
-    pub menu_tab_left_buttons: u64,
-    pub menu_tab_right_buttons: u64,
     /// Analog axis whose vertical travel steps the menu selection. Stick
     /// axes report up positive, matching the `menu_up` direction.
     pub menu_axis: PadAxisBinding,
@@ -1223,35 +1606,6 @@ impl Default for GamepadSettings {
             collective_endpoint_margin: 0.0,
             invert_collective: false,
             collective_rate: 8,
-            fire_buttons: 0,
-            target_cycle_buttons: 0,
-            target_break_buttons: 0,
-            target_priority_buttons: 0,
-            weapon_next_buttons: 0,
-            weapon_prev_buttons: 0,
-            collective_up_buttons: 0,
-            collective_down_buttons: 0,
-            collective_full_buttons: 0,
-            collective_zero_buttons: 0,
-            gear_buttons: 0,
-            bay_door_buttons: 0,
-            waypoint_buttons: 0,
-            view_next_buttons: 0,
-            view_prev_buttons: 0,
-            mission_exit_buttons: 0,
-            pause_buttons: 0,
-            mission_end_buttons: 0,
-            debrief_restart_buttons: 0,
-            debrief_exit_buttons: 0,
-            mp_respawn_buttons: 0,
-            menu_up_buttons: 0,
-            menu_down_buttons: 0,
-            menu_left_buttons: 0,
-            menu_right_buttons: 0,
-            menu_accept_buttons: 0,
-            menu_back_buttons: 0,
-            menu_tab_left_buttons: 0,
-            menu_tab_right_buttons: 0,
             menu_axis: PadAxisBinding::unbound(),
         }
     }
@@ -1261,13 +1615,6 @@ impl GamepadSettings {
     fn axis_or(config: &cg_core::Config, key: &str, default: PadAxisBinding) -> PadAxisBinding {
         match config.get("gamepad", key) {
             Some(text) => parse_pad_axis_binding(text),
-            None => default,
-        }
-    }
-
-    fn buttons_or(config: &cg_core::Config, key: &str, default: u64) -> u64 {
-        match config.get("gamepad", key) {
-            Some(text) => parse_pad_buttons(text),
             None => default,
         }
     }
@@ -1323,83 +1670,6 @@ impl GamepadSettings {
             settings.collective_rate = c
                 .int_or("gamepad", "collective_rate", settings.collective_rate)
                 .max(1);
-            settings.fire_buttons = Self::buttons_or(c, "button_fire", settings.fire_buttons);
-            settings.target_cycle_buttons =
-                Self::buttons_or(c, "button_target_cycle", settings.target_cycle_buttons);
-            settings.target_break_buttons =
-                Self::buttons_or(c, "button_target_break", settings.target_break_buttons);
-            settings.target_priority_buttons = Self::buttons_or(
-                c,
-                "button_target_priority",
-                settings.target_priority_buttons,
-            );
-            settings.weapon_next_buttons =
-                Self::buttons_or(c, "button_weapon_cycle_next", settings.weapon_next_buttons);
-            settings.weapon_prev_buttons = Self::buttons_or(
-                c,
-                "button_weapon_cycle_previous",
-                settings.weapon_prev_buttons,
-            );
-            settings.collective_up_buttons =
-                Self::buttons_or(c, "button_collective_up", settings.collective_up_buttons);
-            settings.collective_down_buttons = Self::buttons_or(
-                c,
-                "button_collective_down",
-                settings.collective_down_buttons,
-            );
-            settings.collective_full_buttons = Self::buttons_or(
-                c,
-                "button_collective_full",
-                settings.collective_full_buttons,
-            );
-            settings.collective_zero_buttons = Self::buttons_or(
-                c,
-                "button_collective_zero",
-                settings.collective_zero_buttons,
-            );
-            settings.gear_buttons =
-                Self::buttons_or(c, "button_landing_gear", settings.gear_buttons);
-            settings.bay_door_buttons =
-                Self::buttons_or(c, "button_bay_doors", settings.bay_door_buttons);
-            settings.waypoint_buttons =
-                Self::buttons_or(c, "button_waypoint_cycle", settings.waypoint_buttons);
-            settings.view_next_buttons =
-                Self::buttons_or(c, "button_view_cycle_next", settings.view_next_buttons);
-            settings.view_prev_buttons = Self::buttons_or(
-                c,
-                "button_view_cycle_previous",
-                settings.view_prev_buttons,
-            );
-            settings.mission_exit_buttons =
-                Self::buttons_or(c, "button_mission_exit", settings.mission_exit_buttons);
-            settings.pause_buttons = Self::buttons_or(c, "button_pause", settings.pause_buttons);
-            settings.mission_end_buttons =
-                Self::buttons_or(c, "button_mission_end", settings.mission_end_buttons);
-            settings.debrief_restart_buttons = Self::buttons_or(
-                c,
-                "button_debrief_restart",
-                settings.debrief_restart_buttons,
-            );
-            settings.debrief_exit_buttons =
-                Self::buttons_or(c, "button_debrief_exit", settings.debrief_exit_buttons);
-            settings.mp_respawn_buttons =
-                Self::buttons_or(c, "button_mp_respawn", settings.mp_respawn_buttons);
-            settings.menu_up_buttons =
-                Self::buttons_or(c, "button_menu_up", settings.menu_up_buttons);
-            settings.menu_down_buttons =
-                Self::buttons_or(c, "button_menu_down", settings.menu_down_buttons);
-            settings.menu_left_buttons =
-                Self::buttons_or(c, "button_menu_left", settings.menu_left_buttons);
-            settings.menu_right_buttons =
-                Self::buttons_or(c, "button_menu_right", settings.menu_right_buttons);
-            settings.menu_accept_buttons =
-                Self::buttons_or(c, "button_menu_accept", settings.menu_accept_buttons);
-            settings.menu_back_buttons =
-                Self::buttons_or(c, "button_menu_back", settings.menu_back_buttons);
-            settings.menu_tab_left_buttons =
-                Self::buttons_or(c, "button_menu_tab_left", settings.menu_tab_left_buttons);
-            settings.menu_tab_right_buttons =
-                Self::buttons_or(c, "button_menu_tab_right", settings.menu_tab_right_buttons);
             settings.menu_axis = Self::axis_or(c, "menu_axis", settings.menu_axis);
         }
         settings
@@ -1530,48 +1800,91 @@ pub struct MenuPadEdges {
 /// throw so resting stick drift cannot move the selection.
 const MENU_AXIS_THRESHOLD: f32 = 0.5;
 
-/// Quantize the configured menu axis into -1 (down), 0 (centred), +1 (up)
-/// and edge it against the previous quantized direction held by the caller.
+/// Hold-to-scroll timing for menu navigation: the first step is immediate,
+/// the input then rests quiet for the delay, and further steps repeat at
+/// the rate while the input stays held. At 60 Hz this is a 400 ms delay
+/// and a step every 133 ms - the keyboard typematic channel produces a
+/// comparable cadence through the OS, so pad and keyboard long-list
+/// scrolling feel alike.
+const MENU_NAV_DELAY_TICKS: u16 = 24;
+const MENU_NAV_RATE_TICKS: u16 = 8;
+
+/// Menu-navigation direction indexes in the hold counter table.
+const DIR_UP: usize = 0;
+const DIR_DOWN: usize = 1;
+const DIR_LEFT: usize = 2;
+const DIR_RIGHT: usize = 3;
+const DIR_TAB_LEFT: usize = 4;
+const DIR_TAB_RIGHT: usize = 5;
+
+/// Caller-held menu-navigation state: one hold counter per direction,
+/// driving the delay-then-repeat scroll cadence. The pad has no typematic
+/// channel of its own, so the repetition is synthesized here from the held
+/// level; keyboard navigation repeats through the OS typematic events in
+/// the ordinary key stream.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MenuPadNav {
+    hold: [u16; 6],
+}
+
+impl MenuPadNav {
+    /// Advance one direction's hold counter and report whether it produces
+    /// a navigation step this quantum: immediately on activation, then
+    /// every `MENU_NAV_RATE_TICKS` once past `MENU_NAV_DELAY_TICKS`.
+    fn step(&mut self, direction: usize, active: bool) -> bool {
+        if !active {
+            self.hold[direction] = 0;
+            return false;
+        }
+        let held = self.hold[direction];
+        self.hold[direction] = held.saturating_add(1);
+        held == 0 || (held >= MENU_NAV_DELAY_TICKS && (held - MENU_NAV_DELAY_TICKS) % MENU_NAV_RATE_TICKS == 0)
+    }
+}
+
+/// Quantize the configured menu axis into the up/down activation pair and
+/// edge every direction through the caller's hold-to-scroll state. Button
+/// activations come from the unified binding table: whatever gamepad
+/// tokens the `menu_*` actions carry are the pad's menu navigation.
 pub fn menu_pad_edges(
     state: &cg_shell::GamepadState,
+    keybinds: &Keybinds,
     settings: &GamepadSettings,
-    axis_dir: &mut i8,
+    nav: &mut MenuPadNav,
 ) -> MenuPadEdges {
     let mut edges = MenuPadEdges::default();
     if !settings.enabled || !state.connected {
-        *axis_dir = 0;
+        *nav = MenuPadNav::default();
         return edges;
     }
-    let events = state.button_events;
-    edges.up = events & settings.menu_up_buttons != 0;
-    edges.down = events & settings.menu_down_buttons != 0;
-    edges.left = events & settings.menu_left_buttons != 0;
-    edges.right = events & settings.menu_right_buttons != 0;
-    edges.accept = events & settings.menu_accept_buttons != 0;
-    edges.back = events & settings.menu_back_buttons != 0;
-    edges.tab_left = events & settings.menu_tab_left_buttons != 0;
-    edges.tab_right = events & settings.menu_tab_right_buttons != 0;
+    // The menu axis rides the same hold-to-scroll state as the buttons:
+    // deflection past the threshold activates up/down exactly like a held
+    // D-pad direction. Stick axes report up positive, so +1 is menu-up.
+    let mut axis_up = false;
+    let mut axis_down = false;
     if let Some((_axis, value)) = settings
         .menu_axis
         .resolve(state, MENU_AXIS_THRESHOLD)
     {
-        // Stick axes report up positive, so +1 is menu-up.
-        let dir = if value >= MENU_AXIS_THRESHOLD {
-            1
-        } else if value <= -MENU_AXIS_THRESHOLD {
-            -1
-        } else {
-            0
-        };
-        if dir != 0 && dir != *axis_dir {
-            if dir > 0 {
-                edges.up = true;
-            } else {
-                edges.down = true;
-            }
-        }
-        *axis_dir = dir;
+        axis_up = value >= MENU_AXIS_THRESHOLD;
+        axis_down = value <= -MENU_AXIS_THRESHOLD;
     }
+    let held = state.buttons;
+    let events = state.button_events;
+    let direction_active = |action: &str| {
+        held & action_pad_mask(keybinds, action) != 0
+            || action_axis_digital_down(state, keybinds, action)
+    };
+    edges.up = nav.step(DIR_UP, direction_active("menu_up") || axis_up);
+    edges.down = nav.step(DIR_DOWN, direction_active("menu_down") || axis_down);
+    edges.left = nav.step(DIR_LEFT, direction_active("menu_left"));
+    edges.right = nav.step(DIR_RIGHT, direction_active("menu_right"));
+    edges.tab_left = nav.step(DIR_TAB_LEFT, direction_active("menu_tab_left"));
+    edges.tab_right = nav.step(DIR_TAB_RIGHT, direction_active("menu_tab_right"));
+    // Accept/back are activation inputs, not scroll directions: they fire
+    // on the press edge only, with no auto-repeat.
+    edges.accept = events & action_pad_mask(keybinds, "menu_accept") != 0;
+    edges.back = events & action_pad_mask(keybinds, "menu_back") != 0;
     edges
 }
 
@@ -1622,10 +1935,11 @@ fn push_menu_pad_key_events(events: &mut Vec<Key>, edges: MenuPadEdges, horizont
 /// pad contributed no edges so idle frames skip the clone.
 pub fn menu_gamepad_input(
     input: &InputState,
+    keybinds: &Keybinds,
     settings: &GamepadSettings,
-    axis_dir: &mut i8,
+    nav: &mut MenuPadNav,
 ) -> Option<InputState> {
-    let edges = menu_pad_edges(&input.gamepad, settings, axis_dir);
+    let edges = menu_pad_edges(&input.gamepad, keybinds, settings, nav);
     if !edges.any() {
         return None;
     }
@@ -1636,6 +1950,8 @@ pub fn menu_gamepad_input(
         events,
         quit: input.quit,
         gamepad: input.gamepad,
+        mouse_buttons: input.mouse_buttons,
+        mouse_button_events: input.mouse_button_events,
     })
 }
 
@@ -1650,23 +1966,27 @@ pub fn menu_gamepad_input(
 /// shared arrow-key stream cannot express.
 pub fn mission_menu_gamepad_input(
     input: &InputState,
+    keybinds: &Keybinds,
     settings: &GamepadSettings,
-    axis_dir: &mut i8,
+    nav: &mut MenuPadNav,
     menu_open: bool,
 ) -> (Option<InputState>, MenuPadEdges) {
     let mut edges = MenuPadEdges::default();
     if !settings.enabled || !input.gamepad.connected {
-        *axis_dir = 0;
+        *nav = MenuPadNav::default();
         return (None, edges);
     }
     let mut events: Option<Vec<Key>> = None;
-    if input.gamepad.pressed_edge(settings.mission_exit_buttons) {
+    if input
+        .gamepad
+        .pressed_edge(action_pad_mask(keybinds, "mission_exit"))
+    {
         events
             .get_or_insert_with(|| input.events.clone())
             .push(Key::Escape);
     }
     if menu_open {
-        edges = menu_pad_edges(&input.gamepad, settings, axis_dir);
+        edges = menu_pad_edges(&input.gamepad, keybinds, settings, nav);
         if edges.up || edges.down || edges.accept || edges.back {
             let events = events.get_or_insert_with(|| input.events.clone());
             push_menu_pad_key_events(events, edges, false);
@@ -1678,6 +1998,8 @@ pub fn mission_menu_gamepad_input(
             events,
             quit: input.quit,
             gamepad: input.gamepad,
+            mouse_buttons: input.mouse_buttons,
+            mouse_button_events: input.mouse_button_events,
         }),
         edges,
     )
@@ -1932,42 +2254,59 @@ impl FlightInputIntegrator {
     }
 }
 
-/// The standard-gamepad layout the example config documents. Bindings
-/// compile unbound, so behavioral tests wire this layout explicitly.
+/// The standard-gamepad tuning layout the example config documents:
+/// stick axes on the left stick and right-stick X. Bindings compile
+/// unbound, so behavioral tests wire the layout explicitly.
 #[cfg(test)]
 pub(crate) fn stock_gamepad_settings() -> GamepadSettings {
-    use cg_shell::gamepad_button as gpb;
     GamepadSettings {
         pitch_axis: PadAxisBinding::single(PadAxis::LeftY),
         roll_axis: PadAxisBinding::single(PadAxis::LeftX),
         yaw_axis: PadAxisBinding::single(PadAxis::RightX),
-        fire_buttons: gpb::RIGHT_TRIGGER | gpb::SOUTH,
-        target_cycle_buttons: gpb::WEST,
-        target_break_buttons: gpb::EAST,
-        target_priority_buttons: gpb::DPAD_LEFT,
-        weapon_next_buttons: gpb::NORTH,
-        weapon_prev_buttons: gpb::BACK,
-        collective_full_buttons: gpb::DPAD_UP,
-        collective_zero_buttons: gpb::DPAD_DOWN,
-        view_next_buttons: gpb::RIGHT_BUMPER,
-        view_prev_buttons: gpb::LEFT_BUMPER,
-        mission_exit_buttons: gpb::START,
-        pause_buttons: gpb::BACK,
-        mission_end_buttons: gpb::SOUTH,
-        debrief_restart_buttons: gpb::SOUTH,
-        debrief_exit_buttons: gpb::EAST,
-        mp_respawn_buttons: gpb::SOUTH,
-        menu_up_buttons: gpb::DPAD_UP,
-        menu_down_buttons: gpb::DPAD_DOWN,
-        menu_left_buttons: gpb::DPAD_LEFT,
-        menu_right_buttons: gpb::DPAD_RIGHT,
-        menu_accept_buttons: gpb::SOUTH,
-        menu_back_buttons: gpb::EAST,
-        menu_tab_left_buttons: gpb::LEFT_BUMPER,
-        menu_tab_right_buttons: gpb::RIGHT_BUMPER,
         menu_axis: PadAxisBinding::single(PadAxis::LeftY),
         ..GamepadSettings::default()
     }
+}
+
+/// The standard-gamepad button layout as unified action bindings - the
+/// same assignments the example config documents, expressed as `gamepad:`
+/// tokens appended to the oracle keyboard defaults. Behavioral tests use
+/// this wherever the pre-unification suite wired `button_*` masks.
+#[cfg(test)]
+pub(crate) fn stock_unified_keybinds() -> Keybinds {
+    let mut keybinds = Keybinds::defaults();
+    for (action, pads) in [
+        ("fire", "gamepad:right_trigger,gamepad:south"),
+        ("target_cycle", "gamepad:west"),
+        ("target_break", "gamepad:east"),
+        ("target_mode_toggle", "gamepad:dpad_left"),
+        ("weapon_cycle_next", "gamepad:north"),
+        ("weapon_cycle_previous", "gamepad:back"),
+        ("collective_momentary_up", "gamepad:dpad_up"),
+        ("collective_momentary_down", "gamepad:dpad_down"),
+        ("view_cycle_next", "gamepad:right_bumper"),
+        ("view_cycle_previous", "gamepad:left_bumper"),
+        ("mission_exit", "gamepad:start"),
+        ("sim_pause", "gamepad:back"),
+        ("mission_end", "gamepad:south"),
+        ("debrief_restart", "gamepad:south"),
+        ("debrief_exit", "gamepad:east"),
+        ("mp_respawn", "gamepad:south"),
+        ("menu_up", "gamepad:dpad_up"),
+        ("menu_down", "gamepad:dpad_down"),
+        ("menu_left", "gamepad:dpad_left"),
+        ("menu_right", "gamepad:dpad_right"),
+        ("menu_accept", "gamepad:south"),
+        ("menu_back", "gamepad:east"),
+        ("menu_tab_left", "gamepad:left_bumper"),
+        ("menu_tab_right", "gamepad:right_bumper"),
+    ] {
+        let mut keys: Vec<String> = keybinds.keys(action).to_vec();
+        keys.extend(pads.split(',').map(str::to_string));
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        keybinds.set_keys(action, &refs);
+    }
+    keybinds
 }
 
 #[cfg(test)]
@@ -1981,6 +2320,8 @@ mod tests {
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         }
     }
 
@@ -1990,6 +2331,8 @@ mod tests {
             events: events.to_vec(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         }
     }
 
@@ -2622,6 +2965,111 @@ mod tests {
     }
 
     #[test]
+    fn axis_digital_tokens_parse_evaluate_and_roundtrip() {
+        // Signed halves, bare either-direction forms, and raw axes all
+        // parse into the axis-digital variant.
+        assert_eq!(
+            parse_binding_input("gamepad:left_y+"),
+            Some(BindingInput::PadAxisDigital {
+                axis: PadAxis::LeftY,
+                sign: AxisDigitalSign::Positive,
+            })
+        );
+        assert_eq!(
+            parse_binding_input("gamepad:right_x-"),
+            Some(BindingInput::PadAxisDigital {
+                axis: PadAxis::RightX,
+                sign: AxisDigitalSign::Negative,
+            })
+        );
+        assert_eq!(
+            parse_binding_input("sdl:a3-"),
+            Some(BindingInput::PadAxisDigital {
+                axis: PadAxis::Raw(3),
+                sign: AxisDigitalSign::Negative,
+            })
+        );
+        assert_eq!(
+            parse_binding_input("sdl:a0"),
+            Some(BindingInput::PadAxisDigital {
+                axis: PadAxis::Raw(0),
+                sign: AxisDigitalSign::Either,
+            })
+        );
+        // Triggers stay ordinary pad buttons, and canonical capture text
+        // parses back to the same token.
+        assert!(matches!(
+            parse_binding_input("gamepad:right_trigger"),
+            Some(BindingInput::Pad(_))
+        ));
+        for token in ["gamepad:left_y+", "gamepad:left_x-", "sdl:a2+", "sdl:a5-"] {
+            let Some(BindingInput::PadAxisDigital { axis, sign }) = parse_binding_input(token)
+            else {
+                panic!("{token} must parse as an axis digital");
+            };
+            let positive = sign != AxisDigitalSign::Negative;
+            let canonical = canonical_axis_digital_token(axis, positive).unwrap();
+            assert_eq!(
+                parse_binding_input(&canonical),
+                parse_binding_input(token),
+                "{token} round-trips through {canonical}"
+            );
+        }
+        // Evaluation rides the shell's quantized digital levels, so held
+        // and edge state behave exactly like buttons.
+        let input = InputState {
+            gamepad: cg_shell::GamepadState {
+                connected: true,
+                axis_digital: 1 << 2, // left_y positive
+                axis_digital_events: 1 << 2,
+                raw_axis_digital: 1 << (2 * 3 + 1), // raw a3 negative
+                raw_axis_digital_events: 1 << (2 * 3 + 1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(binding_down(&input, "gamepad:left_y+"));
+        assert!(binding_edge(&input, "gamepad:left_y+"));
+        assert!(!binding_down(&input, "gamepad:left_y-"));
+        assert!(binding_down(&input, "sdl:a3-"));
+        assert!(binding_edge(&input, "sdl:a3-"));
+        assert!(!binding_down(&input, "sdl:a3+"));
+    }
+
+    #[test]
+    fn capture_axis_token_rejects_noise_and_picks_dominant() {
+        // Sub-threshold wobble never digitizes, so capture stays empty.
+        let quiet = cg_shell::GamepadState {
+            connected: true,
+            left_stick: [0.2, -0.15],
+            ..Default::default()
+        };
+        assert_eq!(capture_axis_token(&quiet), None);
+        // A firm push digitizes the shell direction bits; among active
+        // directions the greatest deflection wins the diagonal.
+        let mut push = cg_shell::GamepadState {
+            connected: true,
+            left_stick: [0.55, -0.9],
+            ..Default::default()
+        };
+        push.axis_digital = cg_shell::logical_axis_digital(&push);
+        assert_eq!(capture_axis_token(&push), Some("gamepad:left_y-".to_string()));
+        // Raw-only devices fall to the raw channel with the same rule.
+        let mut raw = cg_shell::GamepadState {
+            connected: true,
+            ..Default::default()
+        };
+        raw.raw_axes[3] = 0.8;
+        raw.raw_axis_digital = cg_shell::raw_axis_digital_levels(&raw.raw_axes);
+        assert_eq!(capture_axis_token(&raw), Some("sdl:a3+".to_string()));
+        // Logical wins when both channels digitize - the portable token.
+        let mut both = raw;
+        both.left_stick = [0.0, 0.7];
+        both.axis_digital = cg_shell::logical_axis_digital(&both);
+        assert_eq!(capture_axis_token(&both), Some("gamepad:left_y+".to_string()));
+    }
+
+    #[test]
     fn structural_audit_main_has_no_physical_game_key_dispatch() {
         // Input dispatch must be action-table driven. These physical-key
         // patterns were the former hard-coded weapon/collective/camera paths
@@ -2814,7 +3262,6 @@ mod tests {
 
     #[test]
     fn gamepad_config_full_mapping_round_trip() {
-        use cg_shell::gamepad_button as gpb;
         let config = cg_core::Config::parse(
             "[gamepad]\n\
              cyclic_pitch_axis = right_y\n\
@@ -2823,25 +3270,7 @@ mod tests {
              collective_axis = left_trigger\n\
              invert_collective = true\n\
              invert_pitch = true\n\
-             pitch_sensitivity_percent = 200\n\
-             button_fire = west,north\n\
-             button_target_cycle = dpad_left\n\
-             button_target_break = dpad_right\n\
-             button_target_priority = dpad_left\n\
-             button_weapon_cycle_next = start\n\
-             button_weapon_cycle_previous = back\n\
-             button_collective_up = dpad_up\n\
-             button_collective_down = dpad_down\n\
-             button_collective_full = left_bumper\n\
-             button_collective_zero = right_bumper\n\
-             button_landing_gear = dpad_down\n\
-             button_bay_doors = dpad_up\n\
-             button_mission_exit = back\n\
-             button_pause = start\n\
-             button_mission_end = north\n\
-             button_debrief_restart = west\n\
-             button_debrief_exit = east\n\
-             button_mp_respawn = dpad_left\n",
+             pitch_sensitivity_percent = 200\n",
         );
         let settings = GamepadSettings::from_config(Some(&config));
         assert_eq!(settings.pitch_axis, PadAxisBinding::single(PadAxis::RightY));
@@ -2858,24 +3287,84 @@ mod tests {
         assert!(
             (settings.roll_sensitivity - ORACLE_JOYSTICK_RESPONSE_MULTIPLIER).abs() < f32::EPSILON
         );
-        assert_eq!(settings.fire_buttons, gpb::WEST | gpb::NORTH);
-        assert_eq!(settings.target_cycle_buttons, gpb::DPAD_LEFT);
-        assert_eq!(settings.target_break_buttons, gpb::DPAD_RIGHT);
-        assert_eq!(settings.target_priority_buttons, gpb::DPAD_LEFT);
-        assert_eq!(settings.weapon_next_buttons, gpb::START);
-        assert_eq!(settings.weapon_prev_buttons, gpb::BACK);
-        assert_eq!(settings.collective_up_buttons, gpb::DPAD_UP);
-        assert_eq!(settings.collective_down_buttons, gpb::DPAD_DOWN);
-        assert_eq!(settings.collective_full_buttons, gpb::LEFT_BUMPER);
-        assert_eq!(settings.collective_zero_buttons, gpb::RIGHT_BUMPER);
-        assert_eq!(settings.gear_buttons, gpb::DPAD_DOWN);
-        assert_eq!(settings.bay_door_buttons, gpb::DPAD_UP);
-        assert_eq!(settings.mission_exit_buttons, gpb::BACK);
-        assert_eq!(settings.pause_buttons, gpb::START);
-        assert_eq!(settings.mission_end_buttons, gpb::NORTH);
-        assert_eq!(settings.debrief_restart_buttons, gpb::WEST);
-        assert_eq!(settings.debrief_exit_buttons, gpb::EAST);
-        assert_eq!(settings.mp_respawn_buttons, gpb::DPAD_LEFT);
+    }
+
+    #[test]
+    fn legacy_button_keys_migrate_into_unified_actions() {
+        use cg_shell::gamepad_button as gpb;
+        let config = cg_core::Config::parse(
+            "[gamepad]\n\
+             button_fire = west,north\n\
+             button_target_cycle = dpad_left\n\
+             button_collective_up = dpad_up\n\
+             button_collective_full = left_bumper\n\
+             button_landing_gear = sdl:b5\n\
+             button_menu_tab_right = right_bumper\n",
+        );
+        let keybinds = unified_keybinds(Some(&config));
+        // Legacy tokens append to the shared action as namespaced gamepad
+        // alternatives alongside the oracle keyboard defaults.
+        let fire = keybinds.keys("fire");
+        assert!(fire.iter().any(|key| key == "Space"));
+        assert!(fire.iter().any(|key| key == "gamepad:west"));
+        assert!(fire.iter().any(|key| key == "gamepad:north"));
+        assert!(keybinds.keys("target_cycle").iter().any(|key| key == "gamepad:dpad_left"));
+        assert!(keybinds.keys("collective_up").iter().any(|key| key == "gamepad:dpad_up"));
+        assert!(
+            keybinds
+                .keys("collective_momentary_up")
+                .iter()
+                .any(|key| key == "gamepad:left_bumper")
+        );
+        assert!(keybinds.keys("landing_gear").iter().any(|key| key == "sdl:b5"));
+        assert!(
+            keybinds
+                .keys("menu_tab_right")
+                .iter()
+                .any(|key| key == "gamepad:right_bumper")
+        );
+        // The migrated tokens are live pad bindings in the unified queries.
+        assert_eq!(action_pad_mask(&keybinds, "fire"), gpb::WEST | gpb::NORTH);
+        // Without legacy keys the actions stay at their compiled defaults.
+        let plain = unified_keybinds(None);
+        assert!(!plain.keys("fire").iter().any(|key| key.starts_with("gamepad:")));
+    }
+
+    #[test]
+    fn unified_action_lines_mix_keyboard_mouse_and_gamepad() {
+        use cg_shell::gamepad_button as gpb;
+        let keybinds = unified_keybinds(Some(&cg_core::Config::parse(
+            "[weapons]\nfire = keyboard:Space,mouse:left,gamepad:right_trigger,sdl:b0\n",
+        )));
+        assert_eq!(keybinds.keys("fire").len(), 4);
+        assert_eq!(action_pad_mask(&keybinds, "fire"), gpb::RIGHT_TRIGGER | gpb::raw(0));
+
+        let mut input = edge(&[Key::Space], &[Key::Space]);
+        assert!(action_edge(&input, &keybinds, "fire"));
+        input.events.clear();
+        input.pressed.clear();
+        assert!(!action_edge(&input, &keybinds, "fire"));
+        input.mouse_button_events = cg_shell::mouse_button::LEFT;
+        assert!(action_edge(&input, &keybinds, "fire"));
+        input.mouse_button_events = 0;
+        input.gamepad = cg_shell::GamepadState {
+            connected: true,
+            buttons: gpb::RIGHT_TRIGGER,
+            button_events: gpb::RIGHT_TRIGGER,
+            ..Default::default()
+        };
+        assert!(action_edge(&input, &keybinds, "fire"));
+        assert!(action_down(&input, &keybinds, "fire"));
+        input.gamepad.button_events = 0;
+        assert!(!action_edge(&input, &keybinds, "fire"), "held is not a fresh edge");
+        assert!(action_down(&input, &keybinds, "fire"));
+        // A raw-device button edges exactly like a logical element.
+        input.gamepad.buttons = gpb::raw(0);
+        input.gamepad.button_events = gpb::raw(0);
+        assert!(action_edge(&input, &keybinds, "fire"));
+        // A disconnected pad never fires pad tokens.
+        input.gamepad.connected = false;
+        assert!(!action_edge(&input, &keybinds, "fire"));
     }
 
     #[test]
@@ -2937,8 +3426,8 @@ mod tests {
         );
         // Explicitly configured `none` must not resurrect defaults.
         let config = cg_core::Config::parse("[gamepad]\nbutton_fire = none\n");
-        let settings = GamepadSettings::from_config(Some(&config));
-        assert_eq!(settings.fire_buttons, 0);
+        let keybinds = unified_keybinds(Some(&config));
+        assert!(!keybinds.keys("fire").iter().any(|key| key.starts_with("gamepad:")));
     }
 
     #[test]
@@ -2949,20 +3438,18 @@ mod tests {
         assert_eq!(pad_button_hint(gpb::SOUTH | gpb::EAST), " (A/B)");
         assert_eq!(pad_button_hint(0), "");
 
-        let state = cg_shell::GamepadState {
+        let keybinds = stock_unified_keybinds();
+        let mut input = edge(&[], &[]);
+        input.gamepad = cg_shell::GamepadState {
             connected: true,
             buttons: gpb::BACK,
             button_events: gpb::BACK,
             ..Default::default()
         };
-        let settings = stock_gamepad_settings();
-        assert!(pad_binding_edge(&state, &settings, settings.pause_buttons));
-        assert!(!pad_binding_edge(&state, &settings, gpb::START));
-        let inactive = cg_shell::GamepadState {
-            connected: false,
-            ..state
-        };
-        assert!(!pad_binding_edge(&inactive, &settings, settings.pause_buttons));
+        assert!(action_edge(&input, &keybinds, "sim_pause"));
+        assert!(!action_edge(&input, &keybinds, "mission_exit"));
+        input.gamepad.connected = false;
+        assert!(!action_edge(&input, &keybinds, "sim_pause"));
     }
 
     #[test]
@@ -3118,99 +3605,117 @@ mod tests {
              menu_axis = right_y\n",
         );
         let settings = GamepadSettings::from_config(Some(&config));
-        assert_eq!(settings.menu_accept_buttons, gpb::NORTH | gpb::WEST);
-        assert_eq!(settings.menu_back_buttons, 0, "`none` disables the binding");
-        assert_eq!(settings.menu_tab_left_buttons, gpb::WEST);
+        assert_eq!(settings.menu_axis, PadAxisBinding::single(PadAxis::RightY));
+        let keybinds = unified_keybinds(Some(&config));
+        assert_eq!(action_pad_mask(&keybinds, "menu_accept"), gpb::NORTH | gpb::WEST);
+        assert_eq!(action_pad_mask(&keybinds, "menu_back"), 0, "`none` disables the binding");
+        assert_eq!(action_pad_mask(&keybinds, "menu_tab_left"), gpb::WEST);
         assert_eq!(
-            settings.menu_tab_right_buttons, 0,
+            action_pad_mask(&keybinds, "menu_tab_right"),
+            0,
             "absent keys are unbound: nothing acts through a compiled default"
         );
-        assert_eq!(settings.menu_axis, PadAxisBinding::single(PadAxis::RightY));
         assert_eq!(
-            settings.menu_up_buttons, 0,
+            action_pad_mask(&keybinds, "menu_up"),
+            0,
             "absent keys are unbound: nothing acts through a compiled default"
         );
         let defaults = GamepadSettings::default();
         assert!(defaults.menu_axis.is_unbound());
-        assert_eq!(defaults.menu_accept_buttons, 0);
-        assert_eq!(defaults.menu_back_buttons, 0);
-        assert_eq!(defaults.menu_tab_left_buttons, 0);
-        assert_eq!(defaults.menu_tab_right_buttons, 0);
-        assert_eq!(defaults.mission_exit_buttons, 0);
-        assert_eq!(defaults.pause_buttons, 0);
-        assert_eq!(defaults.mission_end_buttons, 0);
-        assert_eq!(defaults.debrief_restart_buttons, 0);
-        assert_eq!(defaults.debrief_exit_buttons, 0);
-        assert_eq!(defaults.mp_respawn_buttons, 0);
-        assert_eq!(defaults.fire_buttons, 0);
         assert!(defaults.pitch_axis.is_unbound());
         assert!(defaults.roll_axis.is_unbound());
         assert!(defaults.yaw_axis.is_unbound());
         assert!(defaults.collective_axis.is_unbound());
+        let default_keybinds = Keybinds::defaults();
+        assert_eq!(action_pad_mask(&default_keybinds, "menu_accept"), 0);
+        assert_eq!(action_pad_mask(&default_keybinds, "mission_exit"), 0);
+        assert_eq!(action_pad_mask(&default_keybinds, "fire"), 0);
     }
 
     #[test]
     fn menu_pad_edges_buttons_and_axis() {
         use cg_shell::gamepad_button as gpb;
         let settings = stock_gamepad_settings();
-        let mut axis_dir = 0i8;
-        let state = |events: u64, ly: f32| cg_shell::GamepadState {
+        let keybinds = stock_unified_keybinds();
+        let mut nav = MenuPadNav::default();
+        let state = |buttons: u64, events: u64, ly: f32| cg_shell::GamepadState {
             connected: true,
             left_stick: [0.0, ly],
+            buttons,
             button_events: events,
             ..Default::default()
         };
-        // Button edges map to their configured directions.
+        // Button activations map to their configured directions.
         let edges = menu_pad_edges(
-            &state(gpb::DPAD_DOWN | gpb::SOUTH, 0.0),
+            &state(gpb::DPAD_DOWN | gpb::SOUTH, gpb::DPAD_DOWN | gpb::SOUTH, 0.0),
+            &keybinds,
             &settings,
-            &mut axis_dir,
+            &mut nav,
         );
         assert!(edges.down && edges.accept);
         assert!(!edges.up && !edges.left && !edges.right && !edges.back);
         let bumpers = menu_pad_edges(
-            &state(gpb::LEFT_BUMPER | gpb::RIGHT_BUMPER, 0.0),
+            &state(
+                gpb::LEFT_BUMPER | gpb::RIGHT_BUMPER,
+                gpb::LEFT_BUMPER | gpb::RIGHT_BUMPER,
+                0.0,
+            ),
+            &keybinds,
             &settings,
-            &mut axis_dir,
+            &mut nav,
         );
         assert!(bumpers.tab_left && bumpers.tab_right);
         assert!(
-            !bumpers.any(),
+            !bumpers.up && !bumpers.down && !bumpers.accept && !bumpers.back,
             "tab edges never fold into arrow-key translation"
         );
-        // Stick travel past the threshold edges once, then holds silently.
-        let up = menu_pad_edges(&state(0, 0.8), &settings, &mut axis_dir);
+        // A fresh activation steps immediately.
+        let mut nav = MenuPadNav::default();
+        let up = menu_pad_edges(&state(0, 0, 0.8), &keybinds, &settings, &mut nav);
         assert!(up.up && !up.down);
-        let held = menu_pad_edges(&state(0, 0.8), &settings, &mut axis_dir);
-        assert!(
-            !held.up && !held.down,
-            "holding the stick must not auto-repeat"
-        );
-        // Re-centring re-arms; a full reversal edges immediately.
-        menu_pad_edges(&state(0, 0.0), &settings, &mut axis_dir);
-        let down = menu_pad_edges(&state(0, -0.8), &settings, &mut axis_dir);
+        // Holding stays quiet through the delay, then repeats at the rate.
+        let mut steps = 0;
+        for tick in 1..60 {
+            let edges = menu_pad_edges(&state(0, 0, 0.8), &keybinds, &settings, &mut nav);
+            if edges.up {
+                steps += 1;
+                assert!(
+                    tick >= MENU_NAV_DELAY_TICKS,
+                    "no repeat before the delay: tick {tick}"
+                );
+            }
+        }
+        assert!(steps >= 3, "held input repeats after the delay: {steps}");
+        // Re-centring re-arms; a reversal activates the opposite direction.
+        let mut nav = MenuPadNav::default();
+        menu_pad_edges(&state(0, 0, 0.8), &keybinds, &settings, &mut nav);
+        menu_pad_edges(&state(0, 0, 0.0), &keybinds, &settings, &mut nav);
+        let down = menu_pad_edges(&state(0, 0, -0.8), &keybinds, &settings, &mut nav);
         assert!(down.down && !down.up);
         // Sub-threshold travel and inactive pads produce no edges.
-        let mut axis_dir = 0i8;
-        assert!(!menu_pad_edges(&state(0, 0.4), &settings, &mut axis_dir).up);
+        let mut nav = MenuPadNav::default();
+        assert!(!menu_pad_edges(&state(0, 0, 0.4), &keybinds, &settings, &mut nav).up);
         let disabled = GamepadSettings {
             enabled: false,
             ..GamepadSettings::default()
         };
-        assert!(!menu_pad_edges(&state(gpb::DPAD_UP, 0.9), &disabled, &mut axis_dir).up);
+        assert!(
+            !menu_pad_edges(&state(gpb::DPAD_UP, gpb::DPAD_UP, 0.9), &keybinds, &disabled, &mut nav)
+                .up
+        );
         let disconnected = cg_shell::GamepadState {
             connected: false,
-            ..state(gpb::DPAD_UP, 0.9)
+            ..state(gpb::DPAD_UP, gpb::DPAD_UP, 0.9)
         };
-        assert!(!menu_pad_edges(&disconnected, &settings, &mut axis_dir).up);
-        assert_eq!(axis_dir, 0, "inactive pads reset the axis tracker");
+        assert!(!menu_pad_edges(&disconnected, &keybinds, &settings, &mut nav).up);
     }
 
     #[test]
     fn menu_gamepad_input_preserves_keyboard_events_and_appends_translated_edges() {
         use cg_shell::gamepad_button as gpb;
         let settings = stock_gamepad_settings();
-        let mut axis_dir = 0i8;
+        let keybinds = stock_unified_keybinds();
+        let mut nav = MenuPadNav::default();
         let host_input = InputState {
             pressed: Vec::new(),
             events: vec![Key::Space],
@@ -3221,8 +3726,11 @@ mod tests {
                 button_events: gpb::DPAD_RIGHT | gpb::SOUTH,
                 ..Default::default()
             },
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
-        let translated = menu_gamepad_input(&host_input, &settings, &mut axis_dir).expect("edges");
+        let translated =
+            menu_gamepad_input(&host_input, &keybinds, &settings, &mut nav).expect("edges");
         assert_eq!(
             translated.events,
             vec![Key::Space, Key::ArrowRight, Key::Enter]
@@ -3233,7 +3741,8 @@ mod tests {
     fn mission_gamepad_input_translates_start_and_scopes_navigation_to_open_menu() {
         use cg_shell::gamepad_button as gpb;
         let settings = stock_gamepad_settings();
-        let mut axis_dir = 0i8;
+        let keybinds = stock_unified_keybinds();
+        let mut nav = MenuPadNav::default();
         let host_input = |button_events| InputState {
             pressed: Vec::new(),
             events: vec![Key::Space],
@@ -3244,11 +3753,13 @@ mod tests {
                 button_events,
                 ..Default::default()
             },
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
 
         let start_input = host_input(gpb::START);
         let (translated, _) =
-            mission_menu_gamepad_input(&start_input, &settings, &mut axis_dir, false);
+            mission_menu_gamepad_input(&start_input, &keybinds, &settings, &mut nav, false);
         assert_eq!(
             translated.expect("start edge").events,
             vec![Key::Space, Key::Escape]
@@ -3256,14 +3767,14 @@ mod tests {
 
         let dpad_input = host_input(gpb::DPAD_DOWN);
         assert!(
-            mission_menu_gamepad_input(&dpad_input, &settings, &mut axis_dir, false)
+            mission_menu_gamepad_input(&dpad_input, &keybinds, &settings, &mut nav, false)
                 .0
                 .is_none(),
             "navigation buttons stay available to flight controls while BAR0 is closed"
         );
         let nav_input = host_input(gpb::DPAD_DOWN | gpb::SOUTH);
         let (translated, edges) =
-            mission_menu_gamepad_input(&nav_input, &settings, &mut axis_dir, true);
+            mission_menu_gamepad_input(&nav_input, &keybinds, &settings, &mut nav, true);
         assert_eq!(
             translated.expect("menu edges").events,
             vec![Key::Space, Key::ArrowDown, Key::Enter]
@@ -3271,7 +3782,7 @@ mod tests {
         assert!(edges.down && edges.accept);
         let back_input = host_input(gpb::EAST);
         let (translated, _) =
-            mission_menu_gamepad_input(&back_input, &settings, &mut axis_dir, true);
+            mission_menu_gamepad_input(&back_input, &keybinds, &settings, &mut nav, true);
         assert_eq!(
             translated.expect("back edge").events,
             vec![Key::Space, Key::Escape]
@@ -3282,7 +3793,8 @@ mod tests {
     fn mission_gamepad_input_returns_bar0_horizontal_edges_without_arrow_keys() {
         use cg_shell::gamepad_button as gpb;
         let settings = stock_gamepad_settings();
-        let mut axis_dir = 0i8;
+        let keybinds = stock_unified_keybinds();
+        let mut nav = MenuPadNav::default();
         let host_input = |button_events| InputState {
             pressed: Vec::new(),
             events: Vec::new(),
@@ -3293,12 +3805,14 @@ mod tests {
                 button_events,
                 ..Default::default()
             },
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         // D-pad left/right and the bumpers all stay on raw edges: none of
         // them may leak into the shared arrow-key stream.
         let horizontal = host_input(gpb::DPAD_LEFT | gpb::RIGHT_BUMPER);
         let (translated, edges) =
-            mission_menu_gamepad_input(&horizontal, &settings, &mut axis_dir, true);
+            mission_menu_gamepad_input(&horizontal, &keybinds, &settings, &mut nav, true);
         assert!(
             translated.is_none(),
             "horizontal edges produce no key events"
@@ -3384,6 +3898,8 @@ mod tests {
         assert!(settings.deadzone > 0.0);
         assert!(settings.collective_rate > 0);
         // Every documented key is present so users can see and edit it.
+        // Button bindings are not `[gamepad]` keys at all in the unified
+        // table - they are `gamepad:`/`sdl:bN` tokens on the action lines.
         for key in [
             "enabled",
             "deadzone_percent",
@@ -3401,28 +3917,6 @@ mod tests {
             "collective_endpoint_margin_percent",
             "invert_collective",
             "collective_rate",
-            "button_fire",
-            "button_target_cycle",
-            "button_target_break",
-            "button_target_priority",
-            "button_weapon_cycle_next",
-            "button_weapon_cycle_previous",
-            "button_collective_up",
-            "button_collective_down",
-            "button_collective_full",
-            "button_collective_zero",
-            "button_mission_exit",
-            "button_pause",
-            "button_mission_end",
-            "button_debrief_restart",
-            "button_debrief_exit",
-            "button_mp_respawn",
-            "button_menu_up",
-            "button_menu_down",
-            "button_menu_left",
-            "button_menu_right",
-            "button_menu_accept",
-            "button_menu_back",
             "menu_axis",
         ] {
             assert!(

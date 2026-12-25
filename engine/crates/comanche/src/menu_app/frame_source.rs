@@ -22,6 +22,10 @@ impl FrameSource for GameApp {
                 // CREDITS.PCX and the retail credits text box are native
                 // menus-mode 640×480.
                 MenuScreen::Credits => (640, 480),
+                // The key-binding editor renders through the same
+                // generated-record native menu path as Options: oracle
+                // fonts and chrome instead of the fallback bitmap surface.
+                MenuScreen::HostKeybinds => (640, 480),
                 _ => (320, 200),
             },
             AppMode::Mission { session, .. } => session.frame_size(),

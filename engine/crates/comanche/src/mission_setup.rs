@@ -11,7 +11,7 @@ use crate::{
     audio, camera, cockpit_light, config_store, hud, input, mfd, music_audio,
 };
 use cg_asset::AssetSource;
-use cg_core::{FlightTuning, Keybinds};
+use cg_core::FlightTuning;
 
 // The deterministic mission-construction half lives in `cg-mission-build`,
 // the host-neutral crate shared with `cg-server`. Everything below that name
@@ -1149,7 +1149,7 @@ fn build_mission_session_inner(
     if let Some(model) = cli_flight_model() {
         tuning.flight_model = model;
     }
-    let keybinds = Keybinds::from_config(config.as_ref());
+    let keybinds = input::unified_keybinds(config.as_ref());
     let gamepad_settings = input::GamepadSettings::from_config(config.as_ref());
     let see_blades_from_inside = config
         .as_ref()
@@ -1702,7 +1702,7 @@ fn build_mission_session_inner(
         keybinds,
         input_integrator: FlightInputIntegrator::default(),
         gamepad_settings,
-        menu_axis_dir: 0,
+        menu_pad_nav: input::MenuPadNav::default(),
         camera_system,
         view_cycle,
         // Oracle keyboard throttle centres at 0x200 - the neutral detent

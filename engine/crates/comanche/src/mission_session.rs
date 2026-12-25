@@ -59,9 +59,9 @@ pub(crate) struct MissionSession {
     pub(crate) keybinds: Keybinds,
     pub(crate) input_integrator: FlightInputIntegrator,
     pub(crate) gamepad_settings: input::GamepadSettings,
-    /// Quantized direction of the configured menu axis on the previous BAR0
-    /// input frame, for edge-without-repeat stick navigation.
-    pub(crate) menu_axis_dir: i8,
+    /// Hold-to-scroll state for gamepad menu navigation inside BAR0:
+    /// per-direction hold counters driving the delay-then-repeat cadence.
+    pub(crate) menu_pad_nav: input::MenuPadNav,
     pub(crate) camera_system: camera::CameraSystem,
     /// Ordered camera modes the non-oracle view-cycle input steps through.
     /// Local presentation data - `[camera] view_cycle` in comanche.cfg, or
@@ -827,8 +827,9 @@ impl FrameSource for MissionSession {
         // D-pad on option values and the shoulder buttons on tab steps.
         let (mission_pad_input, bar0_pad_edges) = input::mission_menu_gamepad_input(
             input,
+            &self.keybinds,
             &self.gamepad_settings,
-            &mut self.menu_axis_dir,
+            &mut self.menu_pad_nav,
             self.pause.is_some(),
         );
         let input = mission_pad_input.as_ref().unwrap_or(input);
@@ -845,12 +846,7 @@ impl FrameSource for MissionSession {
         // on the wire the command must travel inside the packed record so
         // every client replays it identically.
         let mut mp_command: Option<cg_core::OracleSpecialCommand> = None;
-        let pause_pad_edge = input::pad_binding_edge(
-            &input.gamepad,
-            &self.gamepad_settings,
-            self.gamepad_settings.pause_buttons,
-        );
-        let pause_toggle = input::action_edge(input, &self.keybinds, SIM_PAUSE) || pause_pad_edge;
+        let pause_toggle = input::action_edge(input, &self.keybinds, SIM_PAUSE);
         let pause_consumed = pause_toggle && !mp_session_active(&self.active_mp_session);
         if pause_consumed {
             self.sim_frozen = !self.sim_frozen;
@@ -904,6 +900,8 @@ impl FrameSource for MissionSession {
                 events: Vec::new(),
                 quit: input.quit,
                 gamepad: Default::default(),
+                mouse_buttons: 0,
+                mouse_button_events: 0,
             };
             input = &menu_captured_input;
         }
@@ -1083,6 +1081,8 @@ impl FrameSource for MissionSession {
                 events: Vec::new(),
                 quit: input.quit,
                 gamepad: input.gamepad,
+                mouse_buttons: input.mouse_buttons,
+                mouse_button_events: 0,
             };
             &filtered_input
         } else {
@@ -1131,7 +1131,6 @@ impl FrameSource for MissionSession {
         };
         let gamepad = input.gamepad;
         let gamepad_active = self.gamepad_settings.enabled && gamepad.connected;
-        let gamepad_buttons = self.gamepad_settings;
 
         // Camera views, zoom, and freelook are action-table commands. Every
         // camera-table mode is independently bindable; the oracle F-key row is
@@ -1141,10 +1140,8 @@ impl FrameSource for MissionSession {
         let mut selected_mode = input::camera_mode_event(input, &self.keybinds);
         let mut cycle_stepped = false;
         if selected_mode.is_none() {
-            let cycle_next = input::action_edge(input, &self.keybinds, "view_cycle_next")
-                || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.view_next_buttons));
-            let cycle_prev = input::action_edge(input, &self.keybinds, "view_cycle_previous")
-                || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.view_prev_buttons));
+            let cycle_next = input::action_edge(input, &self.keybinds, "view_cycle_next");
+            let cycle_prev = input::action_edge(input, &self.keybinds, "view_cycle_previous");
             if cycle_next || cycle_prev {
                 // Cycle-driven selection owns the team-mate roster position
                 // itself; the direct-selection advance below must not run on
@@ -1220,19 +1217,18 @@ impl FrameSource for MissionSession {
                 self.collective = value;
             }
         }
-        // Gamepad collective: the configured rate buttons fly the persistent
-        // lever up/down at the configured rate (a rotorcraft throttle lever
-        // has no analog home on a gamepad), and the configured endpoint
-        // buttons join the momentary endpoint overrides alongside the
-        // keyboard bindings.
+        // Collective rate actions fly the persistent lever up/down at the
+        // configured rate (a rotorcraft throttle lever has no analog home
+        // on a digital input); they are unbound by default and exist for
+        // gamepad buttons or user keyboard chords.
+        if input::action_down(input, &self.keybinds, "collective_up") {
+            self.collective =
+                (self.collective + self.gamepad_settings.collective_rate).min(1_023);
+        }
+        if input::action_down(input, &self.keybinds, "collective_down") {
+            self.collective = (self.collective - self.gamepad_settings.collective_rate).max(0);
+        }
         if gamepad_active {
-            if gamepad.down(gamepad_buttons.collective_up_buttons) {
-                self.collective =
-                    (self.collective + self.gamepad_settings.collective_rate).min(1_023);
-            }
-            if gamepad.down(gamepad_buttons.collective_down_buttons) {
-                self.collective = (self.collective - self.gamepad_settings.collective_rate).max(0);
-            }
             // A configured collective axis is position-style and
             // authoritative: it overrides the lever every tick.
             if let Some(lever) =
@@ -1244,11 +1240,8 @@ impl FrameSource for MissionSession {
         // Collective up/down are momentary endpoint overrides: they do not
         // rewrite the persistent lever selected by the detents. The down
         // branch dominates when both endpoint actions are held.
-        let collective_up = input::action_down(input, &self.keybinds, "collective_momentary_up")
-            || (gamepad_active && gamepad.down(gamepad_buttons.collective_full_buttons));
-        let collective_down =
-            input::action_down(input, &self.keybinds, "collective_momentary_down")
-                || (gamepad_active && gamepad.down(gamepad_buttons.collective_zero_buttons));
+        let collective_up = input::action_down(input, &self.keybinds, "collective_momentary_up");
+        let collective_down = input::action_down(input, &self.keybinds, "collective_momentary_down");
         let mut collective_axis = self.collective;
         if collective_up {
             collective_axis = 1_023;
@@ -1355,16 +1348,13 @@ impl FrameSource for MissionSession {
             weapon_select = Some(cg_core::WeaponSlot::Wingman);
         }
         let mut weapon_cycle = 0i32;
-        if input::action_edge(input, &self.keybinds, "weapon_cycle_next")
-            || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.weapon_next_buttons))
-        {
+        if input::action_edge(input, &self.keybinds, "weapon_cycle_next") {
             weapon_cycle += 1;
         }
-        if input::action_edge(input, &self.keybinds, "weapon_cycle_previous")
-            || (gamepad_active
-                && gamepad.pressed_edge(gamepad_buttons.weapon_prev_buttons)
-                && !(pause_consumed && pause_pad_edge))
-        {
+        // A pause-toggle edge consumed this tick must not also cycle the
+        // weapon class: in multiplayer the freeze early-out does not run,
+        // so without the suppression one physical press could do both.
+        if input::action_edge(input, &self.keybinds, "weapon_cycle_previous") && !pause_consumed {
             weapon_cycle -= 1;
         }
 
@@ -1410,20 +1400,16 @@ impl FrameSource for MissionSession {
         }
         weapon_cycle = 0;
 
-        let target_cycle = input::action_edge(input, &self.keybinds, TARGET_CYCLE)
-            || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.target_cycle_buttons));
-        let target_break = input::action_edge(input, &self.keybinds, TARGET_BREAK)
-            || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.target_break_buttons));
+        let target_cycle = input::action_edge(input, &self.keybinds, TARGET_CYCLE);
+        let target_break = input::action_edge(input, &self.keybinds, TARGET_BREAK);
         // W waypoint-cycle press counts (targeting-spec §11): typematic
         // repeats count like the oracle's count byte; the sim queues them
         // and drains one 0x20 quantum every four ticks.
-        let waypoint_cycle_events = input::action_event_count(input, &self.keybinds, "waypoint_cycle")
-            + u32::from(gamepad_active && gamepad.pressed_edge(gamepad_buttons.waypoint_buttons));
+        let waypoint_cycle_events =
+            input::action_press_count(input, &self.keybinds, "waypoint_cycle");
         let tm_heading = input::action_edge(input, &self.keybinds, "target_memory_heading");
         let tm_priority = input::action_edge(input, &self.keybinds, "target_memory_priority");
-        let tm_toggle = input::action_edge(input, &self.keybinds, "target_mode_toggle")
-            || (gamepad_active
-                && gamepad.pressed_edge(gamepad_buttons.target_priority_buttons));
+        let tm_toggle = input::action_edge(input, &self.keybinds, "target_mode_toggle");
         // Oracle Tab semantics are represented as two independently bound
         // actions: unmodified TM-HOLD queues the immediate memory rebuild;
         // the modified memory-mode action does not. The defaults reproduce
@@ -1432,25 +1418,18 @@ impl FrameSource for MissionSession {
         let tm_hold_plain =
             input::action_edge(input, &self.keybinds, "target_hold") && !tm_hold_modified;
 
-        // Gamepad fire mirrors the keyboard split between the held level
-        // (continuous state) and the per-press count (edge events); the
-        // configured fire buttons both feed the trigger.
-        let gamepad_fire_down = gamepad_active && gamepad.down(gamepad_buttons.fire_buttons);
-        let gamepad_fire_edges = if gamepad_active && gamepad.pressed_edge(gamepad_buttons.fire_buttons) {
-            1
-        } else {
-            0
-        };
-        let fire = input::action_down(input, &self.keybinds, FIRE) || gamepad_fire_down;
+        // Fire mirrors the keyboard split between the held level
+        // (continuous state) and the per-press count (edge events) across
+        // every bound input type.
+        let fire_edges = input::action_press_count(input, &self.keybinds, FIRE);
+        let fire = input::action_down(input, &self.keybinds, FIRE);
 
         // Oracle actuator keys are edge-triggered one-tick control-byte
         // pulses. Sound 8 is GEAR.KDA and sound 9 DOOR.KDA in the serialized
         // sound table; both start when their mechanism starts moving.
         let rotor_toggle = input::action_edge(input, &self.keybinds, "rotor_engine");
-        let gear_toggle = input::action_edge(input, &self.keybinds, "landing_gear")
-            || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.gear_buttons));
-        let stores_toggle = input::action_edge(input, &self.keybinds, "bay_doors")
-            || (gamepad_active && gamepad.pressed_edge(gamepad_buttons.bay_door_buttons));
+        let gear_toggle = input::action_edge(input, &self.keybinds, "landing_gear");
+        let stores_toggle = input::action_edge(input, &self.keybinds, "bay_doors");
         if gear_toggle {
             self.play_kda_detached("GEAR.KDA");
         }
@@ -1509,18 +1488,12 @@ impl FrameSource for MissionSession {
         // that default distinction without hard-coding scan 0x12 here.
         let objective_banner_armed = self.end_flow.phase == MissionEndPhase::ObjectiveBanner;
         let debrief_armed = self.end_flow.in_debrief();
-        let pad_edge = |buttons| {
-            input::pad_binding_edge(&input.gamepad, &self.gamepad_settings, buttons)
-        };
-        let end_pressed = objective_banner_armed
-            && (objective_end_key_pressed(input, &self.keybinds)
-                || pad_edge(self.gamepad_settings.mission_end_buttons));
-        let restart_pressed = debrief_armed
-            && (input::action_edge(input, &self.keybinds, DEBRIEF_RESTART)
-                || pad_edge(self.gamepad_settings.debrief_restart_buttons));
-        let exit_pressed = debrief_armed
-            && (input::action_edge(input, &self.keybinds, DEBRIEF_EXIT)
-                || pad_edge(self.gamepad_settings.debrief_exit_buttons));
+        let end_pressed =
+            objective_banner_armed && objective_end_key_pressed(input, &self.keybinds);
+        let restart_pressed =
+            debrief_armed && input::action_edge(input, &self.keybinds, DEBRIEF_RESTART);
+        let exit_pressed =
+            debrief_armed && input::action_edge(input, &self.keybinds, DEBRIEF_EXIT);
         let playback_pressed =
             debrief_armed && input::action_edge(input, &self.keybinds, DEBRIEF_PLAYBACK);
 
@@ -1617,21 +1590,13 @@ impl FrameSource for MissionSession {
                 )
                 .unwrap_or(false);
                 if local_dead && manual_respawn {
-                    if input::action_edge(input, &self.keybinds, MP_RESPAWN)
-                        || input::pad_binding_edge(
-                            &input.gamepad,
-                            &self.gamepad_settings,
-                            self.gamepad_settings.mp_respawn_buttons,
-                        )
-                    {
+                    if input::action_edge(input, &self.keybinds, MP_RESPAWN) {
                         self.mp_respawn_requested = true;
                     }
                     if !self.mp_respawn_requested {
                         let key = prompt_key_label(&self.keybinds, MP_RESPAWN, "T");
-                        let pad_hint = prompt_pad_hint(
-                            &self.gamepad_settings,
-                            self.gamepad_settings.mp_respawn_buttons,
-                        );
+                        let pad_hint =
+                            prompt_pad_hint(&self.gamepad_settings, &self.keybinds, MP_RESPAWN);
                         self.message = Some((format!("PRESS {key}{pad_hint} TO RESPAWN"), 900));
                     }
                 } else {
@@ -1758,9 +1723,7 @@ impl FrameSource for MissionSession {
                     .unwrap_or(0);
                 let generation = cg_core::OracleGenerationInput {
                     flight: axes,
-                    fire_events: (input::action_event_count(input, &self.keybinds, FIRE)
-                        + gamepad_fire_edges)
-                        .min(15) as u8,
+                    fire_events: fire_edges.min(15) as u8,
                     target_scan_events: target_cycle as u8,
                     waypoint_events: waypoint_cycle_events.min(3) as u8,
                     trigger_held: fire,
@@ -1888,8 +1851,7 @@ impl FrameSource for MissionSession {
             self.step_simulation(&cg_core::SimInputs {
                 flight: axes,
                 trigger: fire,
-                trigger_events: input::action_event_count(input, &self.keybinds, FIRE)
-                    + gamepad_fire_edges,
+                trigger_events: fire_edges,
                 weapon_select,
                 weapon_cycle,
                 target_cycle,
@@ -4254,14 +4216,10 @@ impl FrameSource for MissionSession {
                 let restart_key = prompt_key_label(&self.keybinds, DEBRIEF_RESTART, "1");
                 let exit_key = prompt_key_label(&self.keybinds, DEBRIEF_EXIT, "2");
                 let playback_key = prompt_key_label(&self.keybinds, DEBRIEF_PLAYBACK, "3");
-                let restart_pad = prompt_pad_hint(
-                    &self.gamepad_settings,
-                    self.gamepad_settings.debrief_restart_buttons,
-                );
-                let exit_pad = prompt_pad_hint(
-                    &self.gamepad_settings,
-                    self.gamepad_settings.debrief_exit_buttons,
-                );
+                let restart_pad =
+                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_RESTART);
+                let exit_pad =
+                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_EXIT);
                 let prompt = format!(
                     "Press {restart_key}{restart_pad} to Restart, {exit_key}{exit_pad} to Exit Mission, {playback_key} to Playback"
                 );
@@ -4371,10 +4329,8 @@ impl FrameSource for MissionSession {
                 // (0x0e) is live in a networked session, returning the
                 // pilot to the lobby/session flow.
                 let exit_key = prompt_key_label(&self.keybinds, DEBRIEF_EXIT, "2");
-                let exit_pad = prompt_pad_hint(
-                    &self.gamepad_settings,
-                    self.gamepad_settings.debrief_exit_buttons,
-                );
+                let exit_pad =
+                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_EXIT);
                 let prompt = format!("Press {exit_key}{exit_pad} to Exit Mission");
                 draw_hud_centered(
                     &mut self.frame,
@@ -4389,10 +4345,7 @@ impl FrameSource for MissionSession {
             if let Some(text) = self.end_flow.banner_text(mission_view.tick) {
             let banner = if self.end_flow.phase == MissionEndPhase::ObjectiveBanner {
                 let end_key = prompt_key_label(&self.keybinds, MISSION_END, "E");
-                let end_pad = prompt_pad_hint(
-                    &self.gamepad_settings,
-                    self.gamepad_settings.mission_end_buttons,
-                );
+                let end_pad = prompt_pad_hint(&self.gamepad_settings, &self.keybinds, MISSION_END);
                 text.replacen(
                     "Press \"E\"",
                     &format!("Press \"{end_key}\"{end_pad}"),
@@ -6133,24 +6086,21 @@ mod tests {
 
     #[test]
     fn mission_prompt_labels_follow_configured_keyboard_and_pad_bindings() {
-        use cg_shell::gamepad_button as gpb;
         let mut keybinds = Keybinds::defaults();
         keybinds.set_keys(DEBRIEF_EXIT, &["X"]);
         assert_eq!(prompt_key_label(&keybinds, DEBRIEF_EXIT, "2"), "X");
 
-        let settings = input::GamepadSettings {
-            debrief_exit_buttons: gpb::WEST,
-            ..input::GamepadSettings::default()
-        };
+        keybinds.set_keys(DEBRIEF_EXIT, &["2", "gamepad:west"]);
+        let settings = input::GamepadSettings::default();
         assert_eq!(
-            prompt_pad_hint(&settings, settings.debrief_exit_buttons),
+            prompt_pad_hint(&settings, &keybinds, DEBRIEF_EXIT),
             " (X)"
         );
         let disabled = input::GamepadSettings {
             enabled: false,
             ..settings
         };
-        assert_eq!(prompt_pad_hint(&disabled, settings.debrief_exit_buttons), "");
+        assert_eq!(prompt_pad_hint(&disabled, &keybinds, DEBRIEF_EXIT), "");
     }
 
     #[cfg(feature = "asset-tests")]

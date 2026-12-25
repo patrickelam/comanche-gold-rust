@@ -44,6 +44,8 @@ Your unit may differ — the probe is the authority. Windows users can cross-che
 
 ## Step 2 — write the bindings
 
+Axes live in `[gamepad]`; buttons go on the ordinary action lines next to the keyboard bindings, one line per game function:
+
 ```ini
 [gamepad]
 device = Extreme 3D
@@ -51,15 +53,23 @@ cyclic_pitch_axis = gamepad:left_y,sdl:a1
 cyclic_roll_axis = gamepad:left_x,sdl:a0
 pedals_axis = sdl:a2
 collective_axis = sdl:a3
-button_fire = gamepad:right_trigger,sdl:b0
+
+[weapons]
+fire = Space,Numpad5,gamepad:right_trigger,sdl:b0
+
+[targeting]
+target_cycle = Enter,CapsLock,sdl:b2
+
+[camera]
+view_cycle_next = sdl:b5
 ```
 
 Notes:
 
 - `device` is a case-insensitive substring of the probe's reported name — use whatever `device 0: ...` printed. Restart the game after changing it.
-- Comma-separated tokens are alternatives: the first source deflected past the deadzone wins, so the same config works on a gamepad (`gamepad:` names) and the joystick (`sdl:` indexes). A pure-joystick setup can drop the `gamepad:` alternatives.
+- Comma-separated tokens are alternatives. On axis lines the first source deflected past the deadzone wins, so the same config works on a gamepad (`gamepad:` names) and the joystick (`sdl:` indexes); on action lines every token is simply an additional input for that function. A pure-joystick setup can drop the `gamepad:` alternatives.
 - Stick axes are normalized −1..1 around centre. A non-centering throttle reads −1 at one end of travel and +1 at the other, and the position-style collective lever maps that onto its full range — rest at either end is a valid lever position.
-- The remaining buttons bind exactly the same way: `button_target_cycle = sdl:b2`, `button_view_cycle_next = sdl:b5`, and so on. Anything you don't bind does nothing — there are no compiled defaults.
+- The remaining buttons bind exactly the same way on their action lines: `menu_accept = Enter,sdl:b1`, `mission_exit = Escape,sdl:b7`, and so on. Anything you don't bind does nothing — there are no compiled defaults.
 
 ## Step 3 — tune
 
@@ -69,7 +79,7 @@ Notes:
 
 ## How collective ownership works
 
-A configured `collective_axis` is authoritative: every tick its position sets the persistent collective lever, so keyboard detents (`0`–`9`) are overridden while the axis is bound. The momentary endpoint inputs still win: the `=`/`-` keys and anything bound to `button_collective_full` / `button_collective_zero`. To fly collective from the keyboard instead, delete the `collective_axis` key (or set it to `none`) and optionally bind the throttle's travel to `button_collective_up` / `button_collective_down` for rate-style control.
+A configured `collective_axis` is authoritative: every tick its position sets the persistent collective lever, so keyboard detents (`0`–`9`) are overridden while the axis is bound. The momentary endpoint inputs still win: whatever is bound to `collective_momentary_up` / `collective_momentary_down` (the `=`/`-` keys by default). To fly collective without a proportional axis, delete the `collective_axis` key (or set it to `none`) and bind `collective_up` / `collective_down` for rate-style control — they slew the lever at `[gamepad] collective_rate` per tick while held.
 
 ## Troubleshooting
 

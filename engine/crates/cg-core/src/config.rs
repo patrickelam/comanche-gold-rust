@@ -449,6 +449,12 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "collective_preset_100", section: "collective", default: "0,NumpadDivide", oracle: "0,NumpadDivide" },
     KeybindSpec { action: "collective_momentary_up", section: "collective", default: "Equal,NumpadAdd", oracle: "Equal,NumpadAdd" },
     KeybindSpec { action: "collective_momentary_down", section: "collective", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
+    // Momentary rate adjustment of the persistent collective lever. The
+    // oracle keyboard scheme has no rate keys (detents and endpoint
+    // overrides only), so both rows ship unbound and oracle-reset clears
+    // them; they exist for gamepad buttons and any user keyboard chord.
+    KeybindSpec { action: "collective_up", section: "collective", default: "unbound", oracle: "" },
+    KeybindSpec { action: "collective_down", section: "collective", default: "unbound", oracle: "" },
 
     // Flight-system and actuator keys. The rotor, gear, and bay actions are
     // edge-triggered actuator pulses; the airframe owns their travel state.
@@ -547,6 +553,11 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     // BAR0 options rows: oracle decrement/increment keys for cyclic values.
     KeybindSpec { action: MENU_DECREMENT, section: "menu", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
     KeybindSpec { action: MENU_INCREMENT, section: "menu", default: "Equal,NumpadAdd", oracle: "Equal,NumpadAdd" },
+    // BAR0 options-overlay category steps - a non-oracle convenience pair
+    // so shoulder buttons (or any input) can step tabs alongside the
+    // left/right navigation pair. Both rows ship unbound.
+    KeybindSpec { action: "menu_tab_left", section: "menu", default: "unbound", oracle: "" },
+    KeybindSpec { action: "menu_tab_right", section: "menu", default: "unbound", oracle: "" },
     KeybindSpec { action: MISSION_EXIT, section: "menu", default: "Escape", oracle: "Escape" },
     // Oracle pause key ( Pause / NumLock-adjacent hardware key).
     KeybindSpec { action: SIM_PAUSE, section: "menu", default: "Pause", oracle: "Pause" },

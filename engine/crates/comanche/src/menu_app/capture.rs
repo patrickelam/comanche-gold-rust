@@ -10,7 +10,19 @@ pub(crate) fn capture_menu_frame(
     out: &str,
 ) {
     let mut app = GameApp::new(assets, game_dir);
-    if record_name.starts_with("PREFLIGHT") {
+    if record_name == "HOSTKEYBINDS" || record_name.starts_with("HOSTKEYBINDS-") {
+        // Host-extension screen: enter Options through the real path so the
+        // file-authoritative state loads, then render the keybind editor.
+        // An optional -N suffix preselects row N so scrolled windows can be
+        // captured for frame-geometry regression checks.
+        app.enter_options(None);
+        app.screen = MenuScreen::HostKeybinds;
+        app.keybind_selected = record_name
+            .strip_prefix("HOSTKEYBINDS-")
+            .and_then(|suffix| suffix.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(cg_core::config::KEYBIND_SPECS.len() - 1);
+    } else if record_name.starts_with("PREFLIGHT") {
         // Optional mission stem: PREFLIGHT-C4M0-BRIEFING selects the C4M0
         // preflight instead of the default MIS1 token.
         let mut rest = record_name
@@ -47,6 +59,8 @@ pub(crate) fn capture_menu_frame(
                 events: Vec::new(),
                 quit: false,
                 gamepad: Default::default(),
+                mouse_buttons: 0,
+                mouse_button_events: 0,
             };
             app.advance(&empty);
         }

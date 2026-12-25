@@ -8,14 +8,14 @@ Byte-level input decoding and the original joystick behavior are documented in [
 
 ## Configuration file
 
-Bindings use sections and comma-separated alternatives:
+Bindings use sections and comma-separated alternatives — one line per game function, mixing every input type:
 
 ```ini
 [section]
-action_name = Key,Alternate Key,Modifier+Chord
+action_name = Key,Alternate Key,Modifier+Chord,gamepad:button,mouse:left,sdl:bN
 ```
 
-Examples of accepted key names:
+Bare tokens and `keyboard:`-prefixed tokens are keyboard keys or chords. Examples of accepted key names:
 
 - `A` or `KeyA`
 - `5` or `Digit5`
@@ -24,6 +24,16 @@ Examples of accepted key names:
 - `Alt+E`, `Ctrl+Tab`, `Ctrl+F1`
 
 Generic `Alt`, `Ctrl`, and `Shift` accept either side. `LeftAlt`, `RightAlt`, `LeftCtrl`, `RightCtrl`, `LeftShift`, and `RightShift` select a specific side. Use `none` or `unbound` to remove a binding.
+
+The other input types always need their namespace:
+
+- `mouse:left` — mouse buttons `left`, `right`, `middle`, `back`, `forward`
+- `gamepad:<element>` — standard gamepad buttons: `south`, `east`, `west`, `north` (Xbox A/B/X/Y positions), `left_bumper`, `right_bumper`, `back`, `start`, the four `dpad_*` directions, `left_trigger`, `right_trigger`
+- `gamepad:<stick>+` / `gamepad:<stick>-` — stick directions as digital inputs: `gamepad:left_y+` activates while the left stick is pushed past half travel upward (stick up/right is positive). A bare stick name activates on either half.
+- `sdl:bN` — physical device button `N` in the probe's element order, bypassing gamepad translation — the direct joystick/HOTAS button channel
+- `sdl:aN+` / `sdl:aN-` — physical device axis `N` digitized the same way — the direct joystick/HOTAS axis-direction channel
+
+Example: `fire = Space,Numpad5,gamepad:right_trigger,mouse:left` fires from any of the four inputs. Nothing binds gamepad or mouse input by default — every non-keyboard token in the file is one you wrote.
 
 Example:
 
@@ -80,6 +90,7 @@ Collective presets are persistent lever positions. Digit keys do not nudge the l
 | `collective_normal_detent` | `NumpadMultiply` | 50% normal detent |
 | `collective_momentary_up` | `Equal,NumpadAdd` | maximum while held |
 | `collective_momentary_down` | `Minus,NumpadSubtract` | minimum while held |
+| `collective_up` / `collective_down` | unbound | slew the lever at `[gamepad] collective_rate` per tick while held — for gamepad buttons or user chords; retail has no rate keys |
 
 The momentary-down input wins if both momentary endpoints are held.
 
@@ -202,6 +213,7 @@ While the wingman-order modal is open, digits 1 through 8 select orders instead 
 | `menu_accept` | `Enter` | accept |
 | `menu_back` | `Escape` | back |
 | `menu_decrement` / `menu_increment` | `-` / `=` and numpad equivalents | adjust menu values |
+| `menu_tab_left` / `menu_tab_right` | unbound | step BAR0 categories (non-oracle convenience pair) |
 | `mission_exit` | `Escape` | open/leave the in-flight menu path |
 | `sim_pause` | `Pause` | pause simulation |
 | `chat_cheat` | `R` | chat/cheat line where supported |
@@ -215,17 +227,16 @@ While the wingman-order modal is open, digits 1 through 8 select orders instead 
 
 ## Gamepad
 
-Gamepad, joystick, and HOTAS support uses the `[gamepad]` section. Keyboard input wins a flight axis whenever it is nonzero.
+Gamepad buttons are ordinary tokens on the action lines — see [Configuration file](#configuration-file). The `[gamepad]` section carries what is genuinely device-specific: axis assignments, tuning, and device selection. Keyboard input wins a flight axis whenever it is nonzero.
 
-**Nothing is bound by default.** A key absent from `[gamepad]` maps no input at all — no button or axis ever acts through a compiled-in default. `engine/comanche.cfg.example` carries a suggested standard-gamepad layout; copy what you want and delete or `none` the rest.
+**Nothing is bound by default.** No gamepad token exists anywhere unless you write it, so no button or axis ever acts through a compiled-in default. The `[gamepad]` header in `engine/comanche.cfg.example` shows a suggested standard-gamepad layout as comments; copy what you want onto the action lines.
 
-Binding tokens are namespaced by input path, and comma-separated tokens are alternatives — whichever device answers first wins:
+Axis assignments use the same namespaces, and comma-separated tokens are alternatives — whichever device answers first wins:
 
-- `gamepad:<element>` — a standard controller element after SDL's translation: `left_x`, `left_y`, `right_x`, `right_y`, `left_trigger`, `right_trigger` for axes; `south`, `east`, `west`, `north` (Xbox A/B/X/Y positions), `left_bumper`, `right_bumper`, `back`, `start`, the four `dpad_*` directions, `left_trigger`, `right_trigger` for buttons. The `gamepad:` prefix is optional — a bare element name means the same thing.
+- `gamepad:<element>` — a standard controller axis element after SDL's translation: `left_x`, `left_y`, `right_x`, `right_y`, `left_trigger`, `right_trigger`. The `gamepad:` prefix is optional here — a bare element name means the same thing.
 - `sdl:aN` — physical device axis `N` in the probe's element order, bypassing SDL translation entirely. This is the direct joystick/HOTAS channel.
-- `sdl:bN` — physical device button `N` in the probe's element order.
 
-An Xbox-style controller binds entirely through `gamepad:` elements (or bare names). A joystick or HOTAS binds its physical elements directly through `sdl:` tokens — no SDL mapping line is needed:
+An Xbox-style controller binds entirely through `gamepad:` elements. A joystick or HOTAS binds its physical elements directly through `sdl:` tokens — no SDL mapping line is needed:
 
 ```ini
 [gamepad]
@@ -234,12 +245,14 @@ cyclic_pitch_axis = gamepad:left_y,sdl:a1
 cyclic_roll_axis = gamepad:left_x,sdl:a0
 pedals_axis = sdl:a2
 collective_axis = sdl:a3
-button_fire = gamepad:right_trigger,sdl:b0
+
+[weapons]
+fire = Space,Numpad5,gamepad:right_trigger,sdl:b0
 ```
 
 With alternatives, the first source deflected past the deadzone wins each tick, so a resting stick never shadows a live throttle. Stick-type sources normalize −1..1 with centre rest; trigger-type sources are 0..1. Position-style consumers like the collective lever map both onto the full lever range.
 
-A configured `collective_axis` is authoritative: its position sets the persistent collective lever every tick, overriding the keyboard detents. Only the momentary endpoint inputs (`=`/`-` keys or `button_collective_full`/`button_collective_zero`) override it. Leave it unbound to fly collective from the keyboard.
+A configured `collective_axis` is authoritative: its position sets the persistent collective lever every tick, overriding the keyboard detents. Only the momentary endpoint inputs (the `=`/`-` keys, or whatever is bound to `collective_momentary_up`/`collective_momentary_down`) override it. Leave it unbound to fly collective from the keyboard — or bind `collective_up`/`collective_down` for rate-style lever control from digital inputs.
 
 When more than one device is connected, `[gamepad] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; absent selects the first connected device. Restart after changing it.
 
@@ -288,6 +301,8 @@ These reshape input before physics. They are not separate physics models.
 
 ## In-game configuration
 
-The main menu's host configuration screen edits `comanche.cfg` directly. It exposes resolution, flight model, assists, axis inversion, and the keyboard table. In the binding table, Enter captures a replacement key, Backspace/Delete unbinds, and R restores the retail default. Changes are written immediately.
+The main menu's Options screen edits `comanche.cfg` directly, organized into categorized pages: Sound & Music, Video (resolution, gamma, render distances, GPU renderer), Flight Assists (flight model, hover hold, v-stab, overtorque, fantail mixing, cyclic limit), Controls (axis inversion), Enhancements, and Gameplay Tuning — all rendered in the retail menu fonts. The Edit Key Bindings hub row opens the binding table: one row per game function.
+
+In the binding table, Enter arms capture: the next input of any type — keyboard key or chord, mouse button, gamepad button, joystick button, or a firm stick/throttle deflection — is appended to the row in unified token form. Axis capture digitizes at half travel, so the small sideways wobble a stick picks up never registers; among deflected axes the greatest wins, which keeps diagonal pushes on the intended axis. Backspace/Delete clears the row entirely, and R restores the retail default. Changes are written immediately.
 
 The in-mission video row writes `[video] resolution`; the new size takes effect on mission restart or the next launch.

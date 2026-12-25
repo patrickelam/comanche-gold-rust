@@ -86,6 +86,64 @@ pub struct GamepadState {
     pub buttons: u64,
     pub button_events: u64,
     pub raw_axes: [f32; RAW_AXIS_COUNT],
+    /// Logical stick/trigger axes quantized as digital directions: bit
+    /// pairs per axis, even bit positive deflection, odd bit negative.
+    /// Order: left X bits 0/1, left Y 2/3, right X 4/5, right Y 6/7,
+    /// left trigger 8, right trigger 10 (triggers are 0..1, positive
+    /// only). Derived at [`AXIS_DIGITAL_THRESHOLD`] deflection so
+    /// `gamepad:<axis>+`/`-` binding tokens edge and hold exactly like
+    /// buttons.
+    pub axis_digital: u64,
+    /// Press edges of `axis_digital`, derived against the previous sample
+    /// like `button_events`.
+    pub axis_digital_events: u64,
+    /// Raw physical axes quantized the same way: axis `aN` occupies bits
+    /// `2N` (positive) and `2N+1` (negative), covering all 32 raw axes.
+    pub raw_axis_digital: u64,
+    /// Press edges of `raw_axis_digital`.
+    pub raw_axis_digital_events: u64,
+}
+
+/// Deflection magnitude at which a stick or trigger axis activates its
+/// digital direction bit. Half travel matches the menu-navigation throw:
+/// firm enough that resting drift never trips a digital binding.
+pub const AXIS_DIGITAL_THRESHOLD: f32 = 0.5;
+
+/// Quantize one axis value into its positive/negative direction bits.
+fn axis_digital_pair(value: f32) -> u64 {
+    if value >= AXIS_DIGITAL_THRESHOLD {
+        1
+    } else if value <= -AXIS_DIGITAL_THRESHOLD {
+        2
+    } else {
+        0
+    }
+}
+
+/// Logical-axis digital levels for one sample: stick pairs plus the
+/// positive-only trigger bits.
+pub fn logical_axis_digital(state: &GamepadState) -> u64 {
+    let mut bits = 0u64;
+    bits |= axis_digital_pair(state.left_stick[0]);
+    bits |= axis_digital_pair(state.left_stick[1]) << 2;
+    bits |= axis_digital_pair(state.right_stick[0]) << 4;
+    bits |= axis_digital_pair(state.right_stick[1]) << 6;
+    if state.left_trigger >= AXIS_DIGITAL_THRESHOLD {
+        bits |= 1 << 8;
+    }
+    if state.right_trigger >= AXIS_DIGITAL_THRESHOLD {
+        bits |= 1 << 10;
+    }
+    bits
+}
+
+/// Raw-axis digital levels for one sample: axis `aN` at bits `2N`/`2N+1`.
+pub fn raw_axis_digital_levels(raw_axes: &[f32; RAW_AXIS_COUNT]) -> u64 {
+    let mut bits = 0u64;
+    for (index, value) in raw_axes.iter().enumerate() {
+        bits |= axis_digital_pair(*value) << (2 * index);
+    }
+    bits
 }
 
 impl GamepadState {
@@ -391,6 +449,10 @@ fn sample_gamepad(
         buttons,
         button_events: 0,
         raw_axes: [0.0; RAW_AXIS_COUNT],
+        axis_digital: 0,
+        axis_digital_events: 0,
+        raw_axis_digital: 0,
+        raw_axis_digital_events: 0,
     };
     state.button_events = state.buttons & !previous_buttons;
     (state, Some(uuid))
@@ -638,12 +700,18 @@ impl MouseState {
 /// Input state sampled once per frame. `pressed` is continuous state for
 /// flight controls; `events` is the per-frame keypress-event stream,
 /// including typematic repeat events, matching the oracle input count bytes.
+/// `mouse_buttons`/`mouse_button_events` mirror the pointing device's held
+/// and press-edge bits (the `mouse_button` module layout) so unified action
+/// bindings can treat mouse buttons like any other input source; cursor
+/// position and scroll stay on the separate `MouseState` pointer channel.
 #[derive(Default, Clone)]
 pub struct InputState {
     pub pressed: Vec<KeyCode>,
     pub events: Vec<KeyCode>,
     pub quit: bool,
     pub gamepad: GamepadState,
+    pub mouse_buttons: u8,
+    pub mouse_button_events: u8,
 }
 
 impl InputState {
@@ -861,6 +929,10 @@ struct App<S: FrameSource> {
     gamepad_device_selector: Option<String>,
     gamepad_prev_buttons: u64,
     gamepad_pending_events: u64,
+    gamepad_prev_axis_digital: u64,
+    gamepad_prev_raw_axis_digital: u64,
+    gamepad_pending_axis_digital_events: u64,
+    gamepad_pending_raw_axis_digital_events: u64,
     indexed: Vec<u8>,
     last_frame: std::time::Instant,
     accumulator: std::time::Duration,
@@ -1772,8 +1844,27 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     sample.button_events = sample.buttons & !self.gamepad_prev_buttons;
                     self.gamepad_prev_buttons = sample.buttons;
                     self.gamepad_pending_events |= sample.button_events;
+                    // Axis-direction digitals quantize and edge exactly like
+                    // the buttons, after the raw merge so `sdl:aN` deflections
+                    // participate. Logical and raw levels live in separate
+                    // masks; both accumulate edges until a quantum consumes
+                    // them.
+                    sample.axis_digital = logical_axis_digital(&sample);
+                    sample.raw_axis_digital = raw_axis_digital_levels(&sample.raw_axes);
+                    sample.axis_digital_events =
+                        sample.axis_digital & !self.gamepad_prev_axis_digital;
+                    sample.raw_axis_digital_events =
+                        sample.raw_axis_digital & !self.gamepad_prev_raw_axis_digital;
+                    self.gamepad_prev_axis_digital = sample.axis_digital;
+                    self.gamepad_prev_raw_axis_digital = sample.raw_axis_digital;
+                    self.gamepad_pending_axis_digital_events |= sample.axis_digital_events;
+                    self.gamepad_pending_raw_axis_digital_events |= sample.raw_axis_digital_events;
                     self.input.gamepad = sample;
                     self.input.gamepad.button_events = self.gamepad_pending_events;
+                    self.input.gamepad.axis_digital_events =
+                        self.gamepad_pending_axis_digital_events;
+                    self.input.gamepad.raw_axis_digital_events =
+                        self.gamepad_pending_raw_axis_digital_events;
                 }
 
                 // Edge-triggered input events are consumed exactly once, by
@@ -1801,6 +1892,8 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     .unwrap_or(0);
                 self.last_presented_redraw = Some(now);
                 self.source.begin_presented_quanta(steps);
+                self.input.mouse_buttons = self.mouse_buttons;
+                self.input.mouse_button_events = self.mouse_pending_press;
                 let mut step_input = self.input.clone();
                 let delivered_wheel = (
                     self.mouse_pending_wheel.0.trunc() as i32,
@@ -1818,6 +1911,9 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     if step != 0 {
                         step_input.events.clear();
                         step_input.gamepad.button_events = 0;
+                        step_input.gamepad.axis_digital_events = 0;
+                        step_input.gamepad.raw_axis_digital_events = 0;
+                        step_input.mouse_button_events = 0;
                         step_mouse.press_edges = 0;
                         step_mouse.release_edges = 0;
                         step_mouse.wheel = (0, 0);
@@ -1830,6 +1926,8 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 let advance_elapsed = advance_start.elapsed();
                 self.input.events.clear();
                 self.gamepad_pending_events = 0;
+                self.gamepad_pending_axis_digital_events = 0;
+                self.gamepad_pending_raw_axis_digital_events = 0;
                 self.mouse_pending_press = 0;
                 self.mouse_pending_release = 0;
                 // Delivered whole lines are consumed; the sub-line remainder
@@ -2049,6 +2147,10 @@ pub fn run_windowed_with_initial_size(
         gamepad_device_selector,
         gamepad_prev_buttons: 0,
         gamepad_pending_events: 0,
+        gamepad_prev_axis_digital: 0,
+        gamepad_prev_raw_axis_digital: 0,
+        gamepad_pending_axis_digital_events: 0,
+        gamepad_pending_raw_axis_digital_events: 0,
         indexed: vec![0u8; width * height],
         last_frame: start_time,
         accumulator: std::time::Duration::ZERO,

@@ -156,12 +156,12 @@ impl MissionSession {
         let restart = format!(
             "{}{}",
             prompt_key_label(&self.keybinds, DEBRIEF_RESTART, "1"),
-            prompt_pad_hint(&self.gamepad_settings, self.gamepad_settings.debrief_restart_buttons)
+            prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_RESTART)
         );
         let exit = format!(
             "{}{}",
             prompt_key_label(&self.keybinds, DEBRIEF_EXIT, "2"),
-            prompt_pad_hint(&self.gamepad_settings, self.gamepad_settings.debrief_exit_buttons)
+            prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_EXIT)
         );
         let playback = prompt_key_label(&self.keybinds, DEBRIEF_PLAYBACK, "3");
         text.replace("1 to Restart", &format!("{restart} to Restart"))
@@ -360,10 +360,7 @@ impl MissionSession {
         // end-mission key mention is host-substituted like the prompt digits.
         if let Some(text) = banner {
             let end_key = prompt_key_label(&self.keybinds, MISSION_END, "E");
-            let end_pad = prompt_pad_hint(
-                &self.gamepad_settings,
-                self.gamepad_settings.mission_end_buttons,
-            );
+            let end_pad = prompt_pad_hint(&self.gamepad_settings, &self.keybinds, MISSION_END);
             let text = text.replacen(
                 "Press \"E\"",
                 &format!("Press \"{end_key}\"{end_pad}"),

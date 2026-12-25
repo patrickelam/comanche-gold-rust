@@ -26,28 +26,56 @@ pub use winit::keyboard::KeyCode as Key;
 /// Gamepad button bit assignments in `GamepadState::buttons`. The layout
 /// follows the standard XInput-style controller face: South is the bottom
 /// face button (Xbox A), East right (Xbox B), West left (Xbox X), North top
-/// (Xbox Y).
+/// (Xbox Y). Bits 0..=13 are these logical elements; raw physical buttons
+/// of the selected device occupy bits `RAW_BASE + index`, where the index
+/// is the probe's `bN` element index, so joystick and HOTAS buttons can be
+/// bound directly without an SDL mapping. Bits 14-15 are reserved.
 pub mod gamepad_button {
-    pub const SOUTH: u32 = 1 << 0;
-    pub const EAST: u32 = 1 << 1;
-    pub const WEST: u32 = 1 << 2;
-    pub const NORTH: u32 = 1 << 3;
-    pub const LEFT_BUMPER: u32 = 1 << 4;
-    pub const RIGHT_BUMPER: u32 = 1 << 5;
-    pub const BACK: u32 = 1 << 6;
-    pub const START: u32 = 1 << 7;
-    pub const DPAD_UP: u32 = 1 << 8;
-    pub const DPAD_DOWN: u32 = 1 << 9;
-    pub const DPAD_LEFT: u32 = 1 << 10;
-    pub const DPAD_RIGHT: u32 = 1 << 11;
-    pub const LEFT_TRIGGER: u32 = 1 << 12;
-    pub const RIGHT_TRIGGER: u32 = 1 << 13;
+    pub const SOUTH: u64 = 1 << 0;
+    pub const EAST: u64 = 1 << 1;
+    pub const WEST: u64 = 1 << 2;
+    pub const NORTH: u64 = 1 << 3;
+    pub const LEFT_BUMPER: u64 = 1 << 4;
+    pub const RIGHT_BUMPER: u64 = 1 << 5;
+    pub const BACK: u64 = 1 << 6;
+    pub const START: u64 = 1 << 7;
+    pub const DPAD_UP: u64 = 1 << 8;
+    pub const DPAD_DOWN: u64 = 1 << 9;
+    pub const DPAD_LEFT: u64 = 1 << 10;
+    pub const DPAD_RIGHT: u64 = 1 << 11;
+    pub const LEFT_TRIGGER: u64 = 1 << 12;
+    pub const RIGHT_TRIGGER: u64 = 1 << 13;
+    /// First bit position of the raw physical button range. Raw button
+    /// `bN` of the probe's element table sits at bit `RAW_BASE + N`;
+    /// indexes at or beyond `RAW_BUTTON_COUNT` are dropped.
+    pub const RAW_BASE: u32 = 16;
+    /// Number of raw physical buttons carried in the bitmask.
+    pub const RAW_BUTTON_COUNT: u32 = 64 - RAW_BASE;
+
+    /// Bit for raw physical button `index` (`bN` in the probe's table),
+    /// or zero when the index does not fit the bitmask.
+    pub fn raw(index: usize) -> u64 {
+        if (index as u32) < RAW_BUTTON_COUNT {
+            1u64 << (RAW_BASE + index as u32)
+        } else {
+            0
+        }
+    }
 }
+
+/// Number of raw physical axes carried in `GamepadState::raw_axes`,
+/// indexed by the probe's `aN` element indexes.
+pub const RAW_AXIS_COUNT: usize = 32;
 
 /// Gamepad state sampled once per frame, mirroring the keyboard split
 /// between continuous held state (`buttons`) and per-frame press edges
 /// (`button_events`). Stick and trigger axes are normalized floats:
-/// sticks −1..1 (stick up/right positive), triggers 0..1.
+/// sticks −1..1 (stick up/right positive), triggers 0..1. `raw_axes`
+/// carries the selected device's physical axes normalized to −1..1 across
+/// their declared min/max range, indexed by the probe's `aN` order; entries
+/// beyond the device's axis count stay zero. `buttons` combines the
+/// logical element bits 0..=13 with the raw physical button bits starting
+/// at `gamepad_button::RAW_BASE` so a single edge/held test covers both.
 #[derive(Default, Clone, Copy)]
 pub struct GamepadState {
     pub connected: bool,
@@ -55,16 +83,17 @@ pub struct GamepadState {
     pub right_stick: [f32; 2],
     pub left_trigger: f32,
     pub right_trigger: f32,
-    pub buttons: u32,
-    pub button_events: u32,
+    pub buttons: u64,
+    pub button_events: u64,
+    pub raw_axes: [f32; RAW_AXIS_COUNT],
 }
 
 impl GamepadState {
-    pub fn down(&self, button: u32) -> bool {
+    pub fn down(&self, button: u64) -> bool {
         self.buttons & button != 0
     }
 
-    pub fn pressed_edge(&self, button: u32) -> bool {
+    pub fn pressed_edge(&self, button: u64) -> bool {
         self.button_events & button != 0
     }
 }
@@ -81,7 +110,7 @@ pub struct GamepadHostConfig {
     pub device: Option<String>,
 }
 
-fn gilrs_button_bit(gamepad: &gilrs::Gamepad, button: gilrs::Button, bit: u32) -> u32 {
+fn gilrs_button_bit(gamepad: &gilrs::Gamepad, button: gilrs::Button, bit: u64) -> u64 {
     if gamepad.is_pressed(button) {
         bit
     } else {
@@ -133,14 +162,178 @@ fn gamepad_selector_matches(
         .any(|name| name.to_ascii_lowercase().contains(&needle))
 }
 
+/// Raw physical element state for one connected device, indexed by the
+/// probe's `aN`/`bN` element order. The gilrs-core element tables are the
+/// same ordered tables the `gamepad-probe` subcommand prints, so a config
+/// binding written against probe output resolves against these indexes.
+struct RawDeviceState {
+    /// EvCode u32 per probe axis index, parallel to `axis_ranges` and
+    /// `axis_values`.
+    axis_codes: Vec<u32>,
+    /// Declared min/max per axis, for normalization to −1..1.
+    axis_ranges: Vec<(i32, i32)>,
+    /// EvCode u32 per probe button index.
+    button_codes: Vec<u32>,
+    /// Normalized axis values in probe index order.
+    axis_values: Vec<f32>,
+    /// Pressed state per probe button index, bit N = button bN.
+    button_bits: u64,
+}
+
+impl RawDeviceState {
+    fn from_gamepad(gamepad: &gilrs_core::Gamepad) -> Self {
+        let axis_codes: Vec<u32> = gamepad.axes().iter().map(|code| code.into_u32()).collect();
+        let axis_ranges: Vec<(i32, i32)> = gamepad
+            .axes()
+            .iter()
+            .map(|code| {
+                gamepad
+                    .axis_info(*code)
+                    .map(|info| (info.min, info.max))
+                    .unwrap_or((i16::MIN as i32, i16::MAX as i32))
+            })
+            .collect();
+        let button_codes: Vec<u32> = gamepad
+            .buttons()
+            .iter()
+            .map(|code| code.into_u32())
+            .collect();
+        RawDeviceState {
+            axis_values: vec![0.0; axis_codes.len()],
+            axis_codes,
+            axis_ranges,
+            button_codes,
+            button_bits: 0,
+        }
+    }
+
+    fn set_axis(&mut self, code: u32, value: i32) {
+        let Some(index) = self.axis_codes.iter().position(|c| *c == code) else {
+            return;
+        };
+        let (min, max) = self.axis_ranges[index];
+        let span = (max - min).max(1) as f64;
+        let normalized = ((value - min) as f64 / span) * 2.0 - 1.0;
+        self.axis_values[index] = normalized.clamp(-1.0, 1.0) as f32;
+    }
+
+    fn set_button(&mut self, code: u32, pressed: bool) {
+        let Some(index) = self.button_codes.iter().position(|c| *c == code) else {
+            return;
+        };
+        if index < 64 {
+            if pressed {
+                self.button_bits |= 1u64 << index;
+            } else {
+                self.button_bits &= !(1u64 << index);
+            }
+        }
+    }
+}
+
+/// Raw physical input channel running a gilrs-core backend beside the
+/// logical gilrs one. Raw state is what `sdl:` config bindings resolve
+/// against: physical element indexes straight from the probe, with no SDL
+/// mapping translation in between. Devices are matched to the logical
+/// selection by UUID, so `[gamepad] device` selects both channels at once.
+struct RawGamepadInput {
+    core: gilrs_core::Gilrs,
+    devices: HashMap<usize, RawDeviceState>,
+}
+
+impl RawGamepadInput {
+    fn new() -> Option<Self> {
+        gilrs_core::Gilrs::new()
+            .ok()
+            .map(|core| RawGamepadInput {
+                core,
+                devices: HashMap::new(),
+            })
+    }
+
+    /// Pump pending events and refresh the per-device element tables.
+    /// Devices already connected at startup produce no Connected event, so
+    /// the scan also adopts any table-less connected device.
+    fn pump(&mut self) {
+        for id in 0..self.core.last_gamepad_hint() {
+            let missing = !self.devices.contains_key(&id);
+            if missing {
+                if let Some(gamepad) = self.core.gamepad(id) {
+                    if gamepad.is_connected() {
+                        self.devices.insert(id, RawDeviceState::from_gamepad(gamepad));
+                    }
+                }
+            }
+        }
+        while let Some(event) = self.core.next_event() {
+            match event.event {
+                gilrs_core::EventType::Connected => {
+                    if let Some(gamepad) = self.core.gamepad(event.id) {
+                        self.devices
+                            .insert(event.id, RawDeviceState::from_gamepad(gamepad));
+                    }
+                }
+                gilrs_core::EventType::Disconnected => {
+                    self.devices.remove(&event.id);
+                }
+                gilrs_core::EventType::AxisValueChanged(value, code) => {
+                    if let Some(device) = self.devices.get_mut(&event.id) {
+                        device.set_axis(code.into_u32(), value);
+                    }
+                }
+                gilrs_core::EventType::ButtonPressed(code) => {
+                    if let Some(device) = self.devices.get_mut(&event.id) {
+                        device.set_button(code.into_u32(), true);
+                    }
+                }
+                gilrs_core::EventType::ButtonReleased(code) => {
+                    if let Some(device) = self.devices.get_mut(&event.id) {
+                        device.set_button(code.into_u32(), false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Raw state of the device with the given UUID, if connected. Applies
+    /// the raw element state onto `state`: axes into `raw_axes` in probe
+    /// order, buttons into the raw bit range of the shared bitmask.
+    fn apply(&self, uuid: [u8; 16], state: &mut GamepadState) {
+        let mut found = None;
+        for id in 0..self.core.last_gamepad_hint() {
+            if let Some(gamepad) = self.core.gamepad(id) {
+                if gamepad.is_connected() && gamepad.uuid() == uuid {
+                    found = self.devices.get(&id);
+                    break;
+                }
+            }
+        }
+        let Some(device) = found else {
+            return;
+        };
+        for (index, value) in device.axis_values.iter().enumerate() {
+            if index < RAW_AXIS_COUNT {
+                state.raw_axes[index] = *value;
+            }
+        }
+        for index in 0..64usize {
+            if device.button_bits & (1u64 << index) != 0 {
+                state.buttons |= gamepad_button::raw(index);
+            }
+        }
+    }
+}
+
 /// Sample the selected connected gamepad through gilrs. `previous_buttons` is
 /// the bitmask reported by the previous sample, so press edges can be
-/// derived as `current & !previous` regardless of event timing.
+/// derived as `current & !previous` regardless of event timing. Returns the
+/// state plus the selected device's UUID so the raw channel can match it.
 fn sample_gamepad(
     gilrs: &mut gilrs::Gilrs,
-    previous_buttons: u32,
+    previous_buttons: u64,
     device: Option<&str>,
-) -> GamepadState {
+) -> (GamepadState, Option<[u8; 16]>) {
     // gilrs requires its event pump to stay hot for the state cache to
     // track hardware; the events themselves are not needed because the
     // continuous state plus edge derivation covers both uses.
@@ -158,8 +351,9 @@ fn sample_gamepad(
         }
     }
     let Some((_id, gamepad)) = selected else {
-        return GamepadState::default();
+        return (GamepadState::default(), None);
     };
+    let uuid = gamepad.uuid();
     let axis = |a: gilrs::Axis| gamepad.axis_data(a).map(|d| d.value()).unwrap_or(0.0);
     // SDL trigger mappings normally point at Button::LeftTrigger2 /
     // RightTrigger2. gilrs stores the normalized analog value on that button
@@ -173,7 +367,7 @@ fn sample_gamepad(
             .unwrap_or(0.0)
             .max(0.0)
     };
-    let mut buttons = 0u32;
+    let mut buttons = 0u64;
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::South, gamepad_button::SOUTH);
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::East, gamepad_button::EAST);
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::West, gamepad_button::WEST);
@@ -188,15 +382,18 @@ fn sample_gamepad(
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::DPadRight, gamepad_button::DPAD_RIGHT);
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::LeftTrigger2, gamepad_button::LEFT_TRIGGER);
     buttons |= gilrs_button_bit(&gamepad, gilrs::Button::RightTrigger2, gamepad_button::RIGHT_TRIGGER);
-    GamepadState {
+    let mut state = GamepadState {
         connected: gamepad.is_connected(),
         left_stick: [axis(gilrs::Axis::LeftStickX), axis(gilrs::Axis::LeftStickY)],
         right_stick: [axis(gilrs::Axis::RightStickX), axis(gilrs::Axis::RightStickY)],
         left_trigger: trigger(gilrs::Axis::LeftZ, gilrs::Button::LeftTrigger2),
         right_trigger: trigger(gilrs::Axis::RightZ, gilrs::Button::RightTrigger2),
         buttons,
-        button_events: buttons & !previous_buttons,
-    }
+        button_events: 0,
+        raw_axes: [0.0; RAW_AXIS_COUNT],
+    };
+    state.button_events = state.buttons & !previous_buttons;
+    (state, Some(uuid))
 }
 
 #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd"))]
@@ -660,9 +857,10 @@ struct App<S: FrameSource> {
     /// truncate per event. Whole lines are delivered in `MouseState::wheel`.
     mouse_pending_wheel: (f32, f32),
     gilrs: Option<gilrs::Gilrs>,
+    raw_gamepads: Option<RawGamepadInput>,
     gamepad_device_selector: Option<String>,
-    gamepad_prev_buttons: u32,
-    gamepad_pending_events: u32,
+    gamepad_prev_buttons: u64,
+    gamepad_pending_events: u64,
     indexed: Vec<u8>,
     last_frame: std::time::Instant,
     accumulator: std::time::Duration,
@@ -1559,11 +1757,19 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 // simulation quantum consumes them, so a press arriving on a
                 // frame that consumes no quanta is not lost.
                 if let Some(gilrs) = self.gilrs.as_mut() {
-                    let sample = sample_gamepad(
+                    let (mut sample, uuid) = sample_gamepad(
                         gilrs,
                         self.gamepad_prev_buttons,
                         self.gamepad_device_selector.as_deref(),
                     );
+                    // Raw physical elements merge into the same bitmask and
+                    // axis frame before edge derivation, so `sdl:` bindings
+                    // edge exactly like logical ones.
+                    if let (Some(raw), Some(uuid)) = (self.raw_gamepads.as_mut(), uuid) {
+                        raw.pump();
+                        raw.apply(uuid, &mut sample);
+                    }
+                    sample.button_events = sample.buttons & !self.gamepad_prev_buttons;
                     self.gamepad_prev_buttons = sample.buttons;
                     self.gamepad_pending_events |= sample.button_events;
                     self.input.gamepad = sample;
@@ -1839,6 +2045,7 @@ pub fn run_windowed_with_initial_size(
         mouse_pending_release: 0,
         mouse_pending_wheel: (0.0, 0.0),
         gilrs,
+        raw_gamepads: RawGamepadInput::new(),
         gamepad_device_selector,
         gamepad_prev_buttons: 0,
         gamepad_pending_events: 0,

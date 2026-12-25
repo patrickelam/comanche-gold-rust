@@ -797,7 +797,9 @@ const ORACLE_JOYSTICK_RESPONSE_MULTIPLIER: f32 = 2.0;
 
 /// Physical gamepad axis sources selectable in the `[gamepad]` config
 /// section. Stick axes report −1..1 (up/right positive); trigger axes
-/// report 0..1 at rest..full.
+/// report 0..1 at rest..full. `Raw` is a physical device axis in the
+/// probe's `aN` index order — the direct joystick/HOTAS channel that
+/// bypasses SDL element translation entirely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PadAxis {
     None,
@@ -807,6 +809,11 @@ pub enum PadAxis {
     RightY,
     LeftTrigger,
     RightTrigger,
+    /// Physical axis `aN` of the selected device, normalized to −1..1
+    /// across its declared range. Non-centering axes (throttles,
+    /// rotaries) therefore read −1 at one end of travel and +1 at the
+    /// other; position-style consumers map that onto their full range.
+    Raw(u8),
 }
 
 impl PadAxis {
@@ -820,20 +827,100 @@ impl PadAxis {
             PadAxis::RightY => state.right_stick[1],
             PadAxis::LeftTrigger => state.left_trigger,
             PadAxis::RightTrigger => state.right_trigger,
+            PadAxis::Raw(index) => state
+                .raw_axes
+                .get(index as usize)
+                .copied()
+                .unwrap_or(0.0),
         }
     }
 
-    /// Trigger axes are inherently 0..1; sticks are −1..1. Position-style
-    /// consumers (the collective lever) use this to normalize correctly.
+    /// Trigger axes are inherently 0..1; sticks and raw device axes are
+    /// −1..1. Position-style consumers (the collective lever) use this to
+    /// normalize correctly.
     fn is_trigger(self) -> bool {
         matches!(self, PadAxis::LeftTrigger | PadAxis::RightTrigger)
     }
 }
 
-/// Parse a physical axis name (`left_x`, `right_y`, `left_trigger`, …).
-/// Case-insensitive; spaces, underscores, and hyphens are ignored. `none`
-/// parses to `PadAxis::None`. Unknown names return `None` so callers can
-/// fall back to the compiled default for that control.
+/// Maximum comma-separated axis alternatives in one binding value.
+pub const MAX_AXIS_ALTERNATIVES: usize = 4;
+
+/// Ordered axis-source alternatives for one action. Bindings like
+/// `collective_axis = gamepad:right_y,sdl:a3` list fallbacks for different
+/// device families: at sample time the first alternative deflected beyond
+/// the deadzone wins, so a resting stick never shadows a live throttle.
+/// When everything reads inside the deadzone the first bound alternative
+/// supplies the (zero) value, which keeps position-style normalization on
+/// the correct axis type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadAxisBinding {
+    alternatives: [PadAxis; MAX_AXIS_ALTERNATIVES],
+    count: u8,
+}
+
+impl Default for PadAxisBinding {
+    fn default() -> Self {
+        Self::unbound()
+    }
+}
+
+impl PadAxisBinding {
+    pub fn unbound() -> Self {
+        PadAxisBinding {
+            alternatives: [PadAxis::None; MAX_AXIS_ALTERNATIVES],
+            count: 0,
+        }
+    }
+
+    pub fn single(axis: PadAxis) -> Self {
+        PadAxisBinding {
+            alternatives: [axis, PadAxis::None, PadAxis::None, PadAxis::None],
+            count: if axis == PadAxis::None { 0 } else { 1 },
+        }
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        self.count == 0
+            || self.alternatives[..self.count as usize]
+                .iter()
+                .all(|a| *a == PadAxis::None)
+    }
+
+    fn alternatives(&self) -> &[PadAxis] {
+        &self.alternatives[..self.count as usize]
+    }
+
+    /// Resolve the active source for one sampled frame: the first
+    /// alternative deflected beyond `epsilon`, or the first bound
+    /// alternative when everything rests inside it. Returns the winning
+    /// source (for axis-type-dependent normalization) and its value.
+    pub fn resolve(&self, state: &cg_shell::GamepadState, epsilon: f32) -> Option<(PadAxis, f32)> {
+        let bound: Vec<PadAxis> = self
+            .alternatives()
+            .iter()
+            .copied()
+            .filter(|a| *a != PadAxis::None)
+            .collect();
+        let first = *bound.first()?;
+        for axis in &bound {
+            let value = axis.value(state);
+            if value.abs() > epsilon {
+                return Some((*axis, value));
+            }
+        }
+        Some((first, first.value(state)))
+    }
+}
+
+/// Parse one axis token into a `PadAxis`. Tokens are namespaced:
+/// `gamepad:<element>` (or a bare element name, for compatibility) selects
+/// a standard mapped element — `left_x`, `left_y`, `right_x`, `right_y`,
+/// `left_trigger`, `right_trigger` — while `sdl:aN` selects physical
+/// device axis `aN` in the probe's element order. Case-insensitive;
+/// spaces, underscores, and hyphens are ignored. `none` parses to
+/// `PadAxis::None`. Unknown names return `None` so callers can treat the
+/// token as absent.
 pub fn parse_pad_axis(name: &str) -> Option<PadAxis> {
     let compact: String = name
         .trim()
@@ -841,7 +928,11 @@ pub fn parse_pad_axis(name: &str) -> Option<PadAxis> {
         .filter(|c| !matches!(c, ' ' | '_' | '-'))
         .collect::<String>()
         .to_ascii_lowercase();
-    Some(match compact.as_str() {
+    if let Some(raw) = compact.strip_prefix("sdl:a") {
+        return raw.parse::<u8>().ok().map(PadAxis::Raw);
+    }
+    let compact = compact.strip_prefix("gamepad:").unwrap_or(&compact);
+    Some(match compact {
         "none" | "unbound" | "off" => PadAxis::None,
         "leftx" | "leftstickx" | "lsx" => PadAxis::LeftX,
         "lefty" | "leftsticky" | "lsy" => PadAxis::LeftY,
@@ -853,16 +944,38 @@ pub fn parse_pad_axis(name: &str) -> Option<PadAxis> {
     })
 }
 
+/// Parse a comma-separated axis binding into ordered alternatives.
+/// `none`/`unbound` alone yields an unbound binding; unknown tokens are
+/// dropped.
+pub fn parse_pad_axis_binding(text: &str) -> PadAxisBinding {
+    let mut binding = PadAxisBinding::unbound();
+    for token in text.split(',') {
+        let Some(axis) = parse_pad_axis(token) else {
+            continue;
+        };
+        if axis == PadAxis::None {
+            continue;
+        }
+        if (binding.count as usize) < MAX_AXIS_ALTERNATIVES {
+            binding.alternatives[binding.count as usize] = axis;
+            binding.count += 1;
+        }
+    }
+    binding
+}
+
 /// Parse a comma-separated gamepad button list into a `GamepadState`
-/// button bitmask. Names follow the XInput-style face: `south`/`east`/
-/// `west`/`north` are the Xbox A/B/X/Y positions, bumpers and triggers are
-/// `left_bumper`/`right_bumper`/`left_trigger`/`right_trigger`, plus
-/// `back`, `start`, and `dpad_up`/`dpad_down`/`dpad_left`/`dpad_right`.
-/// Unknown tokens and `none`/`unbound` contribute no bits, so `none`
-/// alone disables the binding.
-pub fn parse_pad_buttons(text: &str) -> u32 {
+/// button bitmask. Tokens are namespaced like the axis bindings:
+/// `gamepad:<element>` (or a bare element name) selects a standard mapped
+/// element — `south`/`east`/`west`/`north` for the Xbox A/B/X/Y positions,
+/// `left_bumper`/`right_bumper`/`left_trigger`/`right_trigger`, `back`,
+/// `start`, and the four `dpad_*` directions — while `sdl:bN` selects
+/// physical device button `bN` in the probe's element order. Unknown
+/// tokens and `none`/`unbound` contribute no bits, so `none` alone
+/// disables the binding.
+pub fn parse_pad_buttons(text: &str) -> u64 {
     use cg_shell::gamepad_button as gpb;
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for token in text.split(',') {
         let compact: String = token
             .trim()
@@ -870,7 +983,14 @@ pub fn parse_pad_buttons(text: &str) -> u32 {
             .filter(|c| !matches!(c, ' ' | '_' | '-'))
             .collect::<String>()
             .to_ascii_lowercase();
-        mask |= match compact.as_str() {
+        if let Some(raw) = compact.strip_prefix("sdl:b") {
+            if let Ok(index) = raw.parse::<usize>() {
+                mask |= gpb::raw(index);
+            }
+            continue;
+        }
+        let compact = compact.strip_prefix("gamepad:").unwrap_or(&compact);
+        mask |= match compact {
             "south" | "a" | "cross" => gpb::SOUTH,
             "east" | "b" | "circle" => gpb::EAST,
             "west" | "x" | "square" => gpb::WEST,
@@ -923,9 +1043,9 @@ pub fn gamepad_host_config(
 /// Short user-facing names for a configured pad-button bitmask, ordered by
 /// the canonical `GamepadState` bit layout. Multi-button chords are shown as
 /// alternatives (`A/B`) because the bindings are bitmasks, not chords.
-pub fn pad_button_names(mask: u32) -> String {
+pub fn pad_button_names(mask: u64) -> String {
     use cg_shell::gamepad_button as gpb;
-    const NAMES: [(u32, &str); 14] = [
+    const NAMES: [(u64, &str); 14] = [
         (gpb::SOUTH, "A"),
         (gpb::EAST, "B"),
         (gpb::WEST, "X"),
@@ -941,15 +1061,20 @@ pub fn pad_button_names(mask: u32) -> String {
         (gpb::LEFT_TRIGGER, "LT"),
         (gpb::RIGHT_TRIGGER, "RT"),
     ];
-    NAMES
+    let mut names: Vec<String> = NAMES
         .iter()
-        .filter_map(|(bit, name)| (mask & *bit != 0).then_some(*name))
-        .collect::<Vec<_>>()
-        .join("/")
+        .filter_map(|(bit, name)| (mask & *bit != 0).then_some(name.to_string()))
+        .collect();
+    for index in 0..gpb::RAW_BUTTON_COUNT as usize {
+        if mask & gpb::raw(index) != 0 {
+            names.push(format!("b{index}"));
+        }
+    }
+    names.join("/")
 }
 
 /// Parenthesized prompt suffix for one pad binding, or empty when unbound.
-pub fn pad_button_hint(mask: u32) -> String {
+pub fn pad_button_hint(mask: u64) -> String {
     let names = pad_button_names(mask);
     if names.is_empty() {
         String::new()
@@ -964,7 +1089,7 @@ pub fn pad_button_hint(mask: u32) -> String {
 pub fn pad_binding_edge(
     state: &cg_shell::GamepadState,
     settings: &GamepadSettings,
-    buttons: u32,
+    buttons: u64,
 ) -> bool {
     settings.enabled && state.connected && state.pressed_edge(buttons)
 }
@@ -992,13 +1117,15 @@ pub struct GamepadSettings {
     pub invert_pitch: bool,
     pub invert_roll: bool,
     pub invert_yaw: bool,
-    /// Physical axis assignments for the semantic flight axes.
-    pub pitch_axis: PadAxis,
-    pub roll_axis: PadAxis,
-    pub yaw_axis: PadAxis,
-    /// Optional position-style collective lever axis. `PadAxis::None`
-    /// leaves the persistent lever to the detents and the rate buttons.
-    pub collective_axis: PadAxis,
+    /// Physical axis assignments for the semantic flight axes. Each is an
+    /// ordered alternative list: `gamepad:` elements and raw `sdl:aN`
+    /// device axes can both appear, and the first deflected source wins.
+    pub pitch_axis: PadAxisBinding,
+    pub roll_axis: PadAxisBinding,
+    pub yaw_axis: PadAxisBinding,
+    /// Optional position-style collective lever axis. Unbound leaves the
+    /// persistent lever to the detents and the rate buttons.
+    pub collective_axis: PadAxisBinding,
     /// Normalized endpoint saturation width for the collective axis, as a
     /// fraction of total lever travel. The symmetric margins preserve the
     /// exact half-lever centre position.
@@ -1007,74 +1134,78 @@ pub struct GamepadSettings {
     pub invert_collective: bool,
     /// Collective lever rate in 10-bit units per tick at full adjustment.
     pub collective_rate: i32,
-    /// Button binding bitmasks in `GamepadState::buttons` bit positions.
-    pub fire_buttons: u32,
-    pub target_cycle_buttons: u32,
-    pub target_break_buttons: u32,
+    /// Button binding bitmasks in `GamepadState::buttons` bit positions:
+    /// logical elements in bits 0..=13, raw physical buttons (`sdl:bN`)
+    /// from bit `gamepad_button::RAW_BASE` up. Every binding compiles
+    /// unbound — a key absent from `[gamepad]` is unmapped, so no button
+    /// ever acts through a compiled default.
+    pub fire_buttons: u64,
+    pub target_cycle_buttons: u64,
+    pub target_break_buttons: u64,
     /// Priority-targeting mode toggle joining the keyboard
     /// `target_mode_toggle` action (oracle Q): flips TRGT PRIORITY on/off.
-    /// Default D-pad left.
-    pub target_priority_buttons: u32,
-    pub weapon_next_buttons: u32,
-    pub weapon_prev_buttons: u32,
+    pub target_priority_buttons: u64,
+    pub weapon_next_buttons: u64,
+    pub weapon_prev_buttons: u64,
     /// Momentary rate adjustment of the persistent collective lever.
-    pub collective_up_buttons: u32,
-    pub collective_down_buttons: u32,
+    pub collective_up_buttons: u64,
+    pub collective_down_buttons: u64,
     /// Momentary endpoint overrides joining the keyboard endpoint actions.
-    pub collective_full_buttons: u32,
-    pub collective_zero_buttons: u32,
+    pub collective_full_buttons: u64,
+    pub collective_zero_buttons: u64,
     /// Flight-system actuator edges joining the keyboard `landing_gear` and
-    /// `bay_doors` actions. Unbound by default.
-    pub gear_buttons: u32,
-    pub bay_door_buttons: u32,
+    /// `bay_doors` actions.
+    pub gear_buttons: u64,
+    pub bay_door_buttons: u64,
     /// Waypoint-cycle edge joining the keyboard `waypoint_cycle` action
-    /// (oracle W). Unbound by default.
-    pub waypoint_buttons: u32,
+    /// (oracle W).
+    pub waypoint_buttons: u64,
     /// Camera view-cycle edges stepping the configured `[camera] view_cycle`
     /// list forward/backward - the non-oracle convenience pairing of the
-    /// keyboard `view_cycle_next`/`view_cycle_previous` actions. Default
-    /// right/left bumper; the oracle has no cycle command, so these defaults
-    /// are host choices, not oracle-derived bindings.
-    pub view_next_buttons: u32,
-    pub view_prev_buttons: u32,
+    /// keyboard `view_cycle_next`/`view_cycle_previous` actions.
+    pub view_next_buttons: u64,
+    pub view_prev_buttons: u64,
     /// In-mission menu activation binding. This is host-shell input, never
     /// simulation input: the mission layer translates its press edge into
     /// the same key event the keyboard `mission_exit` action produces.
-    pub mission_exit_buttons: u32,
+    pub mission_exit_buttons: u64,
     /// Host-shell mission action bindings consumed directly at their
     /// matching input contexts. They mirror the keyboard `sim_pause`,
     /// `mission_end`, debrief, and multiplayer-respawn actions without
     /// depending on the keyboard keybind table.
-    pub pause_buttons: u32,
-    pub mission_end_buttons: u32,
-    pub debrief_restart_buttons: u32,
-    pub debrief_exit_buttons: u32,
-    pub mp_respawn_buttons: u32,
+    pub pause_buttons: u64,
+    pub mission_end_buttons: u64,
+    pub debrief_restart_buttons: u64,
+    pub debrief_exit_buttons: u64,
+    pub mp_respawn_buttons: u64,
     /// Menu navigation bindings. These are host-shell bindings, never
     /// simulation input: most menu surfaces translate them into the same
     /// key events the keyboard `menu_*` actions produce. `menu_left`/
     /// `menu_right` keep that shared meaning everywhere except BAR0, where
     /// the in-flight escape menu splits them by focus level: tab steps on
     /// the category bar, option values inside the dropped submenu.
-    pub menu_up_buttons: u32,
-    pub menu_down_buttons: u32,
-    pub menu_left_buttons: u32,
-    pub menu_right_buttons: u32,
-    pub menu_accept_buttons: u32,
-    pub menu_back_buttons: u32,
+    pub menu_up_buttons: u64,
+    pub menu_down_buttons: u64,
+    pub menu_left_buttons: u64,
+    pub menu_right_buttons: u64,
+    pub menu_accept_buttons: u64,
+    pub menu_back_buttons: u64,
     /// BAR0 category-step bindings. The escape menu consumes these edges
     /// directly so the shoulder buttons can step tabs alongside the D-pad's
     /// left/right pair; other menu surfaces ignore them.
-    pub menu_tab_left_buttons: u32,
-    pub menu_tab_right_buttons: u32,
+    pub menu_tab_left_buttons: u64,
+    pub menu_tab_right_buttons: u64,
     /// Analog axis whose vertical travel steps the menu selection. Stick
     /// axes report up positive, matching the `menu_up` direction.
-    pub menu_axis: PadAxis,
+    pub menu_axis: PadAxisBinding,
 }
 
 impl Default for GamepadSettings {
+    /// Everything bindable compiles unbound: a `[gamepad]` key absent from
+    /// comanche.cfg maps nothing, so no physical button or axis ever acts
+    /// through a compiled default. Only the tuning parameters (deadzone,
+    /// sensitivity, inversion) carry oracle-derived defaults.
     fn default() -> Self {
-        use cg_shell::gamepad_button as gpb;
         GamepadSettings {
             enabled: true,
             deadzone: 0.0625,
@@ -1085,56 +1216,56 @@ impl Default for GamepadSettings {
             invert_pitch: false,
             invert_roll: false,
             invert_yaw: false,
-            pitch_axis: PadAxis::LeftY,
-            roll_axis: PadAxis::LeftX,
-            yaw_axis: PadAxis::RightX,
-            collective_axis: PadAxis::None,
+            pitch_axis: PadAxisBinding::unbound(),
+            roll_axis: PadAxisBinding::unbound(),
+            yaw_axis: PadAxisBinding::unbound(),
+            collective_axis: PadAxisBinding::unbound(),
             collective_endpoint_margin: 0.0,
             invert_collective: false,
             collective_rate: 8,
-            fire_buttons: gpb::RIGHT_TRIGGER | gpb::SOUTH,
-            target_cycle_buttons: gpb::WEST,
-            target_break_buttons: gpb::EAST,
-            target_priority_buttons: gpb::DPAD_LEFT,
-            weapon_next_buttons: gpb::NORTH,
-            weapon_prev_buttons: gpb::BACK,
+            fire_buttons: 0,
+            target_cycle_buttons: 0,
+            target_break_buttons: 0,
+            target_priority_buttons: 0,
+            weapon_next_buttons: 0,
+            weapon_prev_buttons: 0,
             collective_up_buttons: 0,
             collective_down_buttons: 0,
-            collective_full_buttons: gpb::DPAD_UP,
-            collective_zero_buttons: gpb::DPAD_DOWN,
+            collective_full_buttons: 0,
+            collective_zero_buttons: 0,
             gear_buttons: 0,
             bay_door_buttons: 0,
             waypoint_buttons: 0,
-            view_next_buttons: gpb::RIGHT_BUMPER,
-            view_prev_buttons: gpb::LEFT_BUMPER,
-            mission_exit_buttons: gpb::START,
-            pause_buttons: gpb::BACK,
-            mission_end_buttons: gpb::SOUTH,
-            debrief_restart_buttons: gpb::SOUTH,
-            debrief_exit_buttons: gpb::EAST,
-            mp_respawn_buttons: gpb::SOUTH,
-            menu_up_buttons: gpb::DPAD_UP,
-            menu_down_buttons: gpb::DPAD_DOWN,
-            menu_left_buttons: gpb::DPAD_LEFT,
-            menu_right_buttons: gpb::DPAD_RIGHT,
-            menu_accept_buttons: gpb::SOUTH,
-            menu_back_buttons: gpb::EAST,
-            menu_tab_left_buttons: gpb::LEFT_BUMPER,
-            menu_tab_right_buttons: gpb::RIGHT_BUMPER,
-            menu_axis: PadAxis::LeftY,
+            view_next_buttons: 0,
+            view_prev_buttons: 0,
+            mission_exit_buttons: 0,
+            pause_buttons: 0,
+            mission_end_buttons: 0,
+            debrief_restart_buttons: 0,
+            debrief_exit_buttons: 0,
+            mp_respawn_buttons: 0,
+            menu_up_buttons: 0,
+            menu_down_buttons: 0,
+            menu_left_buttons: 0,
+            menu_right_buttons: 0,
+            menu_accept_buttons: 0,
+            menu_back_buttons: 0,
+            menu_tab_left_buttons: 0,
+            menu_tab_right_buttons: 0,
+            menu_axis: PadAxisBinding::unbound(),
         }
     }
 }
 
 impl GamepadSettings {
-    fn axis_or(config: &cg_core::Config, key: &str, default: PadAxis) -> PadAxis {
-        config
-            .get("gamepad", key)
-            .and_then(parse_pad_axis)
-            .unwrap_or(default)
+    fn axis_or(config: &cg_core::Config, key: &str, default: PadAxisBinding) -> PadAxisBinding {
+        match config.get("gamepad", key) {
+            Some(text) => parse_pad_axis_binding(text),
+            None => default,
+        }
     }
 
-    fn buttons_or(config: &cg_core::Config, key: &str, default: u32) -> u32 {
+    fn buttons_or(config: &cg_core::Config, key: &str, default: u64) -> u64 {
         match config.get("gamepad", key) {
             Some(text) => parse_pad_buttons(text),
             None => default,
@@ -1285,11 +1416,11 @@ pub fn gamepad_collective_lever(
     state: &cg_shell::GamepadState,
     settings: &GamepadSettings,
 ) -> Option<i32> {
-    if !settings.enabled || !state.connected || settings.collective_axis == PadAxis::None {
+    if !settings.enabled || !state.connected || settings.collective_axis.is_unbound() {
         return None;
     }
-    let raw = settings.collective_axis.value(state);
-    let mut position = if settings.collective_axis.is_trigger() {
+    let (axis, raw) = settings.collective_axis.resolve(state, settings.deadzone)?;
+    let mut position = if axis.is_trigger() {
         raw.clamp(0.0, 1.0)
     } else {
         ((raw.clamp(-1.0, 1.0) + 1.0) / 2.0).clamp(0.0, 1.0)
@@ -1348,11 +1479,12 @@ pub fn gamepad_axes(state: &cg_shell::GamepadState, settings: &GamepadSettings) 
     if !settings.enabled || !state.connected {
         return GamepadAxes::default();
     }
-    let scale = |axis: PadAxis, sensitivity: f32| {
-        if axis == PadAxis::None {
-            0
-        } else {
-            analog_axis_to_internal(axis.value(state), settings.deadzone, sensitivity)
+    let scale = |binding: PadAxisBinding, sensitivity: f32| {
+        match binding.resolve(state, settings.deadzone) {
+            Some((_axis, value)) => {
+                analog_axis_to_internal(value, settings.deadzone, sensitivity)
+            }
+            None => 0,
         }
     };
     // gilrs stick-up is positive Y, and FlightInput pitch positive is
@@ -1419,9 +1551,11 @@ pub fn menu_pad_edges(
     edges.back = events & settings.menu_back_buttons != 0;
     edges.tab_left = events & settings.menu_tab_left_buttons != 0;
     edges.tab_right = events & settings.menu_tab_right_buttons != 0;
-    if settings.menu_axis != PadAxis::None {
+    if let Some((_axis, value)) = settings
+        .menu_axis
+        .resolve(state, MENU_AXIS_THRESHOLD)
+    {
         // Stick axes report up positive, so +1 is menu-up.
-        let value = settings.menu_axis.value(state);
         let dir = if value >= MENU_AXIS_THRESHOLD {
             1
         } else if value <= -MENU_AXIS_THRESHOLD {
@@ -1562,9 +1696,11 @@ pub fn menu_stick_pan_dir(state: &cg_shell::GamepadState, settings: &GamepadSett
     if !settings.enabled || !state.connected {
         return (0, 0);
     }
-    let (x_axis, y_axis) = match settings.menu_axis {
-        PadAxis::LeftX | PadAxis::LeftY => (PadAxis::LeftX, PadAxis::LeftY),
-        PadAxis::RightX | PadAxis::RightY => (PadAxis::RightX, PadAxis::RightY),
+    let (x_axis, y_axis) = match settings.menu_axis.resolve(state, MENU_AXIS_THRESHOLD) {
+        Some((PadAxis::LeftX, _)) | Some((PadAxis::LeftY, _)) => (PadAxis::LeftX, PadAxis::LeftY),
+        Some((PadAxis::RightX, _)) | Some((PadAxis::RightY, _)) => {
+            (PadAxis::RightX, PadAxis::RightY)
+        }
         _ => return (0, 0),
     };
     let raw_x = x_axis.value(state);
@@ -1793,6 +1929,44 @@ impl FlightInputIntegrator {
             collective: 0,
             right_shift: false,
         }
+    }
+}
+
+/// The standard-gamepad layout the example config documents. Bindings
+/// compile unbound, so behavioral tests wire this layout explicitly.
+#[cfg(test)]
+pub(crate) fn stock_gamepad_settings() -> GamepadSettings {
+    use cg_shell::gamepad_button as gpb;
+    GamepadSettings {
+        pitch_axis: PadAxisBinding::single(PadAxis::LeftY),
+        roll_axis: PadAxisBinding::single(PadAxis::LeftX),
+        yaw_axis: PadAxisBinding::single(PadAxis::RightX),
+        fire_buttons: gpb::RIGHT_TRIGGER | gpb::SOUTH,
+        target_cycle_buttons: gpb::WEST,
+        target_break_buttons: gpb::EAST,
+        target_priority_buttons: gpb::DPAD_LEFT,
+        weapon_next_buttons: gpb::NORTH,
+        weapon_prev_buttons: gpb::BACK,
+        collective_full_buttons: gpb::DPAD_UP,
+        collective_zero_buttons: gpb::DPAD_DOWN,
+        view_next_buttons: gpb::RIGHT_BUMPER,
+        view_prev_buttons: gpb::LEFT_BUMPER,
+        mission_exit_buttons: gpb::START,
+        pause_buttons: gpb::BACK,
+        mission_end_buttons: gpb::SOUTH,
+        debrief_restart_buttons: gpb::SOUTH,
+        debrief_exit_buttons: gpb::EAST,
+        mp_respawn_buttons: gpb::SOUTH,
+        menu_up_buttons: gpb::DPAD_UP,
+        menu_down_buttons: gpb::DPAD_DOWN,
+        menu_left_buttons: gpb::DPAD_LEFT,
+        menu_right_buttons: gpb::DPAD_RIGHT,
+        menu_accept_buttons: gpb::SOUTH,
+        menu_back_buttons: gpb::EAST,
+        menu_tab_left_buttons: gpb::LEFT_BUMPER,
+        menu_tab_right_buttons: gpb::RIGHT_BUMPER,
+        menu_axis: PadAxisBinding::single(PadAxis::LeftY),
+        ..GamepadSettings::default()
     }
 }
 
@@ -2565,7 +2739,7 @@ mod tests {
     #[test]
     fn gamepad_axes_layout_and_inversion() {
         use cg_shell::GamepadState;
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let state = GamepadState {
             connected: true,
             left_stick: [1.0, -1.0],
@@ -2586,7 +2760,7 @@ mod tests {
             invert_pitch: true,
             invert_roll: true,
             invert_yaw: true,
-            ..GamepadSettings::default()
+            ..stock_gamepad_settings()
         };
         let axes = gamepad_axes(&state, &inverted);
         assert_eq!(axes.roll, -ORACLE_INTERNAL_LIMIT);
@@ -2670,10 +2844,13 @@ mod tests {
              button_mp_respawn = dpad_left\n",
         );
         let settings = GamepadSettings::from_config(Some(&config));
-        assert_eq!(settings.pitch_axis, PadAxis::RightY);
-        assert_eq!(settings.roll_axis, PadAxis::RightX);
-        assert_eq!(settings.yaw_axis, PadAxis::LeftX);
-        assert_eq!(settings.collective_axis, PadAxis::LeftTrigger);
+        assert_eq!(settings.pitch_axis, PadAxisBinding::single(PadAxis::RightY));
+        assert_eq!(settings.roll_axis, PadAxisBinding::single(PadAxis::RightX));
+        assert_eq!(settings.yaw_axis, PadAxisBinding::single(PadAxis::LeftX));
+        assert_eq!(
+            settings.collective_axis,
+            PadAxisBinding::single(PadAxis::LeftTrigger)
+        );
         assert!(settings.invert_collective);
         assert!(settings.invert_pitch);
         assert!(!settings.invert_roll, "absent keys keep defaults");
@@ -2778,7 +2955,7 @@ mod tests {
             button_events: gpb::BACK,
             ..Default::default()
         };
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         assert!(pad_binding_edge(&state, &settings, settings.pause_buttons));
         assert!(!pad_binding_edge(&state, &settings, gpb::START));
         let inactive = cg_shell::GamepadState {
@@ -2792,9 +2969,9 @@ mod tests {
     fn gamepad_axis_remapping_feeds_semantic_axes() {
         use cg_shell::GamepadState;
         let settings = GamepadSettings {
-            pitch_axis: PadAxis::RightY,
-            roll_axis: PadAxis::None,
-            yaw_axis: PadAxis::LeftX,
+            pitch_axis: PadAxisBinding::single(PadAxis::RightY),
+            roll_axis: PadAxisBinding::unbound(),
+            yaw_axis: PadAxisBinding::single(PadAxis::LeftX),
             ..GamepadSettings::default()
         };
         let state = GamepadState {
@@ -2824,7 +3001,7 @@ mod tests {
         let settings = GamepadSettings {
             pitch_sensitivity: 0.5,
             roll_sensitivity: 2.0,
-            ..GamepadSettings::default()
+            ..stock_gamepad_settings()
         };
         let half_travel = 0.0625 + (1.0 - 0.0625) / 2.0;
         let state = GamepadState {
@@ -2843,7 +3020,7 @@ mod tests {
     fn gamepad_collective_lever_position_semantics() {
         use cg_shell::GamepadState;
         let settings = GamepadSettings {
-            collective_axis: PadAxis::RightY,
+            collective_axis: PadAxisBinding::single(PadAxis::RightY),
             ..GamepadSettings::default()
         };
         let state = GamepadState {
@@ -2868,7 +3045,7 @@ mod tests {
         assert_eq!(gamepad_collective_lever(&down, &settings), Some(0));
         // Trigger axes map their natural 0..1 travel across the full range.
         let trigger = GamepadSettings {
-            collective_axis: PadAxis::RightTrigger,
+            collective_axis: PadAxisBinding::single(PadAxis::RightTrigger),
             ..settings
         };
         let rest = GamepadState {
@@ -2905,7 +3082,7 @@ mod tests {
     fn gamepad_collective_endpoint_margin_saturates_before_physical_extremes() {
         use cg_shell::GamepadState;
         let settings = GamepadSettings {
-            collective_axis: PadAxis::RightY,
+            collective_axis: PadAxisBinding::single(PadAxis::RightY),
             collective_endpoint_margin: 0.05,
             ..GamepadSettings::default()
         };
@@ -2945,41 +3122,39 @@ mod tests {
         assert_eq!(settings.menu_back_buttons, 0, "`none` disables the binding");
         assert_eq!(settings.menu_tab_left_buttons, gpb::WEST);
         assert_eq!(
-            settings.menu_tab_right_buttons,
-            gpb::RIGHT_BUMPER,
-            "absent tab keys keep the compiled bumper defaults"
+            settings.menu_tab_right_buttons, 0,
+            "absent keys are unbound: nothing acts through a compiled default"
         );
-        assert_eq!(settings.menu_axis, PadAxis::RightY);
+        assert_eq!(settings.menu_axis, PadAxisBinding::single(PadAxis::RightY));
         assert_eq!(
-            settings.menu_up_buttons,
-            gpb::DPAD_UP,
-            "absent keys keep the compiled defaults"
+            settings.menu_up_buttons, 0,
+            "absent keys are unbound: nothing acts through a compiled default"
         );
-        assert_eq!(GamepadSettings::default().menu_axis, PadAxis::LeftY);
-        assert_eq!(GamepadSettings::default().menu_accept_buttons, gpb::SOUTH);
-        assert_eq!(GamepadSettings::default().menu_back_buttons, gpb::EAST);
-        assert_eq!(
-            GamepadSettings::default().menu_tab_left_buttons,
-            gpb::LEFT_BUMPER
-        );
-        assert_eq!(
-            GamepadSettings::default().menu_tab_right_buttons,
-            gpb::RIGHT_BUMPER
-        );
-        assert_eq!(GamepadSettings::default().mission_exit_buttons, gpb::START);
-        assert_eq!(GamepadSettings::default().pause_buttons, gpb::BACK);
-        assert_eq!(GamepadSettings::default().mission_end_buttons, gpb::SOUTH);
-        assert_eq!(GamepadSettings::default().debrief_restart_buttons, gpb::SOUTH);
-        assert_eq!(GamepadSettings::default().debrief_exit_buttons, gpb::EAST);
-        assert_eq!(GamepadSettings::default().mp_respawn_buttons, gpb::SOUTH);
+        let defaults = GamepadSettings::default();
+        assert!(defaults.menu_axis.is_unbound());
+        assert_eq!(defaults.menu_accept_buttons, 0);
+        assert_eq!(defaults.menu_back_buttons, 0);
+        assert_eq!(defaults.menu_tab_left_buttons, 0);
+        assert_eq!(defaults.menu_tab_right_buttons, 0);
+        assert_eq!(defaults.mission_exit_buttons, 0);
+        assert_eq!(defaults.pause_buttons, 0);
+        assert_eq!(defaults.mission_end_buttons, 0);
+        assert_eq!(defaults.debrief_restart_buttons, 0);
+        assert_eq!(defaults.debrief_exit_buttons, 0);
+        assert_eq!(defaults.mp_respawn_buttons, 0);
+        assert_eq!(defaults.fire_buttons, 0);
+        assert!(defaults.pitch_axis.is_unbound());
+        assert!(defaults.roll_axis.is_unbound());
+        assert!(defaults.yaw_axis.is_unbound());
+        assert!(defaults.collective_axis.is_unbound());
     }
 
     #[test]
     fn menu_pad_edges_buttons_and_axis() {
         use cg_shell::gamepad_button as gpb;
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let mut axis_dir = 0i8;
-        let state = |events: u32, ly: f32| cg_shell::GamepadState {
+        let state = |events: u64, ly: f32| cg_shell::GamepadState {
             connected: true,
             left_stick: [0.0, ly],
             button_events: events,
@@ -3034,7 +3209,7 @@ mod tests {
     #[test]
     fn menu_gamepad_input_preserves_keyboard_events_and_appends_translated_edges() {
         use cg_shell::gamepad_button as gpb;
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let mut axis_dir = 0i8;
         let host_input = InputState {
             pressed: Vec::new(),
@@ -3057,7 +3232,7 @@ mod tests {
     #[test]
     fn mission_gamepad_input_translates_start_and_scopes_navigation_to_open_menu() {
         use cg_shell::gamepad_button as gpb;
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let mut axis_dir = 0i8;
         let host_input = |button_events| InputState {
             pressed: Vec::new(),
@@ -3106,7 +3281,7 @@ mod tests {
     #[test]
     fn mission_gamepad_input_returns_bar0_horizontal_edges_without_arrow_keys() {
         use cg_shell::gamepad_button as gpb;
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let mut axis_dir = 0i8;
         let host_input = |button_events| InputState {
             pressed: Vec::new(),
@@ -3133,7 +3308,7 @@ mod tests {
 
     #[test]
     fn menu_stick_pan_dir_thresholds_and_dominant_axis() {
-        let settings = GamepadSettings::default();
+        let settings = stock_gamepad_settings();
         let state = |lx: f32, ly: f32| cg_shell::GamepadState {
             connected: true,
             left_stick: [lx, ly],
@@ -3162,7 +3337,7 @@ mod tests {
         // The configured menu_axis picks the physical stick: right_y moves
         // the pan to the right stick, and `none` disables stick pan.
         let right = GamepadSettings {
-            menu_axis: PadAxis::RightY,
+            menu_axis: PadAxisBinding::single(PadAxis::RightY),
             ..GamepadSettings::default()
         };
         let right_state = |rx: f32, ry: f32| cg_shell::GamepadState {
@@ -3176,7 +3351,7 @@ mod tests {
         left_only.left_stick = [0.9, 0.9];
         assert_eq!(menu_stick_pan_dir(&left_only, &right), (0, 0));
         let none = GamepadSettings {
-            menu_axis: PadAxis::None,
+            menu_axis: PadAxisBinding::unbound(),
             ..GamepadSettings::default()
         };
         assert_eq!(menu_stick_pan_dir(&state(0.9, 0.9), &none), (0, 0));

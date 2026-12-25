@@ -134,7 +134,7 @@ Other diagnostic entry points:
 - `debug-assets <mission>`: report atmosphere files, archive contents, decoders, placements, and models.
 - `debug-gpu-frame <mission> <ticks> <out.png>`: capture the experimental GPU presentation path.
 - `debug-menu <pff> <record> <out.png|out.ppm>`: capture a menu record.
-- `gamepad-probe [seconds]`: list connected joystick/HOTAS devices and report physical axis/button indexes for SDL mappings. See [Gamepad controls](controls.md#gamepad).
+- `gamepad-probe [seconds]`: list connected gamepad/joystick/HOTAS devices — numeric id, name, UUID, axis/button counts — then print a live line for every axis motion and button press, identifying the physical `aN`/`bN` element indexes used by `sdl:` bindings. With no argument it runs until `Ctrl+C`; a number exits after that many seconds. The probe is part of the game binary (on Windows PowerShell run it as `.\comanche.exe gamepad-probe`). See [Gamepad controls](controls.md#gamepad) and [joystick setup](joystick-setup.md).
 - `dump-frontend <pff> <outdir>`: dump frontend/menu data for analysis.
 - `dump-tick0 <pff> <mission> <out.json>`: dump initial mission state.
 - `dump-audio-probe <out.json>`: dump audio-decoder probe data.

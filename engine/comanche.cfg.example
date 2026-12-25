@@ -152,26 +152,44 @@ gpu_fxaa = false
 #gpu_anti_aliasing = false
 
 [gamepad]
-# Gamepad, joystick, and HOTAS settings. Every mapping is optional; deleting a
-# key restores the compiled default shown here.
+# Gamepad, joystick, and HOTAS settings. NOTHING is bound by default: a key
+# absent from this section maps no input at all, so no button or axis ever
+# acts through a compiled-in default. The values shown here are the
+# suggested standard-gamepad layout; copy what you want, delete what you
+# don't, and `none` disables a binding explicitly.
 #
-# Axis names: left_x, left_y, right_x, right_y, left_trigger, right_trigger,
-# none. Button names: south, east, west, north (Xbox A/B/X/Y positions),
-# left_bumper, right_bumper, back, start, dpad_up, dpad_down, dpad_left,
-# dpad_right, left_trigger, right_trigger. Separate multiple buttons with
-# commas; use `none` to disable a binding. Keyboard input wins any flight
-# axis whenever nonzero.
+# Binding tokens are namespaced by input path, and comma-separated tokens
+# are alternatives (whichever device you own answers):
+#   gamepad:<element>  standard controller element after SDL translation:
+#                      left_x, left_y, right_x, right_y, left_trigger,
+#                      right_trigger for axes; south, east, west, north
+#                      (Xbox A/B/X/Y positions), left_bumper, right_bumper,
+#                      back, start, dpad_up/down/left/right, left_trigger,
+#                      right_trigger for buttons. The `gamepad:` prefix is
+#                      optional - a bare element name means the same thing.
+#   sdl:aN             physical device axis N in the probe's element order,
+#                      bypassing SDL translation entirely - the direct
+#                      joystick/HOTAS channel.
+#   sdl:bN             physical device button N in the probe's element order.
+# Run `comanche gamepad-probe` to discover the aN/bN indexes of a joystick:
+# it prints the connected devices and a line for every axis motion and
+# button press until Ctrl+C (or the given number of seconds).
 #
-# Joystick/HOTAS support has two layers. `device` selects the connected
-# device by the probe id, a case-insensitive name substring, or the 32-digit
-# UUID without hyphens. `sdl_mappings` accepts SDL GameControllerDB-style
-# lines separated by `||`; use `comanche gamepad-probe` to discover the
-# physical aN/bN indexes and the platform/UUID prefix for the line. Standard
-# gamepads normally need neither key.
+# Axis bindings accept alternatives too: `collective_axis =
+# gamepad:right_y,sdl:a3` uses the first source deflected past the deadzone,
+# so a resting stick never shadows a live throttle. Stick-type sources are
+# normalized -1..1 with centre rest; trigger-type sources are 0..1.
+# Keyboard input wins any flight axis whenever nonzero.
+#
+# `device` selects the connected device by the probe id, a case-insensitive
+# name substring, or the 32-digit UUID without hyphens; absent selects the
+# first connected device. Restart after changing it.
 # device = none
-# Multiple mappings for one device family are joined with `||` on the same
-# value. The probe prints the UUID/name prefix and platform token to copy.
-# Restart after changing either key. Mapping names cannot contain commas or #.
+# `sdl_mappings` is the legacy fallback for exotic devices: SDL
+# GameControllerDB-style lines separated by `||`, translating physical
+# elements into standard gamepad elements. Direct sdl:aN/sdl:bN bindings
+# are simpler and usually make this unnecessary. The probe prints the
+# UUID/name prefix and platform token to copy. Restart after changing.
 # sdl_mappings = <uuid>,Device Name,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,
 enabled = true
 # Oracle joystick deadzone ratio: 6.25 percent. Fractional values are
@@ -209,7 +227,7 @@ invert_collective = false
 # collective up/down button is held. 8 is approximately full range in two
 # seconds.
 collective_rate = 8
-# Button bindings. The compiled defaults reproduce the shipped host layout.
+# Button bindings for the standard-gamepad layout.
 button_fire = right_trigger,south
 button_target_cycle = west
 button_target_break = east
@@ -220,23 +238,21 @@ button_collective_up = none
 button_collective_down = none
 button_collective_full = dpad_up
 button_collective_zero = dpad_down
-# Camera view-cycle edges stepping the `[camera] view_cycle` list. The
-# compiled defaults put them on the bumpers; the collective rate buttons
-# above compile unbound because the bumpers are taken.
+# Camera view-cycle edges stepping the `[camera] view_cycle` list.
 button_view_cycle_next = right_bumper
 button_view_cycle_previous = left_bumper
 # Flight-system actuator and waypoint-cycle edges joining the keyboard
-# actions. All three compile unbound (`none`); bind them here.
+# actions.
 button_landing_gear = none
 button_bay_doors = none
 button_waypoint_cycle = none
-# In-flight escape-menu activation. The default start button edge is
-# translated into Escape: it opens BAR0 while flying and closes BAR0 while
-# the menu is open.
+# In-flight escape-menu activation. The start button edge is translated
+# into Escape: it opens BAR0 while flying and closes BAR0 while the menu
+# is open.
 button_mission_exit = start
 # Mission-system actions - host-shell bindings only, never consumed by the
-# simulation. In the compiled layout Back is both weapon-previous and pause;
-# the pause edge wins for that press. Rebind either action to avoid sharing.
+# simulation. In this layout Back is both weapon-previous and pause; the
+# pause edge wins for that press. Rebind either action to avoid sharing.
 button_pause = back
 button_mission_end = south
 button_debrief_restart = south
@@ -252,6 +268,11 @@ button_menu_left = dpad_left
 button_menu_right = dpad_right
 button_menu_accept = south
 button_menu_back = east
+# BAR0 category-step bindings: the in-flight escape menu consumes these
+# edges directly so the shoulder buttons can step tabs alongside the
+# D-pad's left/right pair.
+button_menu_tab_left = left_bumper
+button_menu_tab_right = right_bumper
 menu_axis = left_y
 
 [cyclic]

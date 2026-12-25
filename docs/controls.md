@@ -217,70 +217,60 @@ While the wingman-order modal is open, digits 1 through 8 select orders instead 
 
 Gamepad, joystick, and HOTAS support uses the `[gamepad]` section. Keyboard input wins a flight axis whenever it is nonzero.
 
-There are two mapping layers:
+**Nothing is bound by default.** A key absent from `[gamepad]` maps no input at all — no button or axis ever acts through a compiled-in default. `engine/comanche.cfg.example` carries a suggested standard-gamepad layout; copy what you want and delete or `none` the rest.
 
-1. An SDL GameControllerDB-style mapping translates a device's physical axes and buttons into standard controller elements. Standard Xbox/PlayStation-style controllers already have built-in mappings and normally need no SDL line.
-2. The `[gamepad]` keys assign those standard elements to Comanche actions. The axis names are `left_x`, `left_y`, `right_x`, `right_y`, `left_trigger`, `right_trigger`, and `none`; button names are `south`, `east`, `west`, `north`, `left_bumper`, `right_bumper`, `left_trigger`, `right_trigger`, `back`, `start`, and the four `dpad_*` directions.
+Binding tokens are namespaced by input path, and comma-separated tokens are alternatives — whichever device answers first wins:
 
-An Xbox-style controller needs no SDL mapping; only the `[gamepad]` assignments are needed when its layout differs from the defaults.
+- `gamepad:<element>` — a standard controller element after SDL's translation: `left_x`, `left_y`, `right_x`, `right_y`, `left_trigger`, `right_trigger` for axes; `south`, `east`, `west`, `north` (Xbox A/B/X/Y positions), `left_bumper`, `right_bumper`, `back`, `start`, the four `dpad_*` directions, `left_trigger`, `right_trigger` for buttons. The `gamepad:` prefix is optional — a bare element name means the same thing.
+- `sdl:aN` — physical device axis `N` in the probe's element order, bypassing SDL translation entirely. This is the direct joystick/HOTAS channel.
+- `sdl:bN` — physical device button `N` in the probe's element order.
 
-Default axis assignments:
-
-- left stick Y: cyclic pitch
-- left stick X: cyclic roll
-- right stick X: pedals/yaw
-- no collective axis by default
-
-Useful defaults:
-
-- right trigger or south button: fire
-- west: target cycle
-- east: break target lock
-- north: next weapon
-- back: previous weapon and pause
-- right bumper: next view in the `[camera] view_cycle` list; left bumper: previous view
-- D-pad up/down: collective full/zero
-- start: in-flight Escape/menu path
-
-### Discovering joystick and HOTAS mappings
-
-Run the device probe before writing a custom mapping:
-
-```sh
-cargo run -p comanche -- gamepad-probe 60
-```
-
-With no second argument it waits until `Ctrl+C`. The probe prints each connected device's numeric id, name, UUID, USB ids when available, and the `aN`/`bN` element indexes used by SDL mappings. Move one axis or press one button at a time; the event lines identify which `aN` or `bN` changed. The `sdl mapping start` and `sdl platform token` lines provide the prefix and suffix for a mapping entry.
-
-When more than one device is connected, `[gamepad] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens:
+An Xbox-style controller binds entirely through `gamepad:` elements (or bare names). A joystick or HOTAS binds its physical elements directly through `sdl:` tokens — no SDL mapping line is needed:
 
 ```ini
 [gamepad]
-device = My HOTAS
+device = Extreme 3D
+cyclic_pitch_axis = gamepad:left_y,sdl:a1
+cyclic_roll_axis = gamepad:left_x,sdl:a0
+pedals_axis = sdl:a2
+collective_axis = sdl:a3
+button_fire = gamepad:right_trigger,sdl:b0
 ```
 
-A custom SDL mapping has this shape. `device` and `sdl_mappings` are read when the game starts, so restart after changing them:
+With alternatives, the first source deflected past the deadzone wins each tick, so a resting stick never shadows a live throttle. Stick-type sources normalize −1..1 with centre rest; trigger-type sources are 0..1. Position-style consumers like the collective lever map both onto the full lever range.
+
+A configured `collective_axis` is authoritative: its position sets the persistent collective lever every tick, overriding the keyboard detents. Only the momentary endpoint inputs (`=`/`-` keys or `button_collective_full`/`button_collective_zero`) override it. Leave it unbound to fly collective from the keyboard.
+
+When more than one device is connected, `[gamepad] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; absent selects the first connected device. Restart after changing it.
+
+### Discovering joystick and HOTAS elements
+
+Run the device probe before writing bindings:
+
+```sh
+cargo run -p comanche -- gamepad-probe
+```
+
+(or `.\comanche.exe gamepad-probe` on Windows PowerShell — the probe is part of the game binary, no separate install). With no argument it runs until `Ctrl+C`; a number argument exits after that many seconds. The probe prints each connected device's numeric id, name, UUID, USB ids when available, and its axis/button counts, then a live line for every axis motion and button press:
+
+```text
+device 0 axis a2 = -0.34
+device 0 button b3 pressed
+```
+
+Move one control at a time; the event lines identify which `aN` or `bN` to bind. On Windows, `joy.cpl` (Win+R) is a system-level fallback that shows live axis positions and button states.
+
+### Legacy SDL mappings
+
+`sdl_mappings` remains as a fallback for exotic devices: SDL GameControllerDB-style lines that translate physical elements into standard gamepad elements, so the device can then be bound through `gamepad:` names. Direct `sdl:aN`/`sdl:bN` bindings are simpler and usually make this unnecessary. The probe prints the `sdl mapping start` prefix and `sdl platform token` suffix a line needs; multiple platform variants join with `||` in one value. A mapping line has this shape and is read once at startup:
 
 ```text
 <uuid>,<name>,<logical-output>:<physical-element>,...,platform:<platform>,
 ```
 
-Logical outputs include `a`, `b`, `x`, `y`, `leftshoulder`, `rightshoulder`, `back`, `start`, `dpup`, `dpdown`, `dpleft`, `dpright`, `leftx`, `lefty`, `rightx`, `righty`, `lefttrigger`, `righttrigger`, `leftz`, and `rightz`. Physical elements are the probe's `aN` axes and `bN` buttons. Append `~` to an axis value to invert it; `+aN`/`-aN` selects the upper/lower half of a full-range axis, which is useful for triggers that rest away from zero. Map an analog trigger axis to `lefttrigger:aN` or `righttrigger:aN`; the same element then supplies both the button edge and the analog trigger value used by `left_trigger`/`right_trigger` axis assignments.
+Logical outputs include `a`, `b`, `x`, `y`, `leftshoulder`, `rightshoulder`, `back`, `start`, `dpup`, `dpdown`, `dpleft`, `dpright`, `leftx`, `lefty`, `rightx`, `righty`, `lefttrigger`, `righttrigger`. Append `~` to invert an axis; `+aN`/`-aN` selects the upper/lower half of a full-range axis. Two outputs claiming the same physical element conflict — the later pair wins — so map each `aN`/`bN` at most once. Stick outputs are −1..1 while `lefttrigger`/`righttrigger` outputs are 0..1, which is what a non-centering throttle wants.
 
-For example, after the probe reports that a HOTAS uses `a0`/`a1` for the left stick, `a2`/`a3` for the right stick, `a4`/`a5` for triggers, and `b0`..`b7` for face/shoulder/system buttons, a Linux mapping can look like:
-
-```ini
-[gamepad]
-device = My HOTAS
-sdl_mappings = 03000000abcdef0123456789abcdef,My HOTAS,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,
-collective_axis = right_y
-collective_rate = 12
-button_fire = right_trigger,south
-```
-
-Multiple mappings for the same device family go in one `sdl_mappings` value separated by `||`; repeat the complete UUID/name/platform line for each platform variant. Mapping names cannot contain commas or `#` because commas separate SDL fields and `#` starts a config comment.
-
-After the SDL layer is correct, use the `[gamepad]` axis and `button_*` keys exactly as for a standard controller. `engine/comanche.cfg.example` lists every axis inversion, sensitivity, endpoint, menu-navigation, and mission-flow binding. Use `none` to disable any gamepad input.
+`engine/comanche.cfg.example` lists every axis inversion, sensitivity, endpoint, menu-navigation, and mission-flow binding. See [`joystick-setup.md`](joystick-setup.md) for a worked joystick example.
 
 ## Flight model and assists
 

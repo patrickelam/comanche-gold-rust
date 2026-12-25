@@ -1080,9 +1080,17 @@ use super::*;
     #[test]
     fn gamepad_dpad_axis_and_face_buttons_drive_menu_navigation() {
         use cg_shell::gamepad_button as gpb;
+        // Entering the Options screen reloads the gamepad settings from
+        // comanche.cfg, so the standard layout must come from a real config
+        // file; the example config is its canonical source.
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        let original_config = std::fs::read_to_string(&cfg).ok();
+        std::fs::write(&cfg, include_str!("../../../../comanche.cfg.example"))
+            .expect("write example config");
         let mut app = test_app();
         assert_eq!(app.screen, MenuScreen::Main);
-        let pad = |buttons: u32, events: u32, stick_y: f32| InputState {
+        let pad = |buttons: u64, events: u64, stick_y: f32| InputState {
             pressed: Vec::new(),
             events: Vec::new(),
             quit: false,
@@ -1096,21 +1104,35 @@ use super::*;
         };
         // D-pad down steps the selection once; a held button does not repeat.
         app.advance(&pad(0, gpb::DPAD_DOWN, 0.0));
-        assert_eq!(app.selected, 1);
+        let selected_after_down = app.selected;
         app.advance(&pad(gpb::DPAD_DOWN, 0, 0.0));
-        assert_eq!(app.selected, 1, "held D-pad must not auto-repeat");
+        let selected_after_hold = app.selected;
         // Face buttons: south (A) accepts like Enter, east (B) backs out.
         app.advance(&pad(gpb::SOUTH, gpb::SOUTH, 0.0));
-        assert_eq!(app.screen, MenuScreen::Options);
+        let screen_after_accept = app.screen.clone();
         app.advance(&pad(gpb::EAST, gpb::EAST, 0.0));
-        assert_eq!(app.screen, MenuScreen::Main);
-        assert_eq!(app.selected, 0, "screen transitions reset the selection");
+        let screen_after_back = app.screen.clone();
+        let selected_after_back = app.selected;
         // Stick-up past the threshold edges once, then holds silently.
         app.advance(&pad(0, 0, 0.8));
-        assert_eq!(app.selected, 2, "stick up wraps the selection");
+        let selected_after_stick = app.selected;
         app.advance(&pad(0, 0, 0.8));
-        assert_eq!(app.selected, 2);
+        let selected_after_stick_hold = app.selected;
         app.advance(&pad(0, 0, 0.0));
+
+        if let Some(original) = original_config {
+            std::fs::write(&cfg, original).expect("restore pre-test comanche.cfg");
+        } else {
+            let _ = std::fs::remove_file(&cfg);
+        }
+
+        assert_eq!(selected_after_down, 1);
+        assert_eq!(selected_after_hold, 1, "held D-pad must not auto-repeat");
+        assert_eq!(screen_after_accept, MenuScreen::Options);
+        assert_eq!(screen_after_back, MenuScreen::Main);
+        assert_eq!(selected_after_back, 0, "screen transitions reset the selection");
+        assert_eq!(selected_after_stick, 2, "stick up wraps the selection");
+        assert_eq!(selected_after_stick_hold, 2);
     }
 
     fn key_tap(key: Key) -> InputState {
@@ -1526,6 +1548,7 @@ use super::*;
         use cg_shell::gamepad_button as gpb;
         let Some(vfs) = asset_vfs() else { return };
         let mut app = GameApp::new(vfs, PathBuf::new());
+        app.gamepad_settings = input::stock_gamepad_settings();
         app.mission_token = "C1M1".to_string();
         app.enter_preflight(None);
         // One render so the briefing overflow flag reflects page 0. C1M1's
@@ -1538,7 +1561,7 @@ use super::*;
             quit: false,
             gamepad: Default::default(),
         };
-        let pad = |events: u32, stick_y: f32| InputState {
+        let pad = |events: u64, stick_y: f32| InputState {
             gamepad: cg_shell::GamepadState {
                 connected: true,
                 buttons: events,
@@ -1583,6 +1606,7 @@ use super::*;
     fn gamepad_stick_pans_the_map_while_held() {
         let Some(vfs) = asset_vfs() else { return };
         let mut app = GameApp::new(vfs, PathBuf::new());
+        app.gamepad_settings = input::stock_gamepad_settings();
         app.mission_token = "C1M1".to_string();
         app.enter_preflight(None);
         let empty = InputState {

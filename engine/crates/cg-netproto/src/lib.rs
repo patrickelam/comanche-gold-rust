@@ -1289,7 +1289,9 @@ pub struct LaneState {
     pub rail_reversing: u8,
     /// 255 means no pending hardpoint; otherwise oracle weapon-slot index.
     pub pending_hardpoint: u8,
-    pub hardpoint_parity: u8,
+    /// Hardpoint alternation counter - the mod-N generalization of the
+    /// oracle's parity bit, cycled by the airframe's hardpoint count.
+    pub hardpoint_counter: u8,
     /// Zero when no above-deck landing-support cue is active. Otherwise the
     /// two distance lanes carry the authoritative scan values used by the
     /// HUD cue; they are presentation state, not a client gameplay input.
@@ -1349,7 +1351,7 @@ pub fn encode_lane_entry(lane: &LaneState, out: &mut Vec<u8>) {
     out.push(lane.rail_animating);
     out.push(lane.rail_reversing);
     out.push(lane.pending_hardpoint);
-    out.push(lane.hardpoint_parity);
+    out.push(lane.hardpoint_counter);
     out.push(lane.landing_cue_valid);
     push_u32(out, lane.landing_cue_horizontal_distance);
     push_u32(out, lane.landing_cue_effective_radius);
@@ -1411,7 +1413,7 @@ fn read_lane_entry(reader: &mut Reader<'_>) -> WireResult<LaneState> {
         rail_animating: reader.u8()?,
         rail_reversing: reader.u8()?,
         pending_hardpoint: reader.u8()?,
-        hardpoint_parity: reader.u8()?,
+        hardpoint_counter: reader.u8()?,
         landing_cue_valid: reader.u8()?,
         landing_cue_horizontal_distance: reader.u32()?,
         landing_cue_effective_radius: reader.u32()?,
@@ -2204,7 +2206,7 @@ mod tests {
             rail_animating: 1,
             rail_reversing: 0,
             pending_hardpoint: 255,
-            hardpoint_parity: 0,
+            hardpoint_counter: 0,
             landing_cue_valid: 1,
             landing_cue_horizontal_distance: 123,
             landing_cue_effective_radius: 456,

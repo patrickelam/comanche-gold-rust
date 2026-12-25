@@ -1355,22 +1355,26 @@ pub fn ownship_cannon_shot(previous: i64, current: i64) -> bool {
 
 /// Decoded ownship cannon asset staged by the interactive asset pass.
 /// `MissionAudio` has no `AssetSource` reach of its own, so the music
-/// driver's `load_from_assets` - the presentation stack's only asset-source
-/// entry point in the interactive session - stages it here once.
-static OWNSHIP_CANNON_SAMPLE: std::sync::OnceLock<std::sync::Arc<DecodedSample>> =
-    std::sync::OnceLock::new();
+/// driver's `load_from_assets` stages the stock report and the mission
+/// session setup re-stages the player vehicle profile's `cannon_sound`
+/// over it. The cell is replaceable because different aircraft across
+/// successive sessions in one process carry different report assets.
+static OWNSHIP_CANNON_SAMPLE: std::sync::RwLock<Option<std::sync::Arc<DecodedSample>>> =
+    std::sync::RwLock::new(None);
 
-/// Stage the decoded `CANNON.WAV` for the ownship fire report. Idempotent:
-/// the first successful interactive asset pass wins and later sessions
-/// reuse the same decoded buffer.
+/// Stage the decoded cannon report asset for the ownship fire voice.
+/// Replaces any previously staged sample: the vehicle profile selection
+/// of the mission now being set up owns the channel.
 pub fn install_ownship_cannon_sample(decoded: DecodedSample) {
-    let _ = OWNSHIP_CANNON_SAMPLE.set(std::sync::Arc::new(decoded));
+    if let Ok(mut slot) = OWNSHIP_CANNON_SAMPLE.write() {
+        *slot = Some(std::sync::Arc::new(decoded));
+    }
 }
 
 /// Shared decoded ownship cannon asset, or `None` when no interactive
 /// asset pass has staged one.
 pub fn ownship_cannon_sample() -> Option<std::sync::Arc<DecodedSample>> {
-    OWNSHIP_CANNON_SAMPLE.get().cloned()
+    OWNSHIP_CANNON_SAMPLE.read().ok().and_then(|slot| slot.clone())
 }
 
 /// Oracle positional-volume lookup for one sound source. The two horizontal

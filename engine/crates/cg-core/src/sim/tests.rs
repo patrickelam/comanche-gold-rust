@@ -343,3 +343,4 @@ mod replay;
 mod targeting;
 mod triggers;
 mod tuning;
+mod vehicle;

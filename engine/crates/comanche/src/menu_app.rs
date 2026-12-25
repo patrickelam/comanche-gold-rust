@@ -1034,6 +1034,14 @@ struct GameApp {
     /// editor: completion publishes stores to the server and returns to the
     /// lobby instead of building/launching a local mission.
     preflight_mp_loadout: bool,
+    /// Flyable-aircraft registry from helicopters.cfg, reloaded every time
+    /// preflight is entered so iterative value edits apply on the next
+    /// mission without restarting the shell.
+    helicopters: Vec<crate::helicopters::HelicopterDefinition>,
+    /// Selected aircraft id (`[aircraft] selection` in comanche.cfg). The
+    /// preflight aircraft page edits this; launch resolves it against the
+    /// registry with a Comanche fallback.
+    helicopter_selection: String,
     /// Oracle modal-loop cadence divider: `loadout_screen_run` 004bc380
     /// runs one redraw+dispatch iteration per ~33 ms - it spins until
     /// DAT_004e8590 advances 4 of its 120 Hz units - while the shell feeds
@@ -1658,6 +1666,8 @@ impl GameApp {
             preflight: None,
             preflight_flow: None,
             preflight_mp_loadout: false,
+            helicopters: crate::helicopters::load_helicopter_registry(),
+            helicopter_selection: crate::helicopters::configured_selection(config.as_ref()),
             preflight_tick_phase: false,
             preflight_pending_events: Vec::new(),
             preflight_pending_mouse: cg_shell::MouseState::default(),

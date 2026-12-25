@@ -1602,7 +1602,8 @@ fn hardpoint_direct_rotation_matches_byte_exact_mixed_attitude() {
     // attachment 0x10 at table-aligned pitch +1 entry, roll -1 entry,
     // yaw 90°. The spawn helper uses direct 512-entry trig lookups, not
     // the interpolated render trig used for the cannon mount.
-    let attachment = internal_ordnance_attachment(1, Theater::Green);
+    let attachment =
+        internal_ordnance_attachment(&crate::vehicle::VehicleProfile::COMANCHE, 1, Theater::Green);
     let displacement = geometry::body_hardpoint_displacement(
         attachment,
         0x0080_0000,
@@ -1786,7 +1787,10 @@ fn cannon_fire_control_converges_on_type_vertical_midpoint() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     let player = sim.player.unwrap();
-    let (gun_x, gun_z, gun_alt) = gun_mount_position(sim.objects.get(player).unwrap());
+    let (gun_x, gun_z, gun_alt) = gun_mount_position(
+        sim.objects.get(player).unwrap(),
+        &crate::vehicle::VehicleProfile::COMANCHE,
+    );
     let centre = t80_collision_profile().vertical_center();
     assert_eq!(centre, 234_069, "T80 type+0x94 byte-extracted midpoint");
 
@@ -2302,6 +2306,92 @@ fn cannon_fires_on_tick8_cadence_and_stops_on_release() {
     }
     assert_eq!(count_bullets(&sim), 5, "cannon does not fire after release");
     assert_eq!(sim.weapons.cannon, 490, "no further ammunition consumed after release");
+}
+
+#[test]
+fn door_gunner_azimuth_window_trains_off_center_and_pegs_at_edges() {
+    // A right-side door gunner: the traverse window spans -130..-40
+    // degrees relative to the nose (negative azimuth is right of
+    // boresight in oracle units). A target dead on the beam solves
+    // inside the window unclipped; a target dead ahead pegs the gun at
+    // the forward edge of the arc.
+    let degrees = cg_mission::oracle_angle_degrees_signed;
+    let units_per_foot = 0x15555i64;
+    let door_gunner_profile = crate::vehicle::VehicleProfile {
+        gun_azimuth_min: -degrees(130),
+        gun_azimuth_max: -degrees(40),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let solve = |target_x: i64, target_z: i64| -> i32 {
+        let mut sim = Sim::new();
+        spawn_player(&mut sim);
+        sim.player_vehicle = door_gunner_profile;
+        let player = sim.player.unwrap();
+        let mut target = rocket(0, 0);
+        target.behavior = Behavior::Vehicle;
+        target.flags = 0x40;
+        target.hull = 10;
+        target.x = target_x;
+        target.z = target_z;
+        target.alt = 0;
+        let target_id = sim.objects.spawn(target);
+        sim.current_target = Some(target_id);
+        sim.selected_weapon = WeaponSlot::Cannon;
+        sim.update_cannon_fire_control(true);
+        sim.objects.get(player).unwrap().dynamics.desired_gun_azimuth
+    };
+    // Target dead on the right beam: at yaw zero the nose points along
+    // -z, so the beam is +x. The geometric solution is -90 degrees -
+    // inside the window, so the command passes unclipped.
+    let beam = solve(1_000 * units_per_foot, 0);
+    let quarter_turn = degrees(90);
+    assert!(
+        (beam + quarter_turn).abs() < degrees(2),
+        "beam target solves near -90 degrees inside the window, got {beam}"
+    );
+    // Target dead ahead: the geometric solution is zero, outside the
+    // window, so the command pegs at the forward edge (-40 degrees).
+    let ahead = solve(0, -1_000 * units_per_foot);
+    assert_eq!(ahead, -degrees(40), "ahead target pegs the forward edge");
+    // Target dead left (+90 geometric): rotationally nearer the forward
+    // edge across the front, so it pegs -40 rather than wrapping aft.
+    let left = solve(-1_000 * units_per_foot, 0);
+    assert_eq!(left, -degrees(40), "left-side target pegs the forward edge");
+    // Target just behind the anti-center meridian (+170 geometric):
+    // rotationally nearer the aft edge, so the peg flips to -130 -
+    // the continuity a plain linear clamp cannot represent.
+    let rear = solve(-174 * units_per_foot, 985 * units_per_foot);
+    assert_eq!(rear, -degrees(130), "rear-arc target pegs the aft edge");
+}
+
+#[test]
+fn minigun_profile_accounts_one_round_per_shot() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        cannon_rof_scale: 4 * crate::vehicle::FIXED_ONE,
+        cannon_rounds_per_shot: 1,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    sim.selected_weapon = WeaponSlot::Cannon;
+    sim.weapons.cannon = 3000;
+    let fire_input = SimInputs { trigger: true, ..SimInputs::default() };
+    let mut trace = Vec::new();
+    for _ in 0..16 {
+        sim.step(&fire_input);
+        trace.push(sim.weapons.cannon);
+    }
+    // One accepted shot accounts exactly one round: the ammunition
+    // decrement equals the live tracer count (all inside their 300-tick
+    // ttl), and the 4x cadence accepts more shots in sixteen steps than
+    // the stock every-8 window's two.
+    let bullets = sim
+        .objects
+        .iter()
+        .filter(|object| object.alive && object.behavior == Behavior::Bullet)
+        .count() as i64;
+    assert!(bullets > 2, "4x cadence out-fires the stock window, got {bullets}: {trace:?}");
+    assert_eq!(sim.weapons.cannon, 3000 - bullets, "one round per tracer");
 }
 
 #[test]

@@ -55,35 +55,50 @@ pub(crate) fn spawn_player_objects(
     // Mission type-list slot 0 is the player type record (`playxtrm`,
     // `playbuff`, `player`, ...): its .AI hit-points line is the oracle
     // player object's hull. PLAYER.AI supplies only the render/collision
-    // model, not the simulated type stats.
-    let player_hit_points = mission
-        .and_then(|mission| mission.ai_files.first())
-        .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
-        .and_then(|ai_bytes| {
-            cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), sim.player_theater).ok()
-        })
-        .map(|object_type| object_type.hit_points)
-        .unwrap_or(500);
-    // `load_player_model`'s sim-relevant contract: PLAYER.AI must parse,
-    // expose at least 24 parts, and every part's 3DO model must load —
-    // otherwise the client gets `player_model == None`, which forces the
-    // 0xb3 flag mask and skips the player type registration entirely.
-    // Texture resolution cannot fail the load, so the raw-parse check is
-    // exact. `PlayerModel.object_flags` is `1 | object_type_flags`.
+    // model, not the simulated type stats. A non-Comanche vehicle profile
+    // overrides the hull with its own airframe value; the Comanche profile
+    // carries `None` because the oracle varies hull by mission.
+    let player_hit_points = sim.player_vehicle.hull_override.unwrap_or_else(|| {
+        mission
+            .and_then(|mission| mission.ai_files.first())
+            .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
+            .and_then(|ai_bytes| {
+                cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), sim.player_theater).ok()
+            })
+            .map(|object_type| object_type.hit_points)
+            .unwrap_or(500)
+    });
+    // `load_player_model`'s sim-relevant contract: the player airframe .AI
+    // must parse, expose the parts its plot verb requires, and every part's
+    // 3DO model must load — otherwise the client gets `player_model ==
+    // None`, which forces the 0xb3 flag mask and skips the player type
+    // registration entirely. Texture resolution cannot fail the load, so
+    // the raw-parse check is exact. `PlayerModel.object_flags` is
+    // `1 | object_type_flags`. The oracle airframe is PLAYER.AI with the
+    // 24-part COMA layout; other profiles load their own model - the COMA
+    // part-count gate applies only to the COMA verb, generic assemblies
+    // need their parts present for collision (part 0 drives the profile).
     let theater = mission
         .and_then(|mission| cg_mission::Theater::from_camo(&mission.header.terrain_camo))
         .unwrap_or(cg_mission::Theater::Green);
+    let model_asset = sim.player_vehicle.model_asset;
     let player_ai = assets
-        .extract("PLAYER.AI")
+        .extract(model_asset)
         .ok()
         .flatten()
         .and_then(|ai_bytes| {
             cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()
         })
         .map(Rc::new);
+    let is_coma_layout = player_ai
+        .as_ref()
+        .and_then(|objtype| objtype.plot.first())
+        .map(|plot| plot.verb.eq_ignore_ascii_case("COMA"))
+        .unwrap_or(false);
+    let required_parts = if is_coma_layout { 24 } else { 1 };
     let mut player_model_cache = HashMap::new();
     let player_model_parts: Vec<Rc<cg_asset::three_do::Model>> = match player_ai.as_ref() {
-        Some(objtype) if objtype.parts.len() >= 24 => objtype
+        Some(objtype) if objtype.parts.len() >= required_parts => objtype
             .parts
             .iter()
             .map(|part_name| load_raw_model(assets, &mut player_model_cache, part_name))
@@ -91,9 +106,17 @@ pub(crate) fn spawn_player_objects(
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    let player_model_ok = player_ai.is_some() && player_model_parts.len() >= 24;
+    let player_model_ok = player_ai.is_some() && player_model_parts.len() >= required_parts;
     let player_flags = if player_model_ok {
-        1 | cg_mission::object_type_flags(player_ai.as_ref().unwrap())
+        // The oracle derives player flags straight from PLAYER.AI, which is
+        // authored good-team. Airframes borrowed from the enemy roster
+        // (APACHE.AI and friends) carry bad-team authorship instead - the
+        // team bits are a roster assignment, not airframe geometry, so the
+        // player object always forces good-team/clear bad-team regardless
+        // of the source type record. Without this a bad-team player is
+        // invisible to every enemy scanner. For the Comanche-authored
+        // PLAYER.AI the force is a no-op.
+        (1 | cg_mission::object_type_flags(player_ai.as_ref().unwrap()) | 0x80) & !0x40
     } else {
         PLAYER_FALLBACK_FLAGS
     };

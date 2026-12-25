@@ -14,7 +14,7 @@
 
 use crate::object::Object;
 use cg_mission::{
-    oracle_angle_degrees as degrees, oracle_angle_degrees_signed as degrees_signed,
+    oracle_angle_degrees as degrees,
     position_units_for_feet as feet, signed_high_product, sine_table_product,
     unsigned_high_product,
 };
@@ -429,6 +429,7 @@ pub fn integrate_airframe(
     let flat_terrain = |_: i32, _: i32| terrain_h;
     integrate_airframe_impl(
         object, dynamics, control, tick, terrain_h, collisions, 0, 0, &mut rng_state, sin, cos, &flat_terrain, None,
+        &crate::vehicle::VehicleProfile::COMANCHE,
     );
     dynamics.rng = rng_state;
 }
@@ -456,10 +457,11 @@ pub fn integrate_airframe_with_wind(
     cos: impl Fn(u32) -> i32,
     terrain_sample: &dyn Fn(i32, i32) -> i32,
     case_d_collision: Option<CaseDObjectCollision>,
+    vehicle: &crate::vehicle::VehicleProfile,
 ) {
     integrate_airframe_impl(
         object, dynamics, control, tick, terrain_h, collisions, wind_x, wind_z, master_rng, sin, cos,
-        terrain_sample, case_d_collision,
+        terrain_sample, case_d_collision, vehicle,
     );
 }
 
@@ -478,6 +480,7 @@ fn integrate_airframe_impl(
     cos: impl Fn(u32) -> i32,
     terrain_sample: &dyn Fn(i32, i32) -> i32,
     case_d_collision: Option<CaseDObjectCollision>,
+    vehicle: &crate::vehicle::VehicleProfile,
 ) {
     let ground_contact_yaw = object.yaw;
 
@@ -508,7 +511,11 @@ fn integrate_airframe_impl(
             dynamics.rotor_moving = true;
         }
         if dynamics.rotor_moving {
-            let step: i32 = if dynamics.rotor_reversing { -(1 << 21) } else { 1 << 21 };
+            let step: i32 = if dynamics.rotor_reversing {
+                -vehicle.rotor_spool_step
+            } else {
+                vehicle.rotor_spool_step
+            };
             let next_rail = dynamics.rotor_rail.wrapping_add(step);
             if (next_rail as u32) < (1 << 30) + 1 {
                 dynamics.rotor_rail = next_rail;
@@ -578,7 +585,7 @@ fn integrate_airframe_impl(
             let deflection = collective_byte.wrapping_add(128) as i8 as i32;
             dynamics.target = dynamics
                 .target
-                .wrapping_add(deflection.wrapping_mul(242))
+                .wrapping_add(deflection.wrapping_mul(vehicle.collective_target_rate))
                 .clamp(0, feet(500) as i32);
         }
         if external_target || stab_band {
@@ -607,11 +614,11 @@ fn integrate_airframe_impl(
         let torque = (torque_intermediate + 127) >> 8;
         if tick & 7 == 0 {
             let mut new_stress = dynamics.stress - 2;
-            if torque < 100 {
+            if torque < vehicle.overtorque_stress_threshold - 5 {
                 new_stress = dynamics.stress - 32;
-            } else if torque > 105 {
-                new_stress += torque - 105;
-                if new_stress > 899 {
+            } else if torque > vehicle.overtorque_stress_threshold {
+                new_stress += torque - vehicle.overtorque_stress_threshold;
+                if new_stress > vehicle.overtorque_damage_threshold {
                     dynamics.rotor_health -= 1;
                 }
             }
@@ -638,19 +645,19 @@ fn integrate_airframe_impl(
         let mut roll = object.roll as i32;
 
         // roll channel: byte 0, negative gain, then spring
-        roll = roll.wrapping_add(control.roll_cyclic.wrapping_mul(-(3 << 15)));
-        roll = roll.wrapping_add((roll >> 8).wrapping_mul(-5));
+        roll = roll.wrapping_add(control.roll_cyclic.wrapping_mul(-vehicle.cyclic_gain));
+        roll = roll.wrapping_add((roll >> 8).wrapping_mul(-vehicle.attitude_spring_rate));
 
         // pitch channel: byte 1; pitch input couples into yaw through roll
         let pitch_input = control.pitch_cyclic;
-        pitch = pitch.wrapping_add(pitch_input.wrapping_mul(3 << 15));
+        pitch = pitch.wrapping_add(pitch_input.wrapping_mul(vehicle.cyclic_gain));
         // §4.2 ordering: the sine lookup consumes R AFTER this tick's byte-0
         // write and attitude spring - the oracle reads the updated memory
         // value, not the pre-tick attitude.
         let bank_coupling =
-            ((sin(roll as u32) as i64 * (pitch_input.wrapping_mul(3 << 16)) as i64) >> 38) as i32;
+            ((sin(roll as u32) as i64 * (pitch_input.wrapping_mul(vehicle.bank_coupling_gain)) as i64) >> 38) as i32;
         dynamics.yaw_rate = dynamics.yaw_rate.wrapping_sub(bank_coupling);
-        pitch = pitch.wrapping_add((pitch >> 8).wrapping_mul(-5));
+        pitch = pitch.wrapping_add((pitch >> 8).wrapping_mul(-vehicle.attitude_spring_rate));
 
         // airspeed + sideslip - FUN_00453c63 byte-decoded magnitude. The
         // helper first halves both velocity components, applies the oracle's
@@ -685,14 +692,14 @@ fn integrate_airframe_impl(
         let sideslip_angle = dynamics.sideslip;
         let cos_sideslip = cos(sideslip_angle);
         let abs_cos_sideslip = cos_sideslip ^ (cos_sideslip >> 31); // abs-without-carry idiom per spec
-        let weathervane = if unsigned_high_product(abs_cos_sideslip, dynamics.airspeed) > 12_280 {
+        let weathervane = if unsigned_high_product(abs_cos_sideslip, dynamics.airspeed) > vehicle.weathervane_threshold {
             let mut wrapped = dynamics.sideslip.wrapping_add(1 << 30);
             if wrapped > (1u32 << 31) {
                 wrapped = dynamics.sideslip.wrapping_add(3u32 << 30);
             }
             signed_high_product(
                 wrapped.wrapping_add(3u32 << 30) as i32,
-                dynamics.airspeed.wrapping_mul(-20),
+                dynamics.airspeed.wrapping_mul(vehicle.weathervane_gain),
             )
         } else {
             0
@@ -707,7 +714,7 @@ fn integrate_airframe_impl(
             }
         }
         let yaw_rate_sum = weathervane.wrapping_add(dynamics.yaw_rate);
-        dynamics.yaw_rate = yaw_rate_sum - (yaw_rate_sum >> 5) + pedal.wrapping_mul(7 << 9);
+        dynamics.yaw_rate = yaw_rate_sum - (yaw_rate_sum >> vehicle.yaw_damping_shift) + pedal.wrapping_mul(vehicle.pedal_gain);
         object.yaw = object.yaw.wrapping_sub(dynamics.yaw_rate as u32);
 
         // yaw increment rotates the pitch/roll pair - temporaries captured
@@ -729,7 +736,7 @@ fn integrate_airframe_impl(
         // 0x39900, plus turbulence noise. At low speed the noise appears only
         // with a damaged system channel. Channel mapping follows the rotation
         // mixing above: Rust pitch is oracle 80d80, Rust roll is oracle 82d80.
-        if (dynamics.airspeed as u32) < 218_584 {
+        if (dynamics.airspeed as u32) < vehicle.flapback_onset as u32 {
             // damage-model spec §6.3: the stability/flight-control channel
             // aa500 drives the low-speed damage noise. The byte branch splits at
             // health 4/8: values 5..8 use the weaker >>9 perturbation, values <=4
@@ -742,10 +749,10 @@ fn integrate_airframe_impl(
                 object.pitch = (pitch.wrapping_add(pitch_noise >> noise_shift)) as u32;
             }
         } else {
-            let bias = if (dynamics.airspeed as u32) > 235_776 {
-                degrees_signed(2)
+            let bias = if (dynamics.airspeed as u32) > vehicle.flapback_strong_onset as u32 {
+                vehicle.flapback_bias_strong
             } else {
-                cg_mission::oracle_angle_degree_fraction_signed(1, 2)
+                vehicle.flapback_bias
             };
             // Oracle bytes subtract this positive bias in the positive-nose-up
             // attitude frame, producing nose-down flap-back.
@@ -796,8 +803,8 @@ fn integrate_airframe_impl(
     // 0x5e00000 object units, upward velocity is reduced by the altitude
     // excess shifted down by fourteen; downward velocity is untouched.
     let mut vertical_velocity = object.vy as i32;
-    if altitude >= 94 << 20 && vertical_velocity >= 0 {
-        vertical_velocity = vertical_velocity.wrapping_sub(altitude.wrapping_sub(94 << 20) >> 14);
+    if altitude >= vehicle.ceiling_altitude && vertical_velocity >= 0 {
+        vertical_velocity = vertical_velocity.wrapping_sub(altitude.wrapping_sub(vehicle.ceiling_altitude) >> vehicle.ceiling_damping_shift);
         object.vy = i64::from(vertical_velocity);
     }
     let mut descent = if vertical_velocity < 0 {
@@ -818,6 +825,7 @@ fn integrate_airframe_impl(
     if translational < 0 {
         translational = 0;
     }
+    let translational = crate::vehicle::scale_fixed(translational, vehicle.translational_lift_scale);
 
     let lift_factor = (dynamics.rotor_out >> 17) + dynamics.descent + translational;
 
@@ -826,7 +834,7 @@ fn integrate_airframe_impl(
     // plus descent and translational-lift terms, biased by gravity sar 3.
     // Positive excess accumulates `* 0x2000` into aa84d80. The plot consumes
     // this angle but never feeds it back into the force calculation.
-    let rotor_excess = lift_factor.wrapping_add(GRAVITY_BIAS >> 3);
+    let rotor_excess = lift_factor.wrapping_add(vehicle.gravity_bias >> 3);
     if rotor_excess >= 0 {
         dynamics.rotor_angle = dynamics
             .rotor_angle
@@ -834,9 +842,10 @@ fn integrate_airframe_impl(
     }
 
     let torque_factor = (dynamics.collective_eff * 3 + 160) >> 1;
-    let ground_factor = (feet(56) as i32).wrapping_sub((lift_agl as i32) >> 1);
+    let ground_factor = vehicle.ground_effect_base.wrapping_sub((lift_agl as i32) >> 1);
     let torque_product = (ground_factor as u32).wrapping_mul(torque_factor as u32);
     dynamics.lift_inst = (((torque_product as u64) * (lift_factor as u32 as u64)) >> 32) as u32 as i32;
+    dynamics.lift_inst = crate::vehicle::scale_fixed(dynamics.lift_inst, vehicle.lift_scale);
 
     // Preserve the raw §9.7 lift for the ground-impact expression; the
     // attitude/forward-speed coupling below overwrites lift_inst.
@@ -883,12 +892,12 @@ fn integrate_airframe_impl(
 
         let mut velocity_x = (object.vx as i32) >> 1;
         let mut velocity_z = (object.vz as i32) >> 1;
-        let impact = (object.vy as i32).wrapping_add(GRAVITY_BIAS).wrapping_add(raw_lift);
+        let impact = (object.vy as i32).wrapping_add(vehicle.gravity_bias).wrapping_add(raw_lift);
         let mut velocity_y = if impact < 0 {
             let allowance = if dynamics.gear_channel >= 5 << 28 {
-                (feet(7) / 12) as i32
+                vehicle.landing_allowance_gear_down
             } else {
-                (feet(3) / 20) as i32
+                vehicle.landing_allowance_gear_up
             };
             let impact_excess = impact.wrapping_add(allowance);
             if impact_excess < 0 {
@@ -920,10 +929,10 @@ fn integrate_airframe_impl(
             }
             damping_band_value = transformed_packed;
         }
-        if damping_band_value > 112_976 {
+        if damping_band_value > vehicle.damping_band_low as u32 {
             horizontal_damping_shift += 1;
         }
-        if damping_band_value > 217_356 {
+        if damping_band_value > vehicle.damping_band_high as u32 {
             horizontal_damping_shift -= 1;
         }
         object.x = crate::object::object_position_add(object.x, velocity_x as i64);
@@ -949,7 +958,10 @@ fn integrate_airframe_impl(
 
     // ---- §9.8 force construction. NO direct cyclic thrust - cyclic
     // affects attitude, attitude tilts the lift vector. Sideslip drag:
-    let mut lateral_force = sideslip_drag_force(sin(dynamics.sideslip), dynamics.airspeed, control.response_flags);
+    let mut lateral_force = crate::vehicle::scale_fixed(
+        sideslip_drag_force(sin(dynamics.sideslip), dynamics.airspeed, control.response_flags),
+        vehicle.sideslip_drag_scale,
+    );
     let mut forward_force = 0i32;
 
     let pitch_angle = object.pitch;
@@ -1000,13 +1012,16 @@ fn integrate_airframe_impl(
     let mut velocity_z = object.vz as i32;
     velocity_x = velocity_x.wrapping_add(sine_table_product(forward_force, sin(yaw_angle)));
     velocity_z = velocity_z.wrapping_add(sine_table_product(forward_force, cos(yaw_angle)));
-    velocity_x = velocity_x.wrapping_add(sine_table_product(lateral_force, cos(yaw_angle))).wrapping_add(wind_x);
-    velocity_z = velocity_z.wrapping_sub(sine_table_product(lateral_force, sin(yaw_angle)).wrapping_add(wind_z));
+    let wind_force_x = crate::vehicle::scale_fixed(wind_x, vehicle.wind_scale);
+    let wind_force_z = crate::vehicle::scale_fixed(wind_z, vehicle.wind_scale);
+    velocity_x = velocity_x.wrapping_add(sine_table_product(lateral_force, cos(yaw_angle))).wrapping_add(wind_force_x);
+    velocity_z = velocity_z.wrapping_sub(sine_table_product(lateral_force, sin(yaw_angle)).wrapping_add(wind_force_z));
 
     // vertical: turbulence + gravity bias halved + vertical force
     let turbulence_draw = next_rng(rng_state) as i32;
+    let turbulence_term = crate::vehicle::scale_fixed(turbulence_draw >> 23, vehicle.turbulence_scale);
     let mut velocity_y = vertical_velocity
-        .wrapping_add(((turbulence_draw >> 23).wrapping_add(GRAVITY_BIAS)) >> 1)
+        .wrapping_add((turbulence_term.wrapping_add(vehicle.gravity_bias)) >> 1)
         .wrapping_add(vertical_force);
 
     // integration + damping, exact order
@@ -1034,10 +1049,10 @@ fn integrate_airframe_impl(
     // Airspeed-dependent horizontal damping bands (oracle lines 1284-1289):
     // above 0x1b950 the shift widens - halves the damping so cruise flight
     // keeps its energy - and above 0x3510c it narrows back.
-    if damping_band_value > 112_976 {
+    if damping_band_value > vehicle.damping_band_low as u32 {
         horizontal_damping_shift += 1;
     }
-    if damping_band_value > 217_356 {
+    if damping_band_value > vehicle.damping_band_high as u32 {
         horizontal_damping_shift -= 1;
     }
     object.x = crate::object::object_position_add(object.x, velocity_x as i64);
@@ -1284,6 +1299,48 @@ mod tests {
         integrate_airframe(&mut object, &mut dynamics, &control_frame(0x80), 0, 0, true, |angle| table.sin(angle), |angle| table.cos(angle));
         assert_eq!(dynamics.target, 0, "without byte6 bit 0x10 the external target is inert");
         assert_eq!(dynamics.collective_eff, 0x80);
+    }
+
+    #[test]
+    fn vehicle_profile_cyclic_gain_changes_attitude_response() {
+        let table = SinTable::new();
+        let run_once = |vehicle: &crate::vehicle::VehicleProfile| -> u32 {
+            let mut object = heli();
+            object.alt = 0x2000000;
+            let mut dynamics = HelicopterDynamics::default();
+            dynamics.rotor_rail = 0x4000_0000;
+            dynamics.rotor_moving = false;
+            let mut frame = control_frame(0x80);
+            frame.pitch_cyclic = 100;
+            let mut rng_state = dynamics.rng;
+            let sampler = |_: i32, _: i32| 0;
+            integrate_airframe_with_wind(
+                &mut object,
+                &mut dynamics,
+                &frame,
+                1,
+                0,
+                true,
+                0,
+                0,
+                &mut rng_state,
+                |angle| table.sin(angle),
+                |angle| table.cos(angle),
+                &sampler,
+                None,
+                vehicle,
+            );
+            object.pitch
+        };
+        let stock = run_once(&crate::vehicle::VehicleProfile::COMANCHE);
+        let mut agile = crate::vehicle::VehicleProfile::COMANCHE;
+        agile.cyclic_gain *= 2;
+        let modified = run_once(&agile);
+        assert_ne!(stock, 0, "cyclic input must produce an attitude response");
+        assert_ne!(
+            stock, modified,
+            "a non-stock vehicle profile must change integrator behavior - the seam is live"
+        );
     }
 
     fn run(object: &mut Object, dynamics: &mut HelicopterDynamics, frame: &ControlFrame, ticks: i64, table: &SinTable) {
@@ -2342,6 +2399,7 @@ mod tests {
             |angle| table.cos(angle),
             &sampler,
             None,
+            &crate::vehicle::VehicleProfile::COMANCHE,
         );
         // The align call consumes the post-§9.6 yaw (entry yaw - yaw_rate);
         // the contact branch never writes yaw, so that integrated value
@@ -2399,6 +2457,7 @@ mod tests {
             |angle| table.cos(angle),
             &sampler,
             None,
+            &crate::vehicle::VehicleProfile::COMANCHE,
         );
         assert_eq!(
             object.pitch,

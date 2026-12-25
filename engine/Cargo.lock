@@ -384,6 +384,7 @@ dependencies = [
  "cg-core",
  "cg-harness",
  "cg-mission",
+ "cg-render",
  "flate2",
  "serde_json",
  "sha2",

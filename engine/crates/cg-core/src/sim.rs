@@ -717,6 +717,13 @@ pub struct Sim {
     /// (`StartInfo.modifiers`, identical on every peer). `Default`
     /// reproduces unmodified oracle behavior.
     pub modifiers: SimModifiers,
+    /// Player aircraft behavioral profile - the per-aircraft parameter set
+    /// consumed by the caseD integrator, targeting scan/lock gates, and
+    /// cannon fire control. Construction input through
+    /// `MissionBuildOptions`; `COMANCHE` reproduces oracle behavior
+    /// bit-exactly. Once aircraft selection exists this must be identical
+    /// on every multiplayer peer, like gameplay tuning.
+    pub player_vehicle: crate::vehicle::VehicleProfile,
     /// Per-slot weapon stores. Mission headers replace the representative
     /// defaults with their explicit loadout counts when a mission is loaded.
     pub weapons: WeaponStores,
@@ -865,9 +872,13 @@ pub struct Sim {
     /// Pending hardpoint class byte (`DAT_004aa7d0`): the internal-ordnance
     /// class latched while the bay animates open. Effective queue depth one.
     pending_hardpoint: Option<WeaponSlot>,
-    /// Hardpoint alternation bit (`DAT_004a3580` & 1) - toggled by every
-    /// processed internal-ordnance quantum, including closed-rail retries.
-    hardpoint_parity: bool,
+    /// Hardpoint alternation counter (`DAT_004a3580` & 1 in the oracle) -
+    /// advanced by every processed internal-ordnance quantum, including
+    /// closed-rail retries. The oracle byte is boolean parity across two
+    /// rails; the player vehicle profile generalizes the modulus to the
+    /// airframe's hardpoint count. Values for the stock count of two are
+    /// exactly the oracle parity sequence.
+    hardpoint_counter: u32,
     /// Shared radio/message cooldown (`DAT_004ac9f0`). Artillery constructor
     /// 004ac9f8 uses this lane only to suppress repeated launch voice reports;
     /// it is never an artillery acceptance or re-fire gate. Class-5 team
@@ -1171,6 +1182,7 @@ impl Sim {
             wind: cg_mission::WindState::default(),
             active_player_count: 1,
             collisions_enabled: true,
+            player_vehicle: crate::vehicle::VehicleProfile::COMANCHE,
             weapons,
             weapon_capacity: weapons,
             rearm_service_pulse: false,
@@ -1215,7 +1227,7 @@ impl Sim {
             rail_animating: false,
             rail_reversing: false,
             pending_hardpoint: None,
-            hardpoint_parity: false,
+            hardpoint_counter: 0,
             radio_message_countdown: 0,
             instructor_mixer_voice_active: false,
             copilot_byte: 0,
@@ -1870,9 +1882,13 @@ impl Sim {
                 None => mix(&mut hash, 0),
             }
             mix_u64(&mut hash, u64::from(lane.stores_rail));
-            for value in [lane.rail_animating, lane.rail_reversing, lane.hardpoint_parity] {
+            for value in [lane.rail_animating, lane.rail_reversing] {
                 mix_bool(&mut hash, value);
             }
+            // The counter is mixed as one byte exactly like the oracle
+            // parity bit it generalizes: stock two-rail cycling only ever
+            // holds 0/1, so the digest bytes are unchanged for stock play.
+            mix(&mut hash, lane.hardpoint_counter as u8);
             mix_bool(&mut hash, lane.efams);
             mix_weapon_slot(&mut hash, lane.pending_hardpoint);
         }
@@ -2052,7 +2068,7 @@ impl Sim {
             ("tm", hash(&(self.tm_memory_mode, self.tm_priority_mode, self.tm_memory_scan_pending, self.queued_target_scans))),
             ("fire_quanta", hash(&self.fire_quanta)),
             ("signature", hash(&(self.cannon_signature_timer, self.signature_suppression_countdown, self.signature_suppression_pending))),
-            ("stores_rail", hash(&(self.stores_rail, self.rail_animating, self.rail_reversing, self.pending_hardpoint, self.hardpoint_parity))),
+            ("stores_rail", hash(&(self.stores_rail, self.rail_animating, self.rail_reversing, self.pending_hardpoint, self.hardpoint_counter))),
             ("radio_message_countdown", hash(&self.radio_message_countdown)),
             ("efams", hash(&self.efams)),
             ("player_theater", hash(&self.player_theater)),
@@ -2770,9 +2786,19 @@ impl Sim {
     ) -> u32 {
         let base = self.detection_radius(candidate_index, candidate);
         let base = if base < 0 { 0 } else { base as u64 }.min(u32::MAX as u64) as u32;
-        match self.tuning_side_for_index(observer_index, observer_flags) {
+        let base = match self.tuning_side_for_index(observer_index, observer_flags) {
             Some(side) => self.tuning.group(side).scale_scan_radius(base),
             None => base,
+        };
+        // Per-aircraft sensor reach for player observers: an invented
+        // observer-side term (the oracle's scan range is purely the target's
+        // detection radius). Exact identity at the Comanche's 1.0 scale.
+        if Some(observer_index) == self.player.map(|id| id.index)
+            || self.player_slots.iter().any(|lane| lane.object.map(|id| id.index) == Some(observer_index))
+        {
+            ((base as u64 * self.player_vehicle.sensor_range_scale as u32 as u64) >> 16).min(u32::MAX as u64) as u32
+        } else {
+            base
         }
     }
 
@@ -2973,6 +2999,7 @@ impl Sim {
             .append(&mut self.pending_puff_spawns);
         let collisions_enabled = self.collisions_enabled;
         let mission_ended = self.mission_ended;
+        let player_vehicle = self.player_vehicle;
         let wind_direction = self.wind.direction;
         let wind_strength = self.wind.strength;
         let land_effect_kind = crate::weapons::EffectKind::land_for_theater(self.player_theater);
@@ -3258,6 +3285,7 @@ impl Sim {
                             // ahead of this pass and are excluded from it;
                             // caseD NPC hulls are never scan subjects.
                             None,
+                            &player_vehicle,
                         );
                         // Parked NPC hulls skip the airframe integrator and
                         // therefore never reach the collision query.

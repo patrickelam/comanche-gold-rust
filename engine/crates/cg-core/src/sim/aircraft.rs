@@ -351,6 +351,9 @@ pub(super) fn integrate_helicopter_object_arm(
     // applies it only inside the airborne arm - the contact path never
     // reaches the oracle's collision region.
     case_d_collision: Option<crate::helicopter_dynamics::CaseDObjectCollision>,
+    // Player-aircraft behavioral profile. The Comanche values reproduce
+    // oracle behavior bit-exactly; other airframes deviate by design.
+    vehicle: &crate::vehicle::VehicleProfile,
 ) {
     let input = if is_player {
         player_flight_input
@@ -428,7 +431,9 @@ pub(super) fn integrate_helicopter_object_arm(
         // Actuator commands are one-tick control-byte pulses;
         // the airframe owns the persistent traversal latches.
         // Replay byte 6 already carries these bits verbatim.
-        if gear_toggle {
+        // Fixed-gear airframes have no actuator: the gear rail stays
+        // deployed for the whole sortie and the toggle pulse is dropped.
+        if gear_toggle && vehicle.retractable_gear {
             control_frame.control_flags |= 1 << 0;
         }
         if rotor_toggle {
@@ -503,6 +508,7 @@ pub(super) fn integrate_helicopter_object_arm(
             |a| flight_services.sin_table.cos(a),
             align_probe,
             case_d_collision,
+            vehicle,
         );
         object.dynamics = dynamics;
     }

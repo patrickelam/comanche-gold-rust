@@ -14,11 +14,10 @@ pub(in crate::sim) const BULLET_PAYLOAD: i64 = 3;
 pub(in crate::sim) const BULLET_GRAVITY: i64 = (-1552 * 3) >> 3;
 pub(in crate::sim) const BULLET_IMPULSE: i32 = feet(10) as i32;
 /// Cannon fire-control byte constants in the oracle positive-nose-up
-/// elevation convention: ±60° azimuth and -50°/+22° elevation. The servo
-/// band and per-tick slew rates are unaffected by angle orientation.
-pub(in crate::sim) const GUN_AZIMUTH_LIMIT: i32 = degrees(60);
-pub(in crate::sim) const GUN_ELEVATION_MIN: i32 = -degrees(50);
-pub(in crate::sim) const GUN_ELEVATION_MAX: i32 = degrees(22);
+/// elevation convention. The azimuth/elevation training limits themselves
+/// (±60°, -50°/+22°) now live in `VehicleProfile::COMANCHE`, which carries
+/// the oracle values verbatim. The servo band and per-tick slew rates are
+/// unaffected by angle orientation.
 pub(in crate::sim) const GUN_SERVO_BAND: i32 = degrees(2);
 pub(in crate::sim) const GUN_ELEVATION_SLEW: i32 = degree_fraction(7, 5);
 pub(in crate::sim) const GUN_AZIMUTH_SLEW: i32 = degree_fraction(7, 10);
@@ -356,6 +355,7 @@ impl Sim {
                     target.vy,
                 )
             });
+        let vehicle = self.player_vehicle;
         let player_snapshot = self.objects.get(player_id).map(|player| {
             (
                 player.alt,
@@ -367,7 +367,7 @@ impl Sim {
                 player.vy,
                 player.dynamics.gear_offset as i64,
                 player.dynamics.avionics_health,
-                gun_mount_position(player),
+                gun_mount_position(player, &vehicle),
             )
         });
         let Some((
@@ -447,9 +447,32 @@ impl Sim {
                     vertical_lead = relative_vy * flight_ticks;
                 }
 
+                // Cannon training limits come from the player vehicle
+                // profile - the Comanche values are the oracle's ±60°
+                // azimuth and -50°/+22° elevation verbatim. The azimuth
+                // window is asymmetric-capable so off-center mounts (a
+                // door gunner) train inside a shifted arc.
+                let gun_azimuth_min = self.player_vehicle.gun_azimuth_min;
+                let gun_azimuth_max = self.player_vehicle.gun_azimuth_max;
+                let gun_elevation_min = self.player_vehicle.gun_elevation_min;
+                let gun_elevation_max = self.player_vehicle.gun_elevation_max;
                 let bearing = bearing32(delta_x, delta_z);
                 let azimuth = bearing.wrapping_sub(player_yaw) as i32;
-                let desired_azimuth = azimuth.clamp(-GUN_AZIMUTH_LIMIT, GUN_AZIMUTH_LIMIT);
+                // Angular windowing in center/half-width form: measuring
+                // the solution as a wrapped offset from the window center
+                // makes the peg edge continuous across the anti-meridian,
+                // which a linear min/max clamp cannot represent for
+                // off-center windows (a door gunner's rear-arc targets
+                // must peg the aft edge, not the forward one). For the
+                // stock symmetric window the center is zero and the
+                // result is bit-identical to the plain clamp.
+                let azimuth_center =
+                    ((i64::from(gun_azimuth_min) + i64::from(gun_azimuth_max)) / 2) as i32;
+                let azimuth_half =
+                    ((i64::from(gun_azimuth_max) - i64::from(gun_azimuth_min)) / 2) as i32;
+                let azimuth_offset = azimuth.wrapping_sub(azimuth_center);
+                let desired_azimuth = azimuth_center
+                    .wrapping_add(azimuth_offset.clamp(-azimuth_half, azimuth_half));
 
                 // Oracle ballistic lead: t = horizontal/0xd5552, then
                 // ((t²+t)*gravity*-3)>>4. Because oracle gravity is negative
@@ -480,7 +503,7 @@ impl Sim {
                     // positive-up convention, so the line-of-sight solution is
                     // compared directly with airframe attitude.
                     let relative = target_elevation_up.wrapping_sub(player_pitch as i32);
-                    (relative, relative.clamp(GUN_ELEVATION_MIN, GUN_ELEVATION_MAX))
+                    (relative, relative.clamp(gun_elevation_min, gun_elevation_max))
                 };
                 // Host aim-height enhancements. Enhanced rockets keep the
                 // fixed 75%-height aim point and every stock channel keeps
@@ -573,11 +596,17 @@ impl Sim {
             })
             .flatten();
 
+        let trainable_cannon = self.player_vehicle.trainable_cannon;
         if let Some(player) = self.objects.get_mut(player_id) {
             let dynamics = &mut player.dynamics;
             if let Some((desired_azimuth, desired_elevation, desired_rocket_pitch, desired_rocket_yaw)) = desired {
-                dynamics.desired_gun_azimuth = desired_azimuth;
-                dynamics.desired_gun_elevation = desired_elevation;
+                // Fixed-gun airframes clamp both cannon servo commands to
+                // boresight: the positional chase then converges the gun to
+                // zero articulation and rounds leave on the nose attitude.
+                // Rocket aim offsets are independent of gun articulation
+                // and stay live either way.
+                dynamics.desired_gun_azimuth = if trainable_cannon { desired_azimuth } else { 0 };
+                dynamics.desired_gun_elevation = if trainable_cannon { desired_elevation } else { 0 };
                 dynamics.desired_rocket_pitch_offset = desired_rocket_pitch;
                 dynamics.desired_rocket_yaw_offset = desired_rocket_yaw;
             }

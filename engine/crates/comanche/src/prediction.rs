@@ -30,6 +30,9 @@ pub(crate) struct PredictionEnvironment<'a> {
     /// START-locked rocket servo policy. Cannon presentation uses the same
     /// chase regardless; enhanced rockets select the faster two-axis slew.
     pub enhanced_rockets: bool,
+    /// Player aircraft behavioral profile - must match the authoritative
+    /// sim's construction input or prediction diverges from the server.
+    pub vehicle: cg_core::VehicleProfile,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -257,6 +260,7 @@ impl OwnshipPredictor {
             |angle| self.sin.cos(angle),
             environment.contact_height,
             None,
+            &environment.vehicle,
         );
         // Target selection/solutions remain authoritative, but the positional
         // servos are deterministic once their commanded lanes are rebased.
@@ -422,6 +426,7 @@ mod tests {
             wind_x: 0,
             wind_z: 0,
             enhanced_rockets: false,
+            vehicle: cg_core::VehicleProfile::COMANCHE,
         }
     }
 

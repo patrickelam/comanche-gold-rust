@@ -7,6 +7,14 @@ impl GameApp {
             .map(|preflight| preflight.loadout.stores())
     }
 
+    /// Resolve the configured aircraft selection to its sim profile. The
+    /// Comanche fallback inside `resolve_helicopter` keeps a stale or
+    /// hand-edited selection from breaking launch.
+    pub(crate) fn selected_vehicle_profile(&self) -> cg_core::VehicleProfile {
+        crate::helicopters::resolve_helicopter(&self.helicopters, &self.helicopter_selection)
+            .profile
+    }
+
     /// Decode the `.ORD`-named overview-map PCX and nearest-remap it into
     /// the shared menu palette. The oracle negotiates the artwork palette
     /// per screen; the shared-cube palette is the host approximation, so a
@@ -103,6 +111,10 @@ impl GameApp {
     }
 
     pub(crate) fn enter_preflight_for_token(&mut self, token: &str, return_record: Option<String>) {
+        // Reload the aircraft registry on every preflight entry:
+        // helicopters.cfg is the tuning surface for aircraft values, so
+        // edits between missions must not require a shell restart.
+        self.helicopters = crate::helicopters::load_helicopter_registry();
         self.preflight = load_preflight(&mut self.assets, token);
         let ord_record = self
             .preflight
@@ -147,6 +159,20 @@ impl GameApp {
             .filter(|sprite| sprite.width == 640 && sprite.height == 480)
             .map(|sprite| sprite.pixels.clone());
         flow.free_pan = self.menu_map_free_pan;
+        // Aircraft page rows in registry order, the working selection
+        // initialized from the configured aircraft. A stale or unknown id
+        // lands on the Comanche exactly like the launch-time resolution.
+        flow.aircraft_rows = self
+            .helicopters
+            .iter()
+            .map(|row| row.display_name.clone())
+            .collect();
+        flow.aircraft_index = self
+            .helicopters
+            .iter()
+            .position(|row| row.id.eq_ignore_ascii_case(&self.helicopter_selection))
+            .unwrap_or(0);
+        flow.aircraft_enabled = true;
         self.preflight_flow = Some(flow);
         self.preflight_tick_phase = false;
         self.preflight_pending_events.clear();
@@ -249,6 +275,76 @@ impl GameApp {
                 }
             }
         };
+        // Aircraft housekeeping: write selection changes through to the
+        // configured aircraft (persisting them beside the other menu
+        // settings), and refresh the portrait/band renders whenever the
+        // flow's invalidation leaves them empty. The registry and the flow
+        // rows share their ordering by construction at preflight entry.
+        // The band renders regardless of the current page because the
+        // loadout screen consumes it even when the aircraft page never
+        // opens (single-aircraft registry or a quick NEXT walk-through).
+        if let Some(flow) = self.preflight_flow.as_mut() {
+            let index = flow
+                .aircraft_index
+                .min(self.helicopters.len().saturating_sub(1));
+            if let Some(definition) = self.helicopters.get(index) {
+                if !self.helicopter_selection.eq_ignore_ascii_case(&definition.id) {
+                    self.helicopter_selection = definition.id.clone();
+                    crate::helicopters::persist_selection(&definition.id);
+                }
+                // A load failure still caches - as a zero-width sentinel
+                // the renderer skips - so a missing model does not retry
+                // the full asset walk every tick.
+                let empty_art = || MapArt {
+                    width: 0,
+                    height: 0,
+                    pixels: Vec::new(),
+                    plane: None,
+                };
+                let mut render_into = |width, height, attitude| {
+                    crate::aircraft_preview::render_aircraft_preview(
+                        &mut self.assets,
+                        definition.profile.model_asset,
+                        &self.visuals_preflight.palette,
+                        width,
+                        height,
+                        18,
+                        attitude,
+                    )
+                    .map(|rendered| MapArt {
+                        width: rendered.width,
+                        height: rendered.height,
+                        pixels: rendered.pixels,
+                        plane: None,
+                    })
+                };
+                if flow.aircraft_preview.is_none() {
+                    flow.aircraft_preview = Some(
+                        render_into(280, 210, crate::aircraft_preview::PreviewAttitude::THREE_QUARTER)
+                            .unwrap_or_else(&empty_art),
+                    );
+                }
+                if flow.loadout_band.is_none() {
+                    flow.loadout_band = Some(
+                        render_into(369, 58, crate::aircraft_preview::PreviewAttitude::FRONT)
+                            .unwrap_or_else(&empty_art),
+                    );
+                }
+                // The loadout follows the airframe fit: switching to a
+                // fixed-geometry helicopter drops any external stores and
+                // closes the EFAMS boundary exactly like the oracle toggle,
+                // and the hardpoint table sizes to the airframe's pylons.
+                if let Some(preflight) = self.preflight.as_mut() {
+                    preflight
+                        .loadout
+                        .set_efams_capable(definition.profile.efams_capable);
+                    preflight.loadout.set_hardpoint_geometry(
+                        usize::from(definition.profile.base_hardpoints),
+                        usize::from(definition.profile.efams_hardpoints),
+                    );
+                }
+            }
+        }
         // Build the launch session underneath the static loading splash so
         // the countdown does not pay the construction cost on its final tick.
         if outcome == PreflightOutcome::None
@@ -293,12 +389,14 @@ impl GameApp {
         let (width, height) = mission_resolution(None);
         let token = self.preflight_token.clone();
         let stores = self.preflight_stores();
+        let vehicle = self.selected_vehicle_profile();
         let (mut session, palette) = build_mission_session_sized_with_loadout(
             &mut self.assets,
             &token,
             width,
             height,
             stores,
+            vehicle,
         );
         session.renderer_mode = configured_renderer();
         session.apply_preference_block(&self.save_files.prefs);

@@ -2,7 +2,9 @@ use cg_harness::framebuffer::{
     compare_indexed_framebuffers, indexed_capture_to_rgb, measure_contact_region,
     FramebufferComparison,
 };
-use cg_harness::image_file::{crop_scale_rgb, decode_png_or_ppm, decode_ppm, encode_png_rgb};
+use cg_harness::image_file::{
+    crop_scale_rgb, decode_png_or_ppm, decode_ppm, encode_png_rgb, rgb_image,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -323,6 +325,158 @@ pub fn crop_png_command(args: &[&str]) -> Result<String, String> {
         "width": cropped.width,
         "height": cropped.height,
         "scale": scale,
+        "bytes_written": png.len(),
+    })
+    .to_string())
+}
+
+fn read_rgb(path: &str) -> Result<cg_harness::image_file::RasterImage, String> {
+    let bytes = fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    let image = decode_png_or_ppm(&bytes)?;
+    rgb_image(&image)
+}
+
+fn parse_hole(value: &str) -> Result<(usize, usize, usize, usize), String> {
+    let numbers: Result<Vec<usize>, _> = value.split(',').map(str::parse).collect();
+    let numbers = numbers.map_err(|_| format!("invalid --hole rectangle: {value}"))?;
+    let &[x, y, width, height] = numbers.as_slice() else {
+        return Err(format!("invalid --hole rectangle: {value}"));
+    };
+    Ok((x, y, width, height))
+}
+
+/// Composite an equally sized cockpit-reference image over a rendered frame.
+/// Saturated green-dominant NVIS/HUD pixels are treated as transparent. This
+/// is deliberately simple image-iteration tooling, not production compositing:
+/// it gives cockpit profiles a fast visual comparison against reference photos.
+pub fn composite_green_cutout_command(args: &[&str]) -> Result<String, String> {
+    if args.len() < 3 {
+        return Err(
+            "usage: cg-tools image composite-green-cutout <base> <overlay> <out> [--hole x,y,w,h]..."
+                .to_string(),
+        );
+    }
+    let (base_path, overlay_path, output) = (args[0], args[1], args[2]);
+    let mut holes = Vec::new();
+    let mut index = 3usize;
+    while index < args.len() {
+        if args[index] != "--hole" {
+            return Err(format!("unknown composite argument: {}", args[index]));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| "missing value for --hole".to_string())?;
+        holes.push(parse_hole(value)?);
+        index += 2;
+    }
+    let base = read_rgb(base_path)?;
+    let overlay = read_rgb(overlay_path)?;
+    if base.width != overlay.width || base.height != overlay.height {
+        return Err(format!(
+            "dimension mismatch: base {}x{}, overlay {}x{}",
+            base.width, base.height, overlay.width, overlay.height
+        ));
+    }
+    let mut pixels = base.pixels.clone();
+    let mut initial_key = vec![false; overlay.width * overlay.height];
+    let mut keyed = 0usize;
+    let mut holed = 0usize;
+    // The NVIS reference uses green for the outside sensor image, HUD, and
+    // most display symbology. Display openings are additionally transparent
+    // through --hole rectangles so live rendered MFDs remain visible. A
+    // one-pixel dilation removes JPEG chroma fringes around keyed strokes.
+    let key_bottom = overlay.height;
+    for y in 0..key_bottom {
+        for x in 0..overlay.width {
+            let offset = (y * overlay.width + x) * 3;
+            let r = overlay.pixels[offset];
+            let g = overlay.pixels[offset + 1];
+            let b = overlay.pixels[offset + 2];
+            // Apache windshield geometry reaches farther down at the outer
+            // edges than at the glareshield center. Preserve the dense center
+            // panel band so saturated green radio/legend pixels survive as
+            // reference artwork; the live displays are cut out separately.
+            let in_windscreen_region = y < 242 || x < 72 || x + 72 >= overlay.width || y >= 300;
+            if in_windscreen_region
+                && g >= 24
+                && g >= r.saturating_add(8)
+                && g >= b.saturating_add(4)
+            {
+                initial_key[y * overlay.width + x] = true;
+            }
+        }
+    }
+    for y in 0..overlay.height {
+        for x in 0..overlay.width {
+            let offset = (y * overlay.width + x) * 3;
+            let green_keyed = initial_key[y * overlay.width + x] || (y < key_bottom && {
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(overlay.width - 1);
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(key_bottom - 1);
+                (y0..=y1).any(|ny| (x0..=x1).any(|nx| initial_key[ny * overlay.width + nx]))
+            });
+            let in_hole = holes.iter().any(|&(hx, hy, hw, hh)| {
+                x >= hx && x < hx + hw && y >= hy && y < hy + hh
+            });
+            if green_keyed {
+                keyed += 1;
+            }
+            if in_hole {
+                holed += 1;
+            }
+            if !green_keyed && !in_hole {
+                pixels[offset..offset + 3].copy_from_slice(&overlay.pixels[offset..offset + 3]);
+            }
+        }
+    }
+    let png = encode_png_rgb(base.width, base.height, &pixels)?;
+    fs::write(output, &png).map_err(|err| format!("{output}: {err}"))?;
+    Ok(json!({
+        "base": base_path,
+        "overlay": overlay_path,
+        "output": output,
+        "width": base.width,
+        "height": base.height,
+        "green_keyed_pixels": keyed,
+        "display_hole_pixels": holed,
+        "holes": holes.len(),
+        "bytes_written": png.len(),
+    })
+    .to_string())
+}
+
+/// Horizontally stack equally high comparison images with narrow black seams.
+pub fn hstack_command(args: &[&str]) -> Result<String, String> {
+    if args.len() < 3 {
+        return Err("usage: cg-tools image hstack <out> <input>...".to_string());
+    }
+    let output = args[0];
+    let mut images = Vec::new();
+    for path in &args[1..] {
+        images.push(read_rgb(path)?);
+    }
+    let height = images.iter().map(|image| image.height).max().unwrap_or(0);
+    let seam = 4usize;
+    let width = images.iter().map(|image| image.width).sum::<usize>() + seam * (images.len() - 1);
+    let mut pixels = vec![0u8; width * height * 3];
+    let mut x_offset = 0usize;
+    for image in &images {
+        for y in 0..image.height {
+            let source = y * image.width * 3;
+            let destination = (y * width + x_offset) * 3;
+            pixels[destination..destination + image.width * 3]
+                .copy_from_slice(&image.pixels[source..source + image.width * 3]);
+        }
+        x_offset += image.width + seam;
+    }
+    let png = encode_png_rgb(width, height, &pixels)?;
+    fs::write(output, &png).map_err(|err| format!("{output}: {err}"))?;
+    Ok(json!({
+        "output": output,
+        "inputs": args[1..],
+        "width": width,
+        "height": height,
         "bytes_written": png.len(),
     })
     .to_string())

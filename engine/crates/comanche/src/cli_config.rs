@@ -42,6 +42,66 @@ pub(crate) enum RendererMode {
     Gpu,
 }
 
+/// Forward-cockpit artwork/layout family. `Comanche` is the canonical retail
+/// panel; the others are original procedural panels - the Apache's bespoke,
+/// the rest placeholder compositions awaiting per-aircraft designs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CockpitStyle {
+    Comanche,
+    Apache,
+    Havoc,
+    Hind,
+    Tiger,
+    Rooivalk,
+    Scobra,
+    Werewolf,
+    Gazelle,
+    Blackhawk,
+    Mi8,
+}
+
+impl CockpitStyle {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "comanche" | "stock" | "default" => Some(Self::Comanche),
+            "apache" | "attack" => Some(Self::Apache),
+            "havoc" | "mi28" | "mi-28" => Some(Self::Havoc),
+            "hind" | "mi24" | "mi-24" => Some(Self::Hind),
+            "tiger" | "tigre" | "ec665" => Some(Self::Tiger),
+            "rooivalk" => Some(Self::Rooivalk),
+            "scobra" | "cobra" | "ah1" | "ah-1" => Some(Self::Scobra),
+            "werewolf" | "ka50" | "ka-50" | "hokum" => Some(Self::Werewolf),
+            "gazelle" | "sa342" => Some(Self::Gazelle),
+            "blackhawk" | "mh60" | "mh-60" | "black hawk" => Some(Self::Blackhawk),
+            "mi8" | "mi-8" | "hip" => Some(Self::Mi8),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve the cockpit style. `--cockpit <family>` (or `--cockpit-style`)
+/// is the explicit per-run override; otherwise `[video] cockpit` supplies
+/// the persistent host default. Absent/unknown values keep the canonical
+/// retail cockpit.
+pub(crate) fn configured_cockpit_style(config: Option<&cg_core::Config>) -> CockpitStyle {
+    if let Some(value) = flag_value("--cockpit").or_else(|| flag_value("--cockpit-style")) {
+        if let Some(style) = CockpitStyle::parse(&value) {
+            return style;
+        }
+        eprintln!("warning: unknown --cockpit value {value:?} - expected an aircraft family name");
+        return CockpitStyle::Comanche;
+    }
+    if let Some(value) = config.and_then(|config| config.get("video", "cockpit")) {
+        if let Some(style) = CockpitStyle::parse(value) {
+            return style;
+        }
+        if !value.trim().is_empty() {
+            eprintln!("warning: unknown [video] cockpit value {value:?} - expected an aircraft family name");
+        }
+    }
+    CockpitStyle::Comanche
+}
+
 /// Resolve the interactive world renderer. `[enhancements] gpu_renderer`
 /// selects the experimental GPU path; everything else keeps the canonical
 /// CPU default.
@@ -350,7 +410,7 @@ pub(crate) fn parse_resolution(text: &str) -> Option<(usize, usize)> {
 /// on the command line. This deliberately uses the same free-form scanning
 /// pattern as the other prototype flags because mission arguments are
 /// positional.
-fn cli_resolution_override() -> Option<(usize, usize)> {
+pub(crate) fn cli_resolution_override() -> Option<(usize, usize)> {
     let args: Vec<String> = cli_args();
     for (index, arg) in args.iter().enumerate() {
         if let Some(value) = arg.strip_prefix("--resolution=") {
@@ -577,6 +637,15 @@ mod tests {
             "C1M1".to_string(),
         ];
         assert_eq!(positional_archive_path(&shorthand), None);
+    }
+
+    #[test]
+    fn cockpit_style_reads_video_config_and_defaults_stock() {
+        assert_eq!(configured_cockpit_style(None), CockpitStyle::Comanche);
+        let config = cg_core::Config::parse("[video]\ncockpit = apache\n");
+        assert_eq!(configured_cockpit_style(Some(&config)), CockpitStyle::Apache);
+        let unknown = cg_core::Config::parse("[video]\ncockpit = nonsensical\n");
+        assert_eq!(configured_cockpit_style(Some(&unknown)), CockpitStyle::Comanche);
     }
 
     #[test]

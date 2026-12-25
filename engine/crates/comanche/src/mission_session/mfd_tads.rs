@@ -397,13 +397,23 @@ impl MissionSession {
                         }
                     }
                     (mfd::SensorTadsSelection::RotorInstrument, _) => {
-                        mfd::draw_rotor_instrument_page(
-                            &mut self.frame,
-                            rect,
-                            dynamics.rotor_out,
-                            self.mfd_bright_green,
-                            self.mfd_healthy,
-                        );
+                        if crate::cockpit_custom::rotor_instrument_fill_height(self.cockpit_style) {
+                            mfd::draw_rotor_instrument_page_fill_height(
+                                &mut self.frame,
+                                rect,
+                                dynamics.rotor_out,
+                                self.mfd_bright_green,
+                                self.mfd_healthy,
+                            );
+                        } else {
+                            mfd::draw_rotor_instrument_page(
+                                &mut self.frame,
+                                rect,
+                                dynamics.rotor_out,
+                                self.mfd_bright_green,
+                                self.mfd_healthy,
+                            );
+                        }
                         self.mark_gpu_overlay_rect_opaque(rect);
                     }
                     (mfd::SensorTadsSelection::DamageStatus, _) => {
@@ -472,7 +482,7 @@ impl MissionSession {
     fn player_los_upper_extent(&self) -> i64 {
         self.player_model
             .as_ref()
-            .and_then(|part| part.parts.first())
+            .and_then(|part| part.body_model())
             .map(|part| type_collision_profile(part).upper_extent)
             .unwrap_or(0)
     }
@@ -483,7 +493,7 @@ impl MissionSession {
     pub(crate) fn player_vertical_center(&self) -> i64 {
         self.player_model
             .as_ref()
-            .and_then(|part| part.parts.first())
+            .and_then(|part| part.body_model())
             .map(|part| {
                 let profile = type_collision_profile(part);
                 (profile.upper_extent + profile.lower_extent) >> 1
@@ -494,7 +504,7 @@ impl MissionSession {
     pub(crate) fn player_radius_world(&self) -> i64 {
         self.player_model
             .as_ref()
-            .and_then(|part| part.parts.first())
+            .and_then(|part| part.body_model())
             .map(|part| type_collision_profile(part).coarse_radius)
             .unwrap_or(0)
     }

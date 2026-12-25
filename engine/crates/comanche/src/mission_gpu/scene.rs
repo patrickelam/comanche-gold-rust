@@ -28,6 +28,7 @@ fn unpowered_rotor_airborne(
     object.alt.wrapping_sub(contact_plane) > (WORLD_UNITS_PER_CELL * 0.5) as i64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn object_part_instances(
     binding: &ObjectRenderBinding,
     object: &cg_core::object::Object,
@@ -83,6 +84,59 @@ fn object_part_instances(
     } else {
         binding.lod_extra[slot - 1].0.as_str()
     };
+    let anim_regs = animation_registers(binding, structure_animation_frame);
+
+    // High-detail COMA is a direct 23-part plot rather than the generic
+    // rigid/attachment expansion. Mission WING objects use the same
+    // byte-decoded plot as external ownship rendering; without this special
+    // case both sharp and blur rotor meshes collapse onto the object origin
+    // and neither rotor animates.
+    if !dead && slot == 0 && plot_verb.eq_ignore_ascii_case("COMA") {
+        let stores_rail = aircraft_articulation
+            .map(|state| state.wing_aux_rail as u32)
+            .unwrap_or(0);
+        append_coma_ownship_parts(
+            out,
+            &GpuComaPartTable::Object(parts),
+            object,
+            stores_rail,
+            player_lane_efams,
+        );
+        return;
+    }
+
+    append_assembly_parts(
+        parts,
+        plot_verb,
+        object,
+        binding.move_rate,
+        anim_regs,
+        camera_yaw,
+        tick,
+        wind_strength,
+        airborne_unpowered_rotor,
+        ground_articulation,
+        out,
+    );
+}
+
+/// Append one generic plot assembly's parts for an object - the shared
+/// inner half of `object_part_instances` after visibility/LOD/dead-template
+/// selection, also used directly by the non-COMA player ownship path.
+#[allow(clippy::too_many_arguments)]
+fn append_assembly_parts(
+    parts: &[ObjectRenderPart],
+    plot_verb: &str,
+    object: &cg_core::object::Object,
+    move_rate: Option<i32>,
+    anim_regs: [u8; 8],
+    camera_yaw: u32,
+    tick: i64,
+    wind_strength: u32,
+    airborne_unpowered_rotor: bool,
+    ground_articulation: Option<cg_core::sim::GroundAiState>,
+    out: &mut Vec<GpuSceneObjectPart>,
+) {
     let verb_is = |name: &str| plot_verb.eq_ignore_ascii_case(name);
     let articulated = [
         "TIRE", "TANK", "WTNK", "2SA6", "NANU", "SHAL", "HELO", "WOLF", "CHIN", "CHI2",
@@ -92,7 +146,7 @@ fn object_part_instances(
     .any(|name| verb_is(name));
 
     let pump_rate = if verb_is("PUMP") {
-        binding.move_rate.unwrap_or(0).max(0) as u32
+        move_rate.unwrap_or(0).max(0) as u32
     } else {
         0
     };
@@ -123,7 +177,7 @@ fn object_part_instances(
         })
         .unwrap_or((0, 0, 0));
     let radar_rate = if verb_is("2SA6") || verb_is("NANU") || verb_is("SHAL") {
-        binding.move_rate.unwrap_or(0).max(0) as u32
+        move_rate.unwrap_or(0).max(0) as u32
     } else {
         0
     };
@@ -152,26 +206,6 @@ fn object_part_instances(
     };
     let object_pos = (object.x, object.z, object.alt);
     let mut memo = vec![None; parts.len()];
-    let anim_regs = animation_registers(binding, structure_animation_frame);
-
-    // High-detail COMA is a direct 23-part plot rather than the generic
-    // rigid/attachment expansion. Mission WING objects use the same
-    // byte-decoded plot as external ownship rendering; without this special
-    // case both sharp and blur rotor meshes collapse onto the object origin
-    // and neither rotor animates.
-    if !dead && slot == 0 && verb_is("COMA") {
-        let stores_rail = aircraft_articulation
-            .map(|state| state.wing_aux_rail as u32)
-            .unwrap_or(0);
-        append_coma_ownship_parts(
-            out,
-            &GpuComaPartTable::Object(parts),
-            object,
-            stores_rail,
-            player_lane_efams,
-        );
-        return;
-    }
 
     for (part_index, part) in parts.iter().enumerate() {
         // Match the oracle's exclusive sharp/blur rotor substitution. The
@@ -255,7 +289,12 @@ enum GpuComaPartTable<'a> {
 impl GpuComaPartTable<'_> {
     fn model(&self, part_index: usize) -> Option<Rc<Model>> {
         match self {
-            Self::Player(models) => models.parts.get(part_index).cloned(),
+            Self::Player(models) => match &models.kind {
+                crate::mission_objects::PlayerModelKind::Coma(parts) => {
+                    parts.get(part_index).cloned()
+                }
+                crate::mission_objects::PlayerModelKind::Assembly { .. } => None,
+            },
             Self::Object(parts) => parts
                 .iter()
                 .find(|part| part.assembly.part_index == part_index)
@@ -975,13 +1014,36 @@ fn collect_scene_objects(
         session.player_model.as_ref(),
         articulated_player_visual_object(view, session.view.external),
     ) {
-        append_coma_ownship_parts(
-            &mut scene.objects,
-            &GpuComaPartTable::Player(models),
-            player,
-            view.stores_rail,
-            view.efams,
-        );
+        match &models.kind {
+            crate::mission_objects::PlayerModelKind::Coma(_) => {
+                append_coma_ownship_parts(
+                    &mut scene.objects,
+                    &GpuComaPartTable::Player(models),
+                    player,
+                    view.stores_rail,
+                    view.efams,
+                );
+            }
+            crate::mission_objects::PlayerModelKind::Assembly { parts, plot_verb } => {
+                // Generic-assembly ownship: the same HELO articulation the
+                // NPC path evaluates, driven by the player object's own
+                // dynamics. The parked-aircraft unpowered-rotor visual does
+                // not apply to the live ownship.
+                append_assembly_parts(
+                    parts,
+                    plot_verb,
+                    player,
+                    None,
+                    [0u8; 8],
+                    scene.yaw,
+                    view.tick,
+                    view.wind.strength,
+                    false,
+                    None,
+                    &mut scene.objects,
+                );
+            }
+        }
     }
     collect_gpu_ordnance_objects(session, view, scene);
 }

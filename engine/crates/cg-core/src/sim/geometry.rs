@@ -8,37 +8,38 @@
 use super::PLAYER_OBJECT_SCALE;
 use cg_mission::Theater;
 
-/// BODY part attachment 0x0c - the articulated gun box mount used as the
-/// projectile-origin pivot, in native oracle vector order `(raw x, raw y,
-/// raw z)`: x lateral, positive y longitudinal/aft, z vertical. Byte evidence:
-/// oracle cannon acceptance `004aba62..004ac089` and the PLAYER.AI part-13
-/// attachment table.
-const COMA_GUN_MOUNT_ATTACHMENT: [i32; 3] = [-409, -835_342, -515_741];
-
-/// BODY part attachments 0x0f/0x10 - the left/right internal ordnance rail
-/// origins in native `(x, z, y)` order (positive longitudinal/aft in the
-/// middle component); the third slot is filled with theater-dependent raw `z`
-/// altitude.
-const COMA_INTERNAL_HARDPOINT_XZ_Y: [[i32; 3]; 2] = [[260_653, -75_040, 0], [-261_295, -75_040, 0]];
-
-/// EFAMS part attachments 0/1 - the external Hellfire launch rails selected
-/// when the mission header exposes EFAMS. Same native `(x, z, y)` ordering.
-const COMA_EFAMS_HARDPOINT_XZ_Y: [[i32; 3]; 2] = [[-451_125, -75_040, 0], [448_248, -75_040, 0]];
-
-pub(super) fn internal_ordnance_attachment(index: usize, theater: Theater) -> [i32; 3] {
-    coma_ordnance_attachment(&COMA_INTERNAL_HARDPOINT_XZ_Y, index, theater)
+/// Internal rail attachment lookup for the active vehicle profile. The
+/// profile carries green-theater 3DO attachment triples per station;
+/// `index` is the mod-count launch counter, clamped into the
+/// four-station table.
+pub(super) fn internal_ordnance_attachment(
+    vehicle: &crate::vehicle::VehicleProfile,
+    index: usize,
+    theater: Theater,
+) -> [i32; 3] {
+    theater_ordnance_attachment(vehicle.ordnance_attachments[index.min(3)], theater)
 }
 
-pub(super) fn efams_ordnance_attachment(index: usize, theater: Theater) -> [i32; 3] {
-    coma_ordnance_attachment(&COMA_EFAMS_HARDPOINT_XZ_Y, index, theater)
+pub(super) fn efams_ordnance_attachment(
+    vehicle: &crate::vehicle::VehicleProfile,
+    index: usize,
+    theater: Theater,
+) -> [i32; 3] {
+    theater_ordnance_attachment(vehicle.efams_attachments[index.min(1)], theater)
 }
 
-fn coma_ordnance_attachment(table: &[[i32; 3]; 2], index: usize, theater: Theater) -> [i32; 3] {
+/// Apply the oracle's theater-variant attachment depth: PLAYER.AI's
+/// desert/snow body tables carry the rail vertical one unit below the
+/// green table (-498023 vs -498022, verified against cmbh/cmch_bod.3do),
+/// so the oracle's hardcoded depth table is just the per-theater 3DO data.
+/// The decrement is a theater-authoring quantization artifact; it is
+/// sub-world-unit noise for airframes whose variants do not vary.
+fn theater_ordnance_attachment(station: [i32; 3], theater: Theater) -> [i32; 3] {
     let depth = match theater {
-        Theater::Green => -498_022,
-        Theater::Desert | Theater::Snow => -498_023,
+        Theater::Green => station[2],
+        Theater::Desert | Theater::Snow => station[2] - 1,
     };
-    [table[index][0], table[index][1], depth]
+    [station[0], station[1], depth]
 }
 
 /// Non-interpolated sine-table access for the spawn-time hardpoint helper.
@@ -112,14 +113,17 @@ pub(super) fn spawn_mount_displacement(
 /// gun azimuth/elevation articulate projectile attitude in the constructor,
 /// not this cached spawn point. The helper is render-trig interpolated,
 /// unlike the direct-table hardpoint helper below.
-pub(super) fn gun_mount_position(player: &crate::object::Object) -> (i64, i64, i64) {
+pub(super) fn gun_mount_position(
+    player: &crate::object::Object,
+    vehicle: &crate::vehicle::VehicleProfile,
+) -> (i64, i64, i64) {
     let stack = [cg_mission::TransformEntry {
         pitch: player.pitch as u32,
         roll: player.roll as u32,
         yaw: player.yaw as u32,
     }];
     let (x, z, y) = cg_mission::attachment_displacement(
-        COMA_GUN_MOUNT_ATTACHMENT,
+        vehicle.gun_mount_attachment,
         PLAYER_OBJECT_SCALE,
         &stack,
         stack.len(),

@@ -20,13 +20,13 @@ pub(super) use collision::{
 #[cfg(test)]
 pub(super) use collision::ordnance_scan;
 pub(super) use effects::tick_effect_object;
+pub(in crate::sim) use fire::BAY_RAIL_LIMIT;
 pub(super) use guided::{tick_hellfire_object, tick_stinger_object};
 pub use gun::chase_player_weapon_servos;
 #[allow(unused_imports)]
 pub(super) use gun::{
     bullet_impact_effect_object, chase_gun_servo, tick_bullet_object, BULLET_GRAVITY,
-    BULLET_IMPULSE, BULLET_PAYLOAD, GUN_AZIMUTH_LIMIT, GUN_AZIMUTH_SLEW, GUN_ELEVATION_MAX,
-    GUN_ELEVATION_MIN, GUN_ELEVATION_SLEW, GUN_SERVO_BAND,
+    BULLET_IMPULSE, BULLET_PAYLOAD, GUN_AZIMUTH_SLEW, GUN_ELEVATION_SLEW, GUN_SERVO_BAND,
 };
 #[allow(unused_imports)]
 pub(super) use rocket::{

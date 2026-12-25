@@ -474,12 +474,14 @@ impl FrameSource for GameApp {
                     // so rereading the configuration is also the resolution
                     // change application point.
                     let (width, height) = mission_resolution(None);
+                    let vehicle = self.selected_vehicle_profile();
                     let (mut session, palette) = build_mission_session_sized_with_loadout(
                         &mut self.assets,
                         &self.mission_token.clone(),
                         width,
                         height,
                         preflight_stores,
+                        vehicle,
                     );
                     session.renderer_mode = configured_renderer();
                     session.apply_preference_block(&self.save_files.prefs);
@@ -517,12 +519,14 @@ impl FrameSource for GameApp {
                 let (width, height) = mission_resolution(None);
                 let token = self.mission_token.clone();
                 let launch_stores = self.preflight_stores();
+                let vehicle = self.selected_vehicle_profile();
                 let (mut session, palette) = build_mission_session_sized_with_loadout(
                     &mut self.assets,
                     &token,
                     width,
                     height,
                     launch_stores,
+                    vehicle,
                 );
                 session.renderer_mode = configured_renderer();
                 session.apply_preference_block(&self.save_files.prefs);

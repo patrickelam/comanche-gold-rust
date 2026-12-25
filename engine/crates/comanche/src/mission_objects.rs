@@ -17,14 +17,50 @@ pub(super) struct ObjectRenderPart {
     pub(super) assembly: cg_mission::AssemblyPart,
 }
 
-/// Complete theater-selected player part table from PLAYER.AI. Indices are
-/// the .AI part numbers; the COMA plot addresses them directly.
+/// Player ownship visual model. The oracle airframe is the 24-part
+/// theater-selected PLAYER.AI table driven by the byte-exact articulated
+/// COMA plot; any other helicopter `.AI` renders through the generic
+/// plot-assembly path the mission objects use (HELO/WOLF/CHIN verbs).
 pub(crate) struct PlayerModel {
-    pub(crate) parts: Vec<std::rc::Rc<cg_asset::three_do::Model>>,
-    /// Template flag byte bits decoded from PLAYER.AI (plus the active-object
-    /// bit set by object spawn). These include good-team 0x80, high-priority
-    /// 0x20, air/goal 0x10, and collidable 0x02.
+    pub(crate) kind: PlayerModelKind,
+    /// Template flag byte bits decoded from the .AI record (plus the
+    /// active-object bit set by object spawn). These include good-team
+    /// 0x80, high-priority 0x20, air/goal 0x10, and collidable 0x02.
     pub(crate) object_flags: u32,
+}
+
+pub(crate) enum PlayerModelKind {
+    /// Dense theater-selected part table; indices are the .AI part numbers
+    /// the COMA plot addresses directly.
+    Coma(Vec<std::rc::Rc<cg_asset::three_do::Model>>),
+    /// Generic plot-slot-0 assembly expansion with the verb that drives its
+    /// articulation, rendered exactly like a mission-object helicopter.
+    Assembly {
+        parts: Vec<ObjectRenderPart>,
+        plot_verb: String,
+    },
+}
+
+impl PlayerModel {
+    /// The root body model - collision-profile consumers (camera anchors,
+    /// TADS extents) read it regardless of assembly kind.
+    pub(crate) fn body_model(&self) -> Option<&cg_asset::three_do::Model> {
+        match &self.kind {
+            PlayerModelKind::Coma(parts) => parts.first().map(|model| model.as_ref()),
+            PlayerModelKind::Assembly { parts, .. } => {
+                parts.first().map(|part| part.model.as_ref())
+            }
+        }
+    }
+
+    /// Dense COMA part lookup for the byte-exact plot. `None` for generic
+    /// assemblies, which never take the COMA path.
+    pub(crate) fn coma_part(&self, part_index: usize) -> Option<&cg_asset::three_do::Model> {
+        match &self.kind {
+            PlayerModelKind::Coma(parts) => parts.get(part_index).map(|model| model.as_ref()),
+            PlayerModelKind::Assembly { .. } => None,
+        }
+    }
 }
 
 /// Indexed view of the 23-part COMA model table. The player owns a dense
@@ -39,7 +75,7 @@ enum ComaPartTable<'a> {
 impl<'a> ComaPartTable<'a> {
     fn get(&self, part_index: usize) -> Option<&cg_asset::three_do::Model> {
         match self {
-            ComaPartTable::Player(models) => models.parts.get(part_index).map(|part| part.as_ref()),
+            ComaPartTable::Player(models) => models.coma_part(part_index),
             ComaPartTable::Object(parts) => parts
                 .iter()
                 .find(|part| part.assembly.part_index == part_index)
@@ -547,8 +583,16 @@ fn render_coma_ownship(
     );
 }
 
-/// Player-facing wrapper around the shared byte-decoded COMA plot. Mission
-/// objects use the same body with their sparse object-assembly table view.
+/// Player-facing ownship render. The oracle airframe uses the shared
+/// byte-decoded COMA plot; any other helicopter renders through the generic
+/// plot-assembly half of the mission-object path - the same HELO/WOLF/CHIN
+/// articulation NPC helicopters use, driven by the player object's own
+/// dynamics lanes (rotor angle, lift-driven blur substitution).
+///
+/// `tick`/`wind_strength` feed assembly articulation and are only consumed
+/// by the generic path; the COMA plot's actuators read the object lanes
+/// directly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_player_ownship(
     frame: &mut Frame,
     models: &PlayerModel,
@@ -557,9 +601,34 @@ pub(crate) fn render_player_ownship(
     efams: bool,
     pcam: &cg_render::poly::PolyCamera,
     fog_row: Option<(&[u8], u8)>,
+    tick: i64,
+    wind_strength: u32,
 ) {
-    let table = ComaPartTable::Player(models);
-    render_coma_ownship(frame, &table, player, stores_rail, efams, pcam, fog_row);
+    match &models.kind {
+        PlayerModelKind::Coma(_) => {
+            let table = ComaPartTable::Player(models);
+            render_coma_ownship(frame, &table, player, stores_rail, efams, pcam, fog_row);
+        }
+        PlayerModelKind::Assembly { parts, plot_verb } => {
+            // Ownship articulation comes from the player object itself;
+            // there is no ground AI lane, and mover rates are zero for the
+            // helicopter verbs. Animated-structure flipbook registers stay
+            // zero - the player object has no structure-animation lane.
+            render_assembly_parts(
+                frame,
+                parts,
+                plot_verb,
+                player,
+                None,
+                &[0u8; 8],
+                pcam,
+                tick,
+                wind_strength,
+                fog_row,
+                None,
+            );
+        }
+    }
 }
 
 /// Mission-placed render assembly keyed by sim object handle.
@@ -1341,6 +1410,203 @@ pub(super) fn sync_dynamic_object_render_bindings_view(
     }
 }
 
+/// Render one generic plot assembly's parts for an object - the shared
+/// inner half of `render_object_binding` after visibility/LOD/dead-template
+/// selection, also used directly by the non-COMA player ownship path.
+/// TIRE/TANK/HELO/WOLF/SOCK/PUMP evaluate the byte-decoded cumulative
+/// attachment chain and per-role joint rotations; rigid assemblies place
+/// parts through the tree-clump compatibility offsets.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_assembly_parts(
+    frame: &mut Frame,
+    parts: &[ObjectRenderPart],
+    plot_verb: &str,
+    object: &cg_core::object::Object,
+    move_rate: Option<i32>,
+    anim_regs: &[u8; 8],
+    pcam: &cg_render::poly::PolyCamera,
+    tick: i64,
+    wind_strength: u32,
+    fog_row: Option<(&[u8], u8)>,
+    ground_articulation: Option<cg_core::sim::GroundAiState>,
+) {
+    let verb_is = |name: &str| plot_verb.eq_ignore_ascii_case(name);
+    let articulated = [
+        "TIRE", "TANK", "WTNK", "2SA6", "NANU", "SHAL", "HELO", "WOLF", "CHIN", "CHI2", "PROP",
+        "SOCK", "PUMP",
+    ]
+    .iter()
+    .any(|name| verb_is(name));
+
+    // Dynamic oracle articulation inputs available in the current runtime.
+    // TIRE consumes the raw DAT_00474d80 actual-steering lane (the plot
+    // itself negates it); TANK consumes the actual servoed turret yaw and
+    // gun elevation lanes. Objects without ground AI keep zero articulation.
+    let pump_rate = if verb_is("PUMP") {
+        move_rate.unwrap_or(0).max(0) as u32
+    } else {
+        0
+    };
+    let pump_theta = pump_rate
+        .wrapping_shl(19)
+        .wrapping_mul(tick.max(0) as u32);
+    // integrate_airframe maintains the oracle's aa84d80-style wrapping
+    // rotor-angle accumulator; multiplying the instantaneous rail by tick
+    // would be wrong during spool-up/down.
+    let rotor_angle = visual_rotor_angle(object.dynamics.rotor_angle);
+    let gust_strength = wind_strength;
+    let (steering, turret_yaw, gun_elevation) = ground_articulation
+        .map(|ground| {
+            (
+                ground.steering_angle(),
+                ground.actual_turret_yaw,
+                ground.actual_turret_pitch as u32,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    // NANU/SHAL/TNK2-family radar movers advance their object radar lane by
+    // `rate << 0x13` per tick (byte-confirmed in the SHAL move prologue).
+    // With a zero spawn lane the wrapping accumulator is exactly rate-step
+    // times tick modulo 2^32. This lane is deliberately separate from the
+    // steering-angle lane used by wheeled steering plots.
+    let radar_rate = if verb_is("2SA6") || verb_is("NANU") || verb_is("SHAL") {
+        move_rate.unwrap_or(0).max(0) as u32
+    } else {
+        0
+    };
+    let radar_spin = radar_rate
+        .wrapping_shl(19)
+        .wrapping_mul(tick.max(0) as u32);
+    let state = cg_mission::ArticulationState {
+        steering,
+        turret_yaw,
+        gun_elevation,
+        rotor_angle,
+        radar_spin,
+        // HELO booleanizes DAT_00494d80 as `(lift_state >>> 9) >= 1`;
+        // lift_inst is the flight model's aa94d80 equivalent.
+        rotor_blur: (object.dynamics.lift_inst as u32) >= 512,
+        wind_yaw: object.yaw,
+        sock_joints: [
+            // The SOCK behavior spring-chases joint1 in object.rotor; joints
+            // two and three are direct assignments of the gust function.
+            object.rotor as u32,
+            cg_mission::sock_joint23(gust_strength),
+            cg_mission::sock_joint23(gust_strength),
+        ],
+        pump_theta,
+    };
+    let root_entry = cg_mission::TransformEntry {
+        pitch: object.pitch,
+        roll: object.roll,
+        // SOCK's pole is yaw-independent; wind yaw enters at fabric joint 1.
+        yaw: if verb_is("SOCK") { 0 } else { object.yaw },
+    };
+    let object_pos = (object.x, object.z, object.alt);
+    let mut memo: Vec<Option<PartPose>> = vec![None; parts.len()];
+
+    for (part_index, part) in parts.iter().enumerate() {
+        if !cg_mission::assembly_role_visible(part.assembly.role, &state) {
+            continue;
+        }
+        let mut pose_x = object.x;
+        let mut pose_z = object.z;
+        let mut pose_alt = object.alt;
+        let mut pose_pitch = object.pitch;
+        let mut pose_roll = object.roll;
+        let mut pose_yaw = object.yaw;
+        let mut attitude_entries = Vec::new();
+
+        if articulated {
+            if let Some(pose) =
+                evaluate_part_pose(parts, part_index, root_entry, object_pos, &state, &mut memo)
+            {
+                pose_x = pose.x;
+                pose_z = pose.z;
+                pose_alt = pose.y;
+                pose_pitch = pose.pitch;
+                pose_yaw = pose.yaw;
+                pose_roll = pose.roll;
+                attitude_entries = pose
+                    .entries
+                    .iter()
+                    .map(|entry| cg_render::poly::AttitudeEntry {
+                        pitch: entry.pitch,
+                        roll: entry.roll,
+                        yaw: entry.yaw,
+                    })
+                    .collect();
+            }
+        } else {
+            let offset_x = (part.model_offset[0] as i64 * 87_381) >> 16;
+            let offset_y = (part.model_offset[1] as i64 * 87_381) >> 16;
+            let offset_z = (part.model_offset[2] as i64 * 87_381) >> 16;
+            let local_x = offset_x;
+            let local_z = offset_y;
+            let local_y = offset_z;
+            // Part offsets are body-frame displacements from the object
+            // origin, so they must follow the SAME roll/pitch/yaw attitude
+            // the vertex transform applies - in the oracle plane order
+            // (roll x/y, pitch z/y, then yaw x/z). A yaw-only offset leaves
+            // tree-clump canopies at their upright attachment points while
+            // the trunk's TIPS/TOWR pitch topple rotates the trunk vertices,
+            // which is the detached-foliage fall apart. At zero pitch/roll
+            // the roll and pitch planes are exact identities, so standing
+            // trees keep bit-identical placement.
+            let (local_x, local_z, local_y) = attitude_rotate_offset(
+                local_x,
+                local_z,
+                local_y,
+                object.pitch,
+                object.roll,
+                object.yaw,
+            );
+            pose_x += local_x;
+            pose_z += local_z;
+            pose_alt += local_y;
+        }
+
+        let use_attitude_stack = articulated && !attitude_entries.is_empty();
+        let instance = cg_render::poly::Instance {
+            model: &part.model,
+            x: pose_x,
+            y: pose_alt,
+            z: pose_z,
+            yaw: if use_attitude_stack {
+                0
+            } else if part.camera_facing {
+                pcam.yaw
+            } else {
+                pose_yaw
+            },
+        };
+        if use_attitude_stack {
+            cg_render::poly::render_instance_attitude_fogged(
+                frame,
+                &instance,
+                pcam,
+                cg_render::voxel_sin,
+                cg_render::voxel_cos,
+                anim_regs,
+                &attitude_entries,
+                fog_row,
+            );
+        } else {
+            cg_render::poly::render_instance_pose_fogged(
+                frame,
+                &instance,
+                pcam,
+                cg_render::voxel_sin,
+                cg_render::voxel_cos,
+                anim_regs,
+                pose_pitch,
+                pose_roll,
+                fog_row,
+            );
+        }
+    }
+}
+
 /// Render one mission object's plot assembly. Tree clumps retain their
 /// camera-facing compatibility path; TIRE/TANK/HELO/WOLF/SOCK/PUMP evaluate the
 /// byte-decoded cumulative attachment chain and per-role joint rotations.
@@ -1426,80 +1692,6 @@ pub(super) fn render_object_binding(
     } else {
         binding.lod_extra[slot - 1].0.as_str()
     };
-    let verb_is = |name: &str| plot_verb.eq_ignore_ascii_case(name);
-    let articulated = [
-        "TIRE", "TANK", "WTNK", "2SA6", "NANU", "SHAL", "HELO", "WOLF", "CHIN", "CHI2", "PROP",
-        "SOCK", "PUMP",
-    ]
-    .iter()
-    .any(|name| verb_is(name));
-
-    // Dynamic oracle articulation inputs available in the current runtime.
-    // TIRE consumes the raw DAT_00474d80 actual-steering lane (the plot
-    // itself negates it); TANK consumes the actual servoed turret yaw and
-    // gun elevation lanes. Objects without ground AI keep zero articulation.
-    let pump_rate = if verb_is("PUMP") {
-        binding.move_rate.unwrap_or(0).max(0) as u32
-    } else {
-        0
-    };
-    let pump_theta = pump_rate
-        .wrapping_shl(19)
-        .wrapping_mul(tick.max(0) as u32);
-    // integrate_airframe maintains the oracle's aa84d80-style wrapping
-    // rotor-angle accumulator; multiplying the instantaneous rail by tick
-    // would be wrong during spool-up/down.
-    let rotor_angle = visual_rotor_angle(object.dynamics.rotor_angle);
-    let gust_strength = wind_strength;
-    let (steering, turret_yaw, gun_elevation) = ground_articulation
-        .map(|ground| {
-            (
-                ground.steering_angle(),
-                ground.actual_turret_yaw,
-                ground.actual_turret_pitch as u32,
-            )
-        })
-        .unwrap_or((0, 0, 0));
-    // NANU/SHAL/TNK2-family radar movers advance their object radar lane by
-    // `rate << 0x13` per tick (byte-confirmed in the SHAL move prologue).
-    // With a zero spawn lane the wrapping accumulator is exactly rate-step
-    // times tick modulo 2^32. This lane is deliberately separate from the
-    // steering-angle lane used by wheeled steering plots.
-    let radar_rate = if verb_is("2SA6") || verb_is("NANU") || verb_is("SHAL") {
-        binding.move_rate.unwrap_or(0).max(0) as u32
-    } else {
-        0
-    };
-    let radar_spin = radar_rate
-        .wrapping_shl(19)
-        .wrapping_mul(tick.max(0) as u32);
-    let state = cg_mission::ArticulationState {
-        steering,
-        turret_yaw,
-        gun_elevation,
-        rotor_angle,
-        radar_spin,
-        // HELO booleanizes DAT_00494d80 as `(lift_state >>> 9) >= 1`;
-        // lift_inst is the flight model's aa94d80 equivalent.
-        rotor_blur: (object.dynamics.lift_inst as u32) >= 512,
-        wind_yaw: object.yaw,
-        sock_joints: [
-            // The SOCK behavior spring-chases joint1 in object.rotor; joints
-            // two and three are direct assignments of the gust function.
-            object.rotor as u32,
-            cg_mission::sock_joint23(gust_strength),
-            cg_mission::sock_joint23(gust_strength),
-        ],
-        pump_theta,
-    };
-    let root_entry = cg_mission::TransformEntry {
-        pitch: object.pitch,
-        roll: object.roll,
-        // SOCK's pole is yaw-independent; wind yaw enters at fabric joint 1.
-        yaw: if verb_is("SOCK") { 0 } else { object.yaw },
-    };
-    let object_pos = (object.x, object.z, object.alt);
-    let mut memo: Vec<Option<PartPose>> = vec![None; parts.len()];
     let anim_regs = animation_registers(binding, structure_animation_frame);
 
     // High-detail COMA is a direct 23-part plot rather than a small regular
@@ -1509,7 +1701,7 @@ pub(super) fn render_object_binding(
     // stores rail. The EFAMS module is a player-lane loadout choice, so NPC
     // COMA receives false while multiplayer player objects receive their own
     // replicated lane state.
-    if !dead && slot == 0 && verb_is("COMA") {
+    if !dead && slot == 0 && plot_verb.eq_ignore_ascii_case("COMA") {
         let table = ComaPartTable::Object(parts);
         let stores_rail = aircraft_articulation
             .map(|state| state.wing_aux_rail as u32)
@@ -1518,106 +1710,19 @@ pub(super) fn render_object_binding(
         return;
     }
 
-    for (part_index, part) in parts.iter().enumerate() {
-        if !cg_mission::assembly_role_visible(part.assembly.role, &state) {
-            continue;
-        }
-        let mut pose_x = object.x;
-        let mut pose_z = object.z;
-        let mut pose_alt = object.alt;
-        let mut pose_pitch = object.pitch;
-        let mut pose_roll = object.roll;
-        let mut pose_yaw = object.yaw;
-        let mut attitude_entries = Vec::new();
-
-        if articulated {
-            if let Some(pose) =
-                evaluate_part_pose(parts, part_index, root_entry, object_pos, &state, &mut memo)
-            {
-                pose_x = pose.x;
-                pose_z = pose.z;
-                pose_alt = pose.y;
-                pose_pitch = pose.pitch;
-                pose_yaw = pose.yaw;
-                pose_roll = pose.roll;
-                attitude_entries = pose
-                    .entries
-                    .iter()
-                    .map(|entry| cg_render::poly::AttitudeEntry {
-                        pitch: entry.pitch,
-                        roll: entry.roll,
-                        yaw: entry.yaw,
-                    })
-                    .collect();
-            }
-        } else {
-            let offset_x = (part.model_offset[0] as i64 * 87_381) >> 16;
-            let offset_y = (part.model_offset[1] as i64 * 87_381) >> 16;
-            let offset_z = (part.model_offset[2] as i64 * 87_381) >> 16;
-            let local_x = offset_x;
-            let local_z = offset_y;
-            let local_y = offset_z;
-            // Part offsets are body-frame displacements from the object
-            // origin, so they must follow the SAME roll/pitch/yaw attitude
-            // the vertex transform applies - in the oracle plane order
-            // (roll x/y, pitch z/y, then yaw x/z). A yaw-only offset leaves
-            // tree-clump canopies at their upright attachment points while
-            // the trunk's TIPS/TOWR pitch topple rotates the trunk vertices,
-            // which is the detached-foliage fall apart. At zero pitch/roll
-            // the roll and pitch planes are exact identities, so standing
-            // trees keep bit-identical placement.
-            let (local_x, local_z, local_y) = attitude_rotate_offset(
-                local_x,
-                local_z,
-                local_y,
-                object.pitch,
-                object.roll,
-                object.yaw,
-            );
-            pose_x += local_x;
-            pose_z += local_z;
-            pose_alt += local_y;
-        }
-
-        let use_attitude_stack = articulated && !attitude_entries.is_empty();
-        let instance = cg_render::poly::Instance {
-            model: &part.model,
-            x: pose_x,
-            y: pose_alt,
-            z: pose_z,
-            yaw: if use_attitude_stack {
-                0
-            } else if part.camera_facing {
-                pcam.yaw
-            } else {
-                pose_yaw
-            },
-        };
-        if use_attitude_stack {
-            cg_render::poly::render_instance_attitude_fogged(
-                frame,
-                &instance,
-                pcam,
-                cg_render::voxel_sin,
-                cg_render::voxel_cos,
-                &anim_regs,
-                &attitude_entries,
-                fog_row,
-            );
-        } else {
-            cg_render::poly::render_instance_pose_fogged(
-                frame,
-                &instance,
-                pcam,
-                cg_render::voxel_sin,
-                cg_render::voxel_cos,
-                &anim_regs,
-                pose_pitch,
-                pose_roll,
-                fog_row,
-            );
-        }
-    }
+    render_assembly_parts(
+        frame,
+        parts,
+        plot_verb,
+        object,
+        binding.move_rate,
+        &anim_regs,
+        pcam,
+        tick,
+        wind_strength,
+        fog_row,
+        ground_articulation,
+    );
 }
 
 #[cfg(test)]

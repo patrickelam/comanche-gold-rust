@@ -103,7 +103,7 @@ fn slot_state_from_wire(lane: &LaneState) -> PlayerSlotState {
         rail_reversing: lane.rail_reversing != 0,
         pending_hardpoint: (lane.pending_hardpoint != 255)
             .then(|| weapon_from_wire(lane.pending_hardpoint)),
-        hardpoint_parity: lane.hardpoint_parity != 0,
+        hardpoint_counter: u32::from(lane.hardpoint_counter),
     }
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn mission_view_from_replica(
                 rail_animating: false,
                 rail_reversing: false,
                 pending_hardpoint: None,
-                hardpoint_parity: false,
+                hardpoint_counter: 0,
             });
         }
     }
@@ -656,7 +656,7 @@ mod tests {
             rail_animating: 0,
             rail_reversing: 0,
             pending_hardpoint: 255,
-            hardpoint_parity: 0,
+            hardpoint_counter: 0,
             landing_cue_valid: 1,
             landing_cue_horizontal_distance: 123,
             landing_cue_effective_radius: 456,

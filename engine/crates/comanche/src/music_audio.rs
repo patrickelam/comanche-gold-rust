@@ -15,7 +15,6 @@
 //! parallel SMF timing parser in `midi_music`; the active backend may pass
 //! that unknown controller to the synth, where it has no musical effect.
 
-use crate::audio;
 use crate::midi_music::{oracle_stream_cue_timings, parse_smf_timing, OracleCueTiming};
 use cg_core::Config;
 use fluidsynth_rs::{
@@ -514,39 +513,26 @@ impl MidiMusicDriver {
         playlist: &cg_mission::Playlist,
         config: &MusicAudioConfig,
     ) -> Result<(Self, Vec<String>), String> {
-        Self::load_from_assets_inner(assets, playlist, config, true)
+        Self::load_from_assets_inner(assets, playlist, config)
     }
 
-    /// Load a playlist without mission-effect side effects. Credits music is
-    /// not a mission session, so it must not stage the ownship cannon sample
-    /// merely because it shares the MIDI synthesizer binding.
+    /// Load a playlist as music only. Kept as a named entry point for
+    /// non-mission callers (the credits roll) even though the ownship
+    /// cannon staging it once excluded now lives in mission session setup,
+    /// where the player vehicle profile selects the report asset.
     pub fn load_music_only_from_assets(
         assets: &mut dyn cg_asset::AssetSource,
         playlist: &cg_mission::Playlist,
         config: &MusicAudioConfig,
     ) -> Result<(Self, Vec<String>), String> {
-        Self::load_from_assets_inner(assets, playlist, config, false)
+        Self::load_from_assets_inner(assets, playlist, config)
     }
 
     fn load_from_assets_inner(
         assets: &mut dyn cg_asset::AssetSource,
         playlist: &cg_mission::Playlist,
         config: &MusicAudioConfig,
-        stage_mission_effects: bool,
     ) -> Result<(Self, Vec<String>), String> {
-        // Stage the ownship cannon report asset: the interactive sim sampler
-        // and the `MissionAudio` consumer have no asset reach of their own,
-        // and this entry point is the presentation stack's only
-        // `AssetSource` reach in an interactive session. Staging is
-        // deliberately ahead of the fallible sound-bank load and never fails
-        // the music load; without a decoded sample the report stays silent.
-        if stage_mission_effects {
-            if let Ok(Some(bytes)) = assets.extract("CANNON.WAV") {
-                if let Some(decoded) = audio::decode_wav(&bytes) {
-                    audio::install_ownship_cannon_sample(decoded);
-                }
-            }
-        }
         let mut warnings = Vec::new();
         let mut backend = if let Some(path) = &config.soundbank {
             let kind = soundbank_kind_for_path(path);

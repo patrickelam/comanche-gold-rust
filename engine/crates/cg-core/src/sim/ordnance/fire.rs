@@ -3,7 +3,7 @@ use crate::object::object_flags;
 
 const FIRE_QUANTA_MASK: u32 = 15;
 const BAY_RAIL_STEP: i32 = 1 << 24;
-const BAY_RAIL_LIMIT: u32 = 1 << 30;
+pub(in crate::sim) const BAY_RAIL_LIMIT: u32 = 1 << 30;
 const GEAR_CHANNEL_STEP: i32 = 1 << 24;
 const GEAR_CHANNEL_LIMIT: i32 = 5 << 28;
 const GEAR_OFFSET_SCALE_NUMERATOR: u64 = 491_517;
@@ -54,7 +54,8 @@ impl Sim {
         // Manual bay actuation is the same one-tick control-byte pulse the
         // weapon-fire path uses: it only latches the persistent animation
         // state; endpoint direction reversal belongs to the rail machine.
-        if stores_toggle {
+        // Aircraft without an internal bay have no doors to actuate.
+        if stores_toggle && self.player_vehicle.internal_bay {
             self.rail_animating = true;
         }
         // Stores-rail animation (§5): while control bit 0x04 is set the
@@ -83,7 +84,10 @@ impl Sim {
         // Every human helicopter lane shares the player profile; the wingman
         // command channel is not a weapon and is never muted.
         let class_muted = weapon_toggle::for_weapon_slot(class)
-            .map(|bit| self.tuning.player.weapon_disabled(bit))
+            .map(|bit| {
+                self.tuning.player.weapon_disabled(bit)
+                    || self.player_vehicle.disabled_weapons & bit != 0
+            })
             .unwrap_or(false);
         let mut projectile_spawn = None;
         // Cannon branch (§4 cadence): selected class zero, no periodic
@@ -97,13 +101,28 @@ impl Sim {
         // object-phase tick here is self.tick + 1 (same compensation as
         // the wind update and the wingman decision cadence).
         let object_phase_tick = self.tick + 1;
+        // Cannon cadence window: the oracle gate is the byte-exact
+        // `(tick & 7) == 0` every-8-tick clock. The vehicle profile's
+        // rate-of-fire scale compresses/stretches that spacing by phase
+        // accumulation against the absolute tick: a window opens whenever
+        // `floor(tick * scale / 8)` increments. At the stock scale of 1.0
+        // the crossing lands exactly on the oracle's multiples of 8, so
+        // stock behavior is bit-identical; scales above 1 fire in tighter
+        // windows, below 1 in sparser ones. At most one shot is accepted
+        // per tick regardless of how many windows a very fast scale
+        // crosses.
+        let rof_scale = i64::from(self.player_vehicle.cannon_rof_scale);
+        let cadence_period = 8 * i64::from(crate::vehicle::FIXED_ONE);
+        let phase_now = object_phase_tick as i64 * rof_scale;
+        let phase_prev = (object_phase_tick as i64 - 1) * rof_scale;
+        let cannon_cadence_window = phase_now / cadence_period != phase_prev / cadence_period;
         let cannon_serviceability = player_id
             .and_then(|id| self.objects.get(id))
             .map(|player| player.dynamics.armament_health)
             .unwrap_or(0);
         if class == WeaponSlot::Cannon
             && !class_muted
-            && object_phase_tick & 7 == 0
+            && cannon_cadence_window
             && (self.fire_quanta != 0 || trigger_held)
         {
             self.fire_quanta = 0;
@@ -117,9 +136,12 @@ impl Sim {
             // Oracle odd-count defect: subtracting two preserves parity, so
             // odd counts never reach the zero test - mirrored exactly by
             // plain subtraction here. The `infinite_ammo` lobby modifier
-            // freezes the store without disturbing the spawn.
+            // freezes the store without disturbing the spawn. The profile's
+            // rounds-per-shot is the oracle two for every airframe whose
+            // tracers stand for an unseen ball round; high-rate guns count
+            // one per tracer.
             if !self.infinite_ammo() {
-                self.weapons.cannon -= 2;
+                self.weapons.cannon -= self.player_vehicle.cannon_rounds_per_shot;
             }
             let spawn_snapshot = player_snapshot.map(|player| {
                 let gun_pitch = player
@@ -141,7 +163,8 @@ impl Sim {
                 // so evaluating the byte-exact BODY attachment transform here
                 // consumes the same position. Gun servo angles articulate only
                 // projectile attitude, never this mount position.
-                let (mount_x, mount_z, mount_alt) = gun_mount_position(player);
+                let (mount_x, mount_z, mount_alt) =
+                    gun_mount_position(player, &self.player_vehicle);
                 (
                     mount_x,
                     mount_z,
@@ -207,7 +230,9 @@ impl Sim {
                     // victim-side template flag, not an ordnance spawn bit.
                     flags: object_flags::VALID | object_flags::ORDNANCE,
                     damage: 0,
-                    hull: BULLET_PAYLOAD,
+                    // The player vehicle's cannon payload - oracle
+                    // BULLET_PAYLOAD=3 for the Comanche verbatim.
+                    hull: self.player_vehicle.cannon_payload,
                     age: 0,
                     vx: (launcher_vx >> 1) + i64::from(impulse_x),
                     vz: (launcher_vz >> 1) + i64::from(impulse_z),
@@ -340,9 +365,22 @@ impl Sim {
             // is toggled before the rail gate. Attachment rotation runs only
             // after that gate accepts (or EFAMS bypasses it); closed-rail
             // retries and dry-fire attempts both consume the toggle.
-            self.hardpoint_parity = !self.hardpoint_parity;
-            let efams_bypass = self.efams && class == WeaponSlot::Hellfires;
-            if self.stores_rail < BAY_RAIL_LIMIT && !efams_bypass {
+            // The player vehicle generalizes the boolean parity to a mod-N
+            // counter across the airframe's hardpoint count; the stock count
+            // of two reproduces the oracle parity sequence 1,0,1,0 exactly.
+            let hardpoint_count = u32::from(self.player_vehicle.hardpoint_count).max(1);
+            self.hardpoint_counter = (self.hardpoint_counter + 1) % hardpoint_count;
+            // EFAMS is an airframe capability as well as a loadout boundary:
+            // aircraft that cannot carry the external rails never bypass the
+            // bay gate or use the external attachments.
+            let efams_bypass = self.efams
+                && self.player_vehicle.efams_capable
+                && class == WeaponSlot::Hellfires;
+            // Aircraft without an internal bay carry their stores externally:
+            // no doors to wait for, so ordnance dispatches immediately. The
+            // cost is permanent exposure in the detection-signature formula.
+            let bayless_bypass = !self.player_vehicle.internal_bay;
+            if self.stores_rail < BAY_RAIL_LIMIT && !efams_bypass && !bayless_bypass {
                 // Rail below maximum: animate the bay open, clear the fire
                 // nibble and latch the class in the pending hardpoint byte.
                 // The launch proceeds on the first open-rail processing tick.
@@ -354,11 +392,15 @@ impl Sim {
                     *self.weapons.ammunition_mut(class) -= 1;
                 }
                 if let Some(player) = player_snapshot {
-                    let parity_index = usize::from(self.hardpoint_parity);
+                    // The launch counter indexes the vehicle profile's
+                    // station table directly: two bay rails on the Comanche
+                    // (oracle-exact), four pylons on the Apache. EFAMS fire
+                    // keeps the oracle's two-position external table.
+                    let rail_index = self.hardpoint_counter as usize;
                     let attachment = if efams_bypass {
-                        efams_ordnance_attachment(parity_index, self.player_theater)
+                        efams_ordnance_attachment(&self.player_vehicle, rail_index, self.player_theater)
                     } else {
-                        internal_ordnance_attachment(parity_index, self.player_theater)
+                        internal_ordnance_attachment(&self.player_vehicle, rail_index, self.player_theater)
                     };
                     let spawn_position = ordnance_hardpoint_position(player, attachment);
                     if class == WeaponSlot::Rockets {
@@ -887,6 +929,7 @@ impl Sim {
                         let mission_ended = self.mission_ended;
                         let control_record = self.oracle_control_record.as_mut();
                         let ground_contact_height = self.ground_contact_height.as_deref();
+                        let player_vehicle = self.player_vehicle;
                         // caseD-entry lanes: the object-collision query runs inside
                         // the same tick before position integration.
                         let case_d_entry = (object.x, object.z, object.alt);
@@ -907,6 +950,7 @@ impl Sim {
                             control_record,
                             ground_contact_height,
                             case_d_push,
+                            &player_vehicle,
                         );
                         if collisions_enabled {
                             case_d_overlap_entry = Some(case_d_entry);

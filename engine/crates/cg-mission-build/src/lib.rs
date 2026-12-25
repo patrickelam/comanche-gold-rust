@@ -79,6 +79,10 @@ pub struct MissionBuildOptions {
     /// collisions enabled, but the option keeps parity with the client
     /// builder for equivalence tests.
     pub collisions_enabled: bool,
+    /// Player aircraft behavioral profile. `VehicleProfile::COMANCHE`
+    /// reproduces oracle behavior bit-exactly; once aircraft selection
+    /// exists this is a START-locked input identical on every peer.
+    pub vehicle: cg_core::VehicleProfile,
 }
 
 impl Default for MissionBuildOptions {
@@ -95,6 +99,7 @@ impl Default for MissionBuildOptions {
             advanced_cannon: false,
             preflight_stores: None,
             collisions_enabled: true,
+            vehicle: cg_core::VehicleProfile::COMANCHE,
         }
     }
 }
@@ -150,6 +155,9 @@ pub fn build_mission(
     }
     sim.enhanced_rockets = options.enhanced_rockets;
     sim.advanced_cannon = options.advanced_cannon;
+    // The player vehicle profile must be installed before player spawn:
+    // the spawn path reads it for the hull override.
+    sim.player_vehicle = options.vehicle;
     sim.tuning = options.gameplay_tuning.clone().unwrap_or_default();
 
     if let Some(mission) = mission.as_ref() {
@@ -161,8 +169,11 @@ pub fn build_mission(
         let (rockets, stingers, hellfires, show_efams) =
             world::effective_mission_stores(&mission.header, options.preflight_stores);
         // Show EFAMS - EFAMS Hellfires bypass the stores-rail gate and use
-        // the external part-18 attachments.
-        sim.efams = show_efams;
+        // the external part-18 attachments. The player airframe must be
+        // capable of carrying the external rails; the mission baseline for
+        // NPC (wingman) logic is unaffected since wingmen fly the stock
+        // airframe.
+        sim.efams = show_efams && options.vehicle.efams_capable;
         sim.mission_efams = show_efams;
         // Mission-header copilot byte DAT_00436222 - zero enables the
         // copilot voice reports; nonzero suppresses them.
@@ -221,10 +232,35 @@ pub fn build_mission(
             scale_stores(&mut sim.weapon_capacity);
             scale_stores(&mut sim.weapons);
         }
+        // Airframe store caps clamp after every other scaling factor so the
+        // aircraft limit is the final word on both the runtime cells and the
+        // FARP rearm capacities.
+        if let Some(caps) = options.vehicle.store_caps {
+            sim.weapon_capacity.apply_store_caps(&caps);
+            sim.weapons.apply_store_caps(&caps);
+        }
         // Oracle init `004acd60`: initial selection is the first nonzero
         // mission-loadout availability dword in cannon→rockets→Stinger→Hellfire
         // order, even when that dword's low-byte runtime pool truncated to zero.
+        // An airframe-disabled class is never a valid initial selection even
+        // when the mission stocks it; the scan advances in the same fixed
+        // order past it.
         sim.selected_weapon = sim.weapon_capacity.oracle_initial_selection();
+        if sim.selected_weapon.disabled_by(options.vehicle.disabled_weapons) {
+            use cg_core::WeaponSlot;
+            sim.selected_weapon = [
+                WeaponSlot::Cannon,
+                WeaponSlot::Rockets,
+                WeaponSlot::Stingers,
+                WeaponSlot::Hellfires,
+            ]
+            .into_iter()
+            .find(|slot| {
+                sim.weapon_capacity.ammunition(*slot) > 0
+                    && !slot.disabled_by(options.vehicle.disabled_weapons)
+            })
+            .unwrap_or(WeaponSlot::Artillery);
+        }
         // Script waypoint coordinates are whole-cell torus values,
         // converted exactly as the oracle parser does: <<19 into
         // object-position units (position-units-spec). Trigger distance

@@ -79,6 +79,13 @@ pub(super) struct UnitPreviewQuery {
     pitch: Option<f64>,
     #[serde(default)]
     roll: Option<f64>,
+    /// Optional render size override, clamped to 64..=1280 x 64..=1024.
+    /// The default ships at 640x400 so browser-downscaled inspector
+    /// thumbnails keep smooth rasterized edges.
+    #[serde(default)]
+    width: Option<usize>,
+    #[serde(default)]
+    height: Option<usize>,
 }
 
 /// Rendered 3DO preview of a catalog unit — the retail editor's
@@ -125,7 +132,12 @@ pub(super) async fn unit_preview(
         let palette = cg_mission_edit::preview::palette_from_image(&pcx_raw)?;
         let ai_raw = source.extract(&ai_name).ok().flatten()?;
         let ai_text = cg_mission::decode_oracle_text_bytes(&ai_raw);
-        cg_mission_edit::preview::render_unit_preview_png(&ai_text, &camo, &mut source, &palette, view).ok()
+        let width = q.width.unwrap_or(cg_mission_edit::preview::WIDTH).clamp(64, 1280);
+        let height = q.height.unwrap_or(cg_mission_edit::preview::HEIGHT).clamp(64, 1024);
+        cg_mission_edit::preview::render_unit_preview_png_sized(
+            &ai_text, &camo, &mut source, &palette, view, width, height,
+        )
+        .ok()
     });
     match png.flatten() {
         Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),

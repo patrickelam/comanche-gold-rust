@@ -93,8 +93,50 @@ pub const HARDPOINT_LAYOUT: [HardpointLayout; 14] = [
     HardpointLayout { x: 485, y: 246, area: HardpointArea::Efams },
 ];
 
+/// Screen positions for one airframe's hardpoint geometry. The oracle
+/// Comanche geometry returns the captured DAT_004ba3dc table verbatim.
+/// Other geometries synthesize a symmetric spread in the same idiom:
+/// slots allocated in alternating left/right pairs walking outward from
+/// the fuselage, rows alternating like the oracle's EFAMS rows. These
+/// positions are cosmetic placeholders until per-aircraft artwork lands;
+/// slot ORDER is the gameplay-relevant part and follows the oracle's
+/// inner-to-outer allocation.
+pub fn hardpoint_layout_for(base: usize, efams: usize) -> Vec<HardpointLayout> {
+    if base == INTERNAL_HARDPOINTS && efams == TOTAL_HARDPOINTS - INTERNAL_HARDPOINTS {
+        return HARDPOINT_LAYOUT.to_vec();
+    }
+    let total = (base + efams).min(MAX_HARDPOINTS);
+    let mut layout = Vec::with_capacity(total);
+    let per_side = total.div_ceil(2);
+    for slot in 0..total {
+        let side = slot % 2;
+        let pair = slot / 2;
+        // Pairs spread outward from beside the fuselage (±90) to the wing
+        // tips (±175), mirroring the oracle table's x=307 mirror line.
+        let offset = if per_side > 1 {
+            90 + pair as i16 * 85 / (per_side as i16 - 1)
+        } else {
+            90
+        };
+        let x = if side == 0 { 307 - offset } else { 307 + offset };
+        let y = if pair % 2 == 0 { 246 } else { 221 };
+        let area = if slot < base {
+            HardpointArea::Internal
+        } else {
+            HardpointArea::Efams
+        };
+        layout.push(HardpointLayout { x, y, area });
+    }
+    layout
+}
+
 pub const INTERNAL_HARDPOINTS: usize = 6;
 pub const TOTAL_HARDPOINTS: usize = 14;
+/// Storage width of the occupants table: the largest hardpoint geometry any
+/// flyable airframe exposes. The oracle Comanche uses 14 of the slots; the
+/// Apache's four quad-rail pylons want 16. Slot order is allocation order,
+/// so the oracle sequence is preserved exactly for the first 14 entries.
+pub const MAX_HARDPOINTS: usize = 16;
 
 /// Final byte counts copied over the mission-header stores by mission load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +154,21 @@ pub struct LoadoutState {
     counts: [CountCycle; 3],
     default_show_efams: bool,
     show_efams: bool,
-    occupants: [Option<OrdnanceFamily>; TOTAL_HARDPOINTS],
+    occupants: [Option<OrdnanceFamily>; MAX_HARDPOINTS],
     increments_enabled: bool,
     controls_initialized: bool,
+    /// Host deviation: airframes without EFAMS capability (every helicopter
+    /// except the Comanche) never expose the external slots. The oracle
+    /// knows only the Comanche, so the flag defaults to capable and the
+    /// host clamps it when a non-EFAMS aircraft is selected.
+    efams_capable: bool,
+    /// Host deviation: per-airframe hardpoint geometry. `base_slots` is the
+    /// always-present set (the oracle's six internal bays on the Comanche,
+    /// the sixteen stub-wing pylons on the Apache); `efams_slots` is the
+    /// additional capacity the EFAMS boundary exposes. Both default to the
+    /// oracle Comanche geometry, keeping oracle allocation order identical.
+    base_slots: usize,
+    efams_slots: usize,
 }
 
 impl LoadoutState {
@@ -131,9 +185,12 @@ impl LoadoutState {
             ],
             default_show_efams: header.show_efams,
             show_efams: header.show_efams,
-            occupants: [None; TOTAL_HARDPOINTS],
+            occupants: [None; MAX_HARDPOINTS],
             increments_enabled: true,
             controls_initialized: false,
+            efams_capable: true,
+            base_slots: INTERNAL_HARDPOINTS,
+            efams_slots: TOTAL_HARDPOINTS - INTERNAL_HARDPOINTS,
         };
         if header.fixed_loadout_suppression as u8 == 0 {
             state.reset_to_defaults();
@@ -141,12 +198,31 @@ impl LoadoutState {
         state
     }
 
+    /// Clamp EFAMS capability for the selected airframe. Dropping capability
+    /// runs the same external-deallocation pass the oracle toggle uses, so
+    /// ordnance never sits in slots the aircraft does not have. Restoring
+    /// capability only re-exposes the toggle; slots stay empty until the
+    /// pilot fills them, matching the oracle's no-restore semantics.
+    pub fn set_efams_capable(&mut self, capable: bool) {
+        if self.efams_capable == capable {
+            return;
+        }
+        self.efams_capable = capable;
+        if !capable && self.show_efams {
+            self.toggle_efams();
+        }
+    }
+
+    pub fn efams_capable(&self) -> bool {
+        self.efams_capable
+    }
+
     /// Oracle Reset/entry initialization 004bdf37. Counts restart at zero and
     /// positive cycles run in Hellfire, Stinger, rocket order until each
     /// current byte reaches its target byte or hardpoints are exhausted.
     pub fn reset_to_defaults(&mut self) {
-        self.show_efams = self.default_show_efams;
-        self.occupants = [None; TOTAL_HARDPOINTS];
+        self.show_efams = self.default_show_efams && self.efams_capable;
+        self.occupants = [None; MAX_HARDPOINTS];
         self.increments_enabled = true;
         self.controls_initialized = true;
         for cycle in &mut self.counts {
@@ -165,8 +241,8 @@ impl LoadoutState {
     /// saturate at the available hardpoints exactly as repeated activation
     /// would.
     pub fn apply_stores(&mut self, stores: LoadoutStores) {
-        self.show_efams = stores.show_efams;
-        self.occupants = [None; TOTAL_HARDPOINTS];
+        self.show_efams = stores.show_efams && self.efams_capable;
+        self.occupants = [None; MAX_HARDPOINTS];
         self.increments_enabled = true;
         self.controls_initialized = true;
         for cycle in &mut self.counts {
@@ -178,7 +254,7 @@ impl LoadoutState {
                 OrdnanceFamily::Stingers => stores.stingers,
                 OrdnanceFamily::Rockets => stores.rockets,
             };
-            for _ in 0..TOTAL_HARDPOINTS {
+            for _ in 0..MAX_HARDPOINTS {
                 if self.count(family) == requested || !self.increment(family) {
                     break;
                 }
@@ -219,16 +295,49 @@ impl LoadoutState {
     }
 
     /// Current hardpoint occupants in oracle slot order. `None` is a free
-    /// slot; slots outside the active EFAMS boundary remain unoccupied.
-    pub fn hardpoint_occupants(&self) -> [Option<OrdnanceFamily>; TOTAL_HARDPOINTS] {
+    /// slot; slots outside the active EFAMS boundary remain unoccupied. The
+    /// table is MAX_HARDPOINTS wide; entries past the airframe's geometry
+    /// are always `None`.
+    pub fn hardpoint_occupants(&self) -> [Option<OrdnanceFamily>; MAX_HARDPOINTS] {
         self.occupants
+    }
+
+    /// Slot counts the active airframe exposes: (always-present base,
+    /// additional EFAMS-boundary slots).
+    pub fn hardpoint_geometry(&self) -> (usize, usize) {
+        (self.base_slots, self.efams_slots)
+    }
+
+    /// Host deviation: install the selected airframe's hardpoint geometry.
+    /// Occupants past the new active boundary deallocate through the same
+    /// decrement path the EFAMS closing scan uses, so the family count lanes
+    /// stay consistent with the slot table. Geometry matching the current
+    /// values is a no-op, keeping the oracle Comanche path bit-exact.
+    pub fn set_hardpoint_geometry(&mut self, base: usize, efams: usize) {
+        let base = base.min(MAX_HARDPOINTS);
+        let efams = efams.min(MAX_HARDPOINTS - base);
+        if base == self.base_slots && efams == self.efams_slots {
+            return;
+        }
+        self.base_slots = base;
+        self.efams_slots = efams;
+        let active = self.active_slot_count();
+        let dead: Vec<OrdnanceFamily> = self.occupants[active..]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        for family in dead {
+            self.decrement(family);
+        }
+        self.increments_enabled = self.occupants[..active].iter().any(Option::is_none);
     }
 
     fn active_slot_count(&self) -> usize {
         if self.show_efams {
-            TOTAL_HARDPOINTS
+            self.base_slots + self.efams_slots
         } else {
-            INTERNAL_HARDPOINTS
+            self.base_slots
         }
     }
 
@@ -285,7 +394,7 @@ impl LoadoutState {
     /// The toggle does not restore ordnance when EFAMS is turned back on.
     pub fn toggle_efams(&mut self) {
         if self.show_efams {
-            let external: Vec<OrdnanceFamily> = self.occupants[INTERNAL_HARDPOINTS..]
+            let external: Vec<OrdnanceFamily> = self.occupants[self.base_slots..]
                 .iter()
                 .flatten()
                 .copied()
@@ -297,10 +406,10 @@ impl LoadoutState {
             // The oracle's closing scan disables all increment controls only
             // when every internal slot is occupied. Any free internal slot
             // leaves them enabled after the external deallocation pass.
-            self.increments_enabled = self.occupants[..INTERNAL_HARDPOINTS]
+            self.increments_enabled = self.occupants[..self.base_slots]
                 .iter()
                 .any(Option::is_none);
-        } else {
+        } else if self.efams_capable {
             self.show_efams = true;
             self.increments_enabled = true;
         }
@@ -399,7 +508,10 @@ mod tests {
         assert_eq!(occupants[0], Some(OrdnanceFamily::Hellfires));
         assert_eq!(occupants[1], Some(OrdnanceFamily::Hellfires));
         assert_eq!(occupants[2], Some(OrdnanceFamily::Stingers));
-        assert!(occupants[3..].iter().all(|slot| *slot == Some(OrdnanceFamily::Rockets)));
+        assert!(occupants[3..TOTAL_HARDPOINTS]
+            .iter()
+            .all(|slot| *slot == Some(OrdnanceFamily::Rockets)));
+        assert!(occupants[TOTAL_HARDPOINTS..].iter().all(Option::is_none));
         assert_eq!(
             state.stores(),
             LoadoutStores { rockets: 44, stingers: 2, hellfires: 2, show_efams: true }
@@ -459,6 +571,91 @@ mod tests {
         state.toggle_efams();
         assert_eq!(state.count(OrdnanceFamily::Rockets), 8);
         assert!(state.increment_enabled());
+    }
+
+    #[test]
+    fn efams_incapable_airframe_drops_external_ordnance_and_stays_closed() {
+        let mut state = LoadoutState::from_mission_header(&header(2, 2, 44, true, 0));
+        assert!(state.efams_capable());
+        // Dropping capability runs the same deallocation the oracle toggle
+        // does: external slots empty and counts saturate at the internal
+        // boundary.
+        state.set_efams_capable(false);
+        assert!(!state.show_efams());
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 12);
+        assert!(state.hardpoint_occupants()[INTERNAL_HARDPOINTS..]
+            .iter()
+            .all(Option::is_none));
+        // The toggle cannot reopen the boundary while incapable.
+        state.toggle_efams();
+        assert!(!state.show_efams());
+        // Reset and stores-restore paths clamp to the boundary too.
+        state.reset_to_defaults();
+        assert!(!state.show_efams());
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 12);
+        state.apply_stores(LoadoutStores {
+            rockets: 8,
+            stingers: 2,
+            hellfires: 3,
+            show_efams: true,
+        });
+        assert!(!state.show_efams());
+        // Restoring capability leaves the boundary closed until the pilot
+        // reopens it, matching the oracle's no-restore semantics.
+        state.set_efams_capable(true);
+        assert!(!state.show_efams());
+        state.toggle_efams();
+        assert!(state.show_efams());
+    }
+
+    #[test]
+    fn sixteen_pylon_geometry_extends_capacity_past_the_oracle_table() {
+        let mut state = LoadoutState::from_mission_header(&header(0, 0, 56, false, 0));
+        state.set_hardpoint_geometry(16, 0);
+        assert_eq!(state.hardpoint_geometry(), (16, 0));
+        // Reset refills against the wider table: sixteen rocket slots at
+        // the 4-per-slot quantum saturate at the 56-round target without
+        // exhausting hardpoints.
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 56);
+        assert!(state.increment_enabled(), "14 of 16 slots filled");
+        let occupants = state.hardpoint_occupants();
+        assert_eq!(
+            occupants.iter().filter(|slot| slot.is_some()).count(),
+            14
+        );
+        // Shrinking back to the oracle geometry deallocates the overflow
+        // through the decrement path, counts staying lane-consistent.
+        state.set_hardpoint_geometry(INTERNAL_HARDPOINTS, 8);
+        assert!(state.hardpoint_occupants()[TOTAL_HARDPOINTS..]
+            .iter()
+            .all(Option::is_none));
+        assert!(state.count(OrdnanceFamily::Rockets) <= 44);
+        // A no-op geometry write preserves the occupants exactly.
+        let before = state.hardpoint_occupants();
+        state.set_hardpoint_geometry(INTERNAL_HARDPOINTS, 8);
+        assert_eq!(state.hardpoint_occupants(), before);
+    }
+
+    #[test]
+    fn generated_layout_is_symmetric_pairs_walking_outward() {
+        // The oracle geometry returns the captured table verbatim.
+        assert_eq!(
+            hardpoint_layout_for(INTERNAL_HARDPOINTS, 8).as_slice(),
+            HARDPOINT_LAYOUT.as_slice()
+        );
+        let layout = hardpoint_layout_for(16, 0);
+        assert_eq!(layout.len(), 16);
+        for pair in layout.chunks_exact(2) {
+            // Every left/right pair mirrors across the oracle's x=307 line.
+            assert_eq!(pair[0].x + pair[1].x, 307 * 2);
+            assert_eq!(pair[0].y, pair[1].y);
+            assert!(pair[0].x < 307 && pair[1].x > 307);
+        }
+        // Allocation walks outward: each successive pair starts farther
+        // from the fuselage center line.
+        assert!(layout[2].x < layout[0].x);
+        assert!(layout.iter().all(|slot| slot.area == HardpointArea::Internal));
     }
 
     #[test]

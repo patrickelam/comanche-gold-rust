@@ -1791,6 +1791,31 @@ pub fn draw_rotor_instrument_page(
     bright: u8,
     dark: u8,
 ) {
+    draw_rotor_instrument_page_impl(frame, rect, rotor_out, bright, dark, false);
+}
+
+/// Non-oracle layout variant for cockpit experiments with tall square CRT
+/// apertures. The byte-exact page above keeps its width-derived vertical
+/// scale; this variant independently fits the 480-unit card height into the
+/// aperture so the engine/rotor page uses the lower half of a tall display.
+pub(crate) fn draw_rotor_instrument_page_fill_height(
+    frame: &mut Frame,
+    rect: Rect,
+    rotor_out: i32,
+    bright: u8,
+    dark: u8,
+) {
+    draw_rotor_instrument_page_impl(frame, rect, rotor_out, bright, dark, true);
+}
+
+fn draw_rotor_instrument_page_impl(
+    frame: &mut Frame,
+    rect: Rect,
+    rotor_out: i32,
+    bright: u8,
+    dark: u8,
+    fill_height: bool,
+) {
     if rect.w <= 8 || rect.h <= 8 {
         return;
     }
@@ -1814,7 +1839,12 @@ pub fn draw_rotor_instrument_page(
         frame.width as i64,
         frame.height as i64,
     ));
-    let scale_y_q16 = ((scale_x_q16 * vertical_aspect) + (1 << 15)) >> 16;
+    let scale_y_q16 = if fill_height {
+        let available_height = rect.h - (rect.h >> 4);
+        ((i64::from(available_height)) << 16) / 480
+    } else {
+        ((scale_x_q16 * vertical_aspect) + (1 << 15)) >> 16
+    };
     let map_x = |value: i32| origin_x + round16_product(value, scale_x_q16);
     let map_y = |value: i32| origin_y + round16_product(value, scale_y_q16);
 

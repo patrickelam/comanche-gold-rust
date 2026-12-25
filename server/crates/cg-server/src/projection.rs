@@ -334,7 +334,7 @@ impl WorldProjection {
                 .pending_hardpoint
                 .map(|slot| slot.index() as u8)
                 .unwrap_or(255),
-            hardpoint_parity: u8::from(lane.hardpoint_parity),
+            hardpoint_counter: lane.hardpoint_counter as u8,
             landing_cue_valid: u8::from(landing_cue.is_some()),
             landing_cue_horizontal_distance: landing_cue.map(|cue| cue.horizontal_distance).unwrap_or(0),
             landing_cue_effective_radius: landing_cue.map(|cue| cue.effective_radius).unwrap_or(0),

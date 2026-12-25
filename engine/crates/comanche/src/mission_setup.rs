@@ -1,4 +1,6 @@
-use crate::cli_config::{cli_collisions_off, cli_flight_model, cli_show_fps};
+use crate::cli_config::{
+    cli_collisions_off, cli_flight_model, cli_show_fps, configured_cockpit_style, CockpitStyle,
+};
 use crate::cockpit_light::CockpitPanel;
 use crate::input::FlightInputIntegrator;
 use crate::mission_audio::MissionAudio;
@@ -167,6 +169,37 @@ pub(crate) fn load_cockpit_pair_named(
         &scaled_normal,
         &zone_pixels,
     ))
+}
+
+/// Load or generate the forward cockpit selected for this host. Non-stock
+/// panels are original procedural presentation assets; side/closeup panels
+/// continue to use their retail art until those airframe layouts exist.
+pub(crate) fn load_forward_cockpit_panel(
+    assets: &mut dyn AssetSource,
+    palette: &[[u8; 3]; 256],
+    blend_table: &[u8],
+    adaptation: (u8, u8, [u8; 3]),
+    width: usize,
+    height: usize,
+    style: CockpitStyle,
+    fonts: &hud::HudFonts,
+) -> Option<CockpitPanel> {
+    match style {
+        CockpitStyle::Comanche => load_cockpit_pair_named(
+            assets,
+            palette,
+            blend_table,
+            adaptation,
+            "CC_PIT.PCX",
+            "CC_Z.PCX",
+            width,
+            height,
+            true,
+        ),
+        _ => crate::cockpit_custom::build_panel_for_style(
+            style, width, height, palette, fonts,
+        ),
+    }
 }
 
 pub(crate) fn composite_cockpit(
@@ -370,50 +403,99 @@ pub(crate) fn load_celestial_model(
     Some(model)
 }
 
-/// Load the complete theater-selected PLAYER.AI part table. External views
-/// use the oracle's articulated high-detail COMA assembly; part 23 remains
-/// available as the low-detail substitution but is not used at chase range.
+/// Load the player ownship visual model for the selected aircraft. The
+/// oracle airframe (`PLAYER.AI`) keeps the complete theater-selected
+/// 24-part table external views drive through the articulated COMA plot -
+/// part 23 remains available as the low-detail substitution but is not used
+/// at chase range. Any other `.AI` loads through the generic plot-slot-0
+/// assembly expansion, the same path mission-object helicopters use.
 pub(crate) fn load_player_model(
     assets: &mut dyn AssetSource,
     mission: Option<&cg_mission::Mission>,
     palette: &[[u8; 3]; 256],
+    model_asset: &str,
 ) -> Option<PlayerModel> {
     let theater = mission
         .and_then(|mission| cg_mission::Theater::from_camo(&mission.header.terrain_camo))
         .unwrap_or(cg_mission::Theater::Green);
-    let ai_bytes = assets.extract("PLAYER.AI").ok()??;
+    let ai_bytes = assets.extract(model_asset).ok()??;
     let objtype = cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()?;
     let mut cache = std::collections::HashMap::new();
     let mut textured_faces = 0usize;
     let mut textures_loaded = 0usize;
     let mut texture_failures = Vec::new();
     let palette_adaptation = mission_palette_adaptation(mission);
-    let mut parts = Vec::new();
-    for part_name in &objtype.parts {
-        parts.push(load_object_model(
-            assets,
-            &mut cache,
-            part_name,
-            palette,
-            palette_adaptation,
-            &mut textured_faces,
-            &mut textures_loaded,
-            &mut texture_failures,
-        )?);
+    let object_flags = 1 | cg_mission::object_type_flags(&objtype);
+
+    // The COMA plot verb marks the oracle's own 24-part layout; anything
+    // else - even a hypothetical custom PLAYER.AI - takes the generic
+    // assembly path rather than risking a misindexed dense table.
+    let is_coma_layout = objtype
+        .plot
+        .first()
+        .map(|plot| plot.verb.eq_ignore_ascii_case("COMA"))
+        .unwrap_or(false)
+        && objtype.parts.len() >= 24;
+
+    if is_coma_layout {
+        let mut parts = Vec::new();
+        for part_name in &objtype.parts {
+            parts.push(load_object_model(
+                assets,
+                &mut cache,
+                part_name,
+                palette,
+                palette_adaptation,
+                &mut textured_faces,
+                &mut textures_loaded,
+                &mut texture_failures,
+            )?);
+        }
+        println!(
+            "player model: {model_asset} {theater:?} COMA parts={} textures={textures_loaded}/{textured_faces}",
+            parts.len()
+        );
+        if !texture_failures.is_empty() {
+            println!("player texture failures: {}", texture_failures.join(", "));
+        }
+        return Some(PlayerModel {
+            kind: crate::mission_objects::PlayerModelKind::Coma(parts),
+            object_flags,
+        });
     }
-    if parts.len() < 24 {
+
+    let mut fallback_plot_warnings = std::collections::HashSet::new();
+    let (parts, _) = load_plot_slot(
+        assets,
+        &mut cache,
+        &objtype,
+        model_asset,
+        palette,
+        palette_adaptation,
+        &mut textured_faces,
+        &mut textures_loaded,
+        &mut texture_failures,
+        &mut fallback_plot_warnings,
+        0,
+    );
+    if parts.is_empty() {
         return None;
     }
+    let plot_verb = objtype
+        .plot
+        .first()
+        .map(|plot| plot.verb.clone())
+        .unwrap_or_default();
     println!(
-        "player model: PLAYER.AI {theater:?} parts={} textures={textures_loaded}/{textured_faces}",
+        "player model: {model_asset} {theater:?} assembly verb={plot_verb} parts={} textures={textures_loaded}/{textured_faces}",
         parts.len()
     );
     if !texture_failures.is_empty() {
         println!("player texture failures: {}", texture_failures.join(", "));
     }
     Some(PlayerModel {
-        parts,
-        object_flags: 1 | cg_mission::object_type_flags(&objtype),
+        kind: crate::mission_objects::PlayerModelKind::Assembly { parts, plot_verb },
+        object_flags,
     })
 }
 
@@ -920,6 +1002,23 @@ pub(crate) fn preload_trigger_sounds(
 /// Attach the output device and SoundFont synthesis only for interactive
 /// missions. Headless sessions still build the logical music sequencer.
 pub(crate) fn install_mission_audio(session: &mut MissionSession, assets: &mut dyn AssetSource) {
+    // Stage the ownship cannon report asset ahead of every early return:
+    // the fire voice belongs to the audio device rather than the music
+    // driver, so it must not depend on a successful soundbank load. The
+    // player vehicle profile picks the report asset; a missing custom
+    // asset falls back to the stock `CANNON.WAV` so the report never
+    // silently disappears on a partially-populated archive.
+    let cannon_sound = session.mission_config.vehicle.cannon_sound;
+    let cannon_bytes = assets
+        .extract(cannon_sound)
+        .ok()
+        .flatten()
+        .or_else(|| assets.extract("CANNON.WAV").ok().flatten());
+    if let Some(bytes) = cannon_bytes {
+        if let Some(decoded) = audio::decode_wav(&bytes) {
+            audio::install_ownship_cannon_sample(decoded);
+        }
+    }
     if session.audio.is_none() {
         session.audio = MissionAudio::new();
         if let Some(audio) = session.audio.as_ref() {
@@ -1031,7 +1130,14 @@ pub(crate) fn build_mission_session_sized(
     width: usize,
     height: usize,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
-    build_mission_session_sized_with_loadout(assets, stem, width, height, None)
+    build_mission_session_sized_with_loadout(
+        assets,
+        stem,
+        width,
+        height,
+        None,
+        cg_core::VehicleProfile::COMANCHE,
+    )
 }
 
 /// Build a mission session, optionally applying the preflight screen's final
@@ -1045,6 +1151,7 @@ pub(crate) fn build_mission_session_sized_with_loadout(
     width: usize,
     height: usize,
     preflight_stores: Option<cg_mission::LoadoutStores>,
+    vehicle: cg_core::VehicleProfile,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     build_mission_session_inner(
         assets,
@@ -1056,6 +1163,7 @@ pub(crate) fn build_mission_session_sized_with_loadout(
         0,
         None,
         None,
+        vehicle,
     )
 }
 
@@ -1081,6 +1189,9 @@ pub(crate) fn build_mission_session_with_tuning(
         0,
         None,
         Some(tuning),
+        // Replay/harness construction always flies the oracle airframe;
+        // aircraft selection is an interactive single-player input only.
+        cg_core::VehicleProfile::COMANCHE,
     )
 }
 
@@ -1112,6 +1223,10 @@ pub(crate) fn build_mission_session_multiplayer(
         local_slot,
         Some(modifiers),
         None,
+        // Multiplayer flies the Comanche on every slot until per-slot
+        // aircraft selection exists in the lobby START state; local
+        // helicopters.cfg is never authority here.
+        cg_core::VehicleProfile::COMANCHE,
     );
     if player_count <= 1 {
         // A solo client on a server lobby still steps through
@@ -1135,6 +1250,7 @@ fn build_mission_session_inner(
     local_slot: usize,
     mp_modifiers: Option<&crate::net_client::LobbyModifiers>,
     tuning_override: Option<cg_core::sim::GameplayTuning>,
+    vehicle: cg_core::VehicleProfile,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     // configuration: tuning and keybinds are data - file first, oracle
     // defaults underneath. Frontend and pause-menu edits write back to the
@@ -1229,6 +1345,10 @@ fn build_mission_session_inner(
         advanced_cannon,
         preflight_stores,
         collisions_enabled,
+        // The interactive menu launch path resolves the player's configured
+        // aircraft selection into this profile; replay and multiplayer
+        // entries pin the oracle Comanche explicitly.
+        vehicle,
     };
     let build = cg_mission_build::build_mission(assets, stem, &options)
         .expect("terrain must load from asset stack");
@@ -1293,7 +1413,7 @@ fn build_mission_session_inner(
     // bindings are the presentation half of that same construction pass.
     let (mut object_models, dead_object_templates) =
         mission_object_render_bindings(assets, mission.as_ref(), &palette, &spawns);
-    let player_model = load_player_model(assets, mission.as_ref(), &palette);
+    let player_model = load_player_model(assets, mission.as_ref(), &palette, vehicle.model_asset);
 
     // Remote players render through the same articulated COMA assembly as a
     // mission WINGMAN object, so every pilot sees the other helicopters
@@ -1441,16 +1561,17 @@ fn build_mission_session_inner(
     // blend classes share the same immutable table later.
     let blend_table = std::sync::Arc::new(cg_harness::build_palette_blend_table(&palette));
     let cockpit_adaptation = mission_palette_adaptation(mission.as_ref());
-    let cockpit = load_cockpit_pair_named(
+    let cockpit_style = configured_cockpit_style(config.as_ref());
+    let hud_fonts = hud::HudFonts::load(assets);
+    let cockpit = load_forward_cockpit_panel(
         assets,
         &palette,
         &blend_table,
         cockpit_adaptation,
-        "CC_PIT.PCX",
-        "CC_Z.PCX",
         width,
         height,
-        true,
+        cockpit_style,
+        &hud_fonts,
     );
     let cockpit_left = load_cockpit_pair_named(
         assets,
@@ -1499,7 +1620,6 @@ fn build_mission_session_inner(
     let sun_bearing = 3u32 << 30;
     let terrain_occlusion: std::sync::Arc<[u8]> =
         cockpit_light::build_terrain_occlusion_grid(&terrain).into();
-    let hud_fonts = hud::HudFonts::load(assets);
     println!(
         "hud fonts: 8={} 12={} 16={} 24={} 32={}",
         hud_fonts.hud8.is_some(),
@@ -1675,9 +1795,13 @@ fn build_mission_session_inner(
     // framebuffer. Oracle camera seeding centers in that viewport
     // (`(H>>1)*S`), not in the full framebuffer and not in the legacy 45%
     // raster fraction. The pitch-smoothed panel slide is applied per frame.
-    let base_horizon = (mfd::cockpit_viewport_rects(width as i32, height as i32)
-        .forward_world
-        .h
+    let base_horizon = (crate::cockpit_custom::viewport_rects_for_style(
+        cockpit_style,
+        width as i32,
+        height as i32,
+    )
+    .forward_world
+    .h
         / 2)
     .max(1);
     let mut camera_system = camera::CameraSystem::new();
@@ -1823,6 +1947,7 @@ fn build_mission_session_inner(
             .map(|mission| mission.waypoints.iter().map(|waypoint| waypoint.name.clone()).collect())
             .unwrap_or_default(),
         cockpit_adaptation,
+        cockpit_style,
         cockpit,
         cockpit_left,
         cockpit_right,

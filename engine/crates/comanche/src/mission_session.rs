@@ -308,6 +308,7 @@ pub(crate) struct MissionSession {
     /// streams at a new framebuffer resolution without reloading the
     /// mission header.
     pub(crate) cockpit_adaptation: (u8, u8, [u8; 3]),
+    pub(crate) cockpit_style: crate::cli_config::CockpitStyle,
     pub(crate) cockpit: Option<CockpitPanel>,
     pub(crate) cockpit_left: Option<CockpitPanel>,
     pub(crate) cockpit_right: Option<CockpitPanel>,
@@ -611,25 +612,28 @@ impl MissionSession {
         frame.blend_table = Some(self.blend_table.clone());
         frame.shade_table = self.shade_table.clone();
         self.frame = frame;
-        self.base_horizon = (mfd::cockpit_viewport_rects(width as i32, height as i32)
-            .forward_world
-            .h
+        self.base_horizon = (crate::cockpit_custom::viewport_rects_for_style(
+            self.cockpit_style,
+            width as i32,
+            height as i32,
+        )
+        .forward_world
+        .h
             / 2)
         .max(1);
         self.cam.horizon = self.base_horizon;
         let palette: &[[u8; 3]; 256] = &self.palette;
         let blend_table: &[u8] = &self.blend_table;
         let adaptation = self.cockpit_adaptation;
-        self.cockpit = crate::mission_setup::load_cockpit_pair_named(
+        self.cockpit = crate::mission_setup::load_forward_cockpit_panel(
             assets,
             palette,
             blend_table,
             adaptation,
-            "CC_PIT.PCX",
-            "CC_Z.PCX",
             width,
             height,
-            true,
+            self.cockpit_style,
+            &self.hud_fonts,
         );
         self.cockpit_left = crate::mission_setup::load_cockpit_pair_named(
             assets,
@@ -781,9 +785,12 @@ impl MissionSession {
     pub(crate) fn world_viewport_rect(&self) -> mfd::Rect {
         if self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT {
             let panel_slide = mfd::forward_panel_slide(self.panel_pitch_smoothed, self.frame.height as i32);
-            let mut rect =
-                mfd::cockpit_viewport_rects(self.frame.width as i32, self.frame.height as i32)
-                    .forward_world;
+            let mut rect = crate::cockpit_custom::viewport_rects_for_style(
+                self.cockpit_style,
+                self.frame.width as i32,
+                self.frame.height as i32,
+            )
+            .forward_world;
             rect.h += panel_slide;
             rect
         } else {
@@ -1815,6 +1822,7 @@ impl FrameSource for MissionSession {
                     wind_x: wind_x,
                     wind_z: wind_z,
                     enhanced_rockets: self.mission_config.enhanced_rockets,
+                    vehicle: self.mission_config.vehicle,
                 };
                 if !self.publish_and_predict_input(
                     publish_job,
@@ -2763,6 +2771,8 @@ impl FrameSource for MissionSession {
                     mission_view.efams,
                     &poly_camera,
                     fog_row,
+                    mission_view.tick,
+                    mission_view.wind.strength,
                 );
             }
         }
@@ -3339,7 +3349,11 @@ impl FrameSource for MissionSession {
         // uniform 320×200 proportional coordinate system. In the forward
         // cockpit both the panel art and live aperture y origins receive the
         // pitch-smoothed panel-slide offset.
-        let viewport_rects = mfd::cockpit_viewport_rects(frame_width, frame_height);
+        let viewport_rects = crate::cockpit_custom::viewport_rects_for_style(
+            self.cockpit_style,
+            frame_width,
+            frame_height,
+        );
         let mut left_rect = viewport_rects.left_panel;
         let mut right_rect = viewport_rects.right_panel;
         left_rect.y += panel_slide;
@@ -5284,6 +5298,7 @@ fn run_thin_client_headless(
             wind_x,
             wind_z,
             enhanced_rockets: session.mission_config.enhanced_rockets,
+            vehicle: session.mission_config.vehicle,
         };
         // Produce one input generation for every elapsed fixed quantum in
         // this presented batch before any network service. The first

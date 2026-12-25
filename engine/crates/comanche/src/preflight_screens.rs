@@ -29,7 +29,7 @@ use crate::menu_app::{
 };
 use cg_asset::FntFont;
 use cg_mission::{
-    JimFile, LoadoutState, OrdFile, OrdnanceFamily, HARDPOINT_LAYOUT, INTERNAL_HARDPOINTS,
+    JimFile, LoadoutState, OrdFile, OrdnanceFamily, INTERNAL_HARDPOINTS,
 };
 use cg_shell::{InputState, Key, MouseState};
 
@@ -43,6 +43,10 @@ pub const LOADING_TICKS: u32 = 45;
 pub enum PreflightPage {
     Briefing,
     Map,
+    /// Host-added aircraft selection between the map and the loadout -
+    /// no oracle counterpart; the oracle chain goes straight from the
+    /// map to the loadout because the RAH-66 is the only flyable airframe.
+    Aircraft,
     Loadout,
     Loading,
 }
@@ -112,6 +116,18 @@ enum PreflightAction {
     /// 004bd8f1 - map NEXT installs the loadout table, or launches
     /// directly when the fixed-loadout gate byte DAT_004bc375 is set.
     InstallLoadoutOrLaunch,
+    /// Host addition - map NEXT installs the aircraft-selection page when
+    /// the registry offers a choice; otherwise it falls straight through
+    /// to the oracle loadout-or-launch behavior.
+    InstallAircraftPage,
+    /// Host addition - loadout BACK returns to the aircraft page when it
+    /// is live, to the map page otherwise.
+    BackFromLoadout,
+    /// Host addition - aircraft-list selection moves, clamped never
+    /// wrapping, plus the mouse row pick.
+    AircraftSelectPrev,
+    AircraftSelectNext,
+    AircraftPick(u8),
     /// 004bdb58/004bdb7a/004bdb39/004bdb67 - record selection moves are
     /// clamped, never wrapping.
     SelectFirst,
@@ -294,7 +310,7 @@ const MAP_CONTROLS: [ControlRecord; 15] = [
         28,
         true,
         true,
-        PreflightAction::InstallLoadoutOrLaunch,
+        PreflightAction::InstallAircraftPage,
     ),
     control(
         17,
@@ -383,7 +399,7 @@ const LOADOUT_CONTROLS: [ControlRecord; 16] = [
         1,
         true,
         true,
-        PreflightAction::InstallMapPage,
+        PreflightAction::BackFromLoadout,
     ),
     control(
         585,
@@ -535,6 +551,90 @@ const LOADOUT_CONTROLS: [ControlRecord; 16] = [
         false,
         PreflightAction::Zoom2x,
     ),
+];
+
+/// Aircraft-list row hit rectangles in design space: x 100..290, thirteen
+/// rows of 22 px pitch starting at y 120 - the full shipped roster fits
+/// without scrolling. Host geometry - there is no oracle counterpart
+/// because the oracle has no aircraft page.
+pub(crate) const AIRCRAFT_ROW_COUNT: usize = 13;
+pub(crate) const AIRCRAFT_ROW_X0: i32 = 100;
+pub(crate) const AIRCRAFT_ROW_X1: i32 = 290;
+pub(crate) const AIRCRAFT_ROW_Y0: i32 = 120;
+pub(crate) const AIRCRAFT_ROW_PITCH: i32 = 22;
+
+const fn aircraft_row(index: usize) -> ControlRecord {
+    let y0 = AIRCRAFT_ROW_Y0 + index as i32 * AIRCRAFT_ROW_PITCH;
+    control(
+        AIRCRAFT_ROW_X0,
+        y0,
+        AIRCRAFT_ROW_X1,
+        y0 + AIRCRAFT_ROW_PITCH - 1,
+        u8::MAX,
+        true,
+        false,
+        PreflightAction::AircraftPick(index as u8),
+    )
+}
+
+/// Host-added aircraft-selection table: the shared nav chrome (BACK
+/// returns to the map, NEXT continues toward the loadout) plus ▲/▼ list
+/// navigation on the arrow-key scancodes - gamepad menu navigation arrives
+/// as those same arrow edges - and one mouse-only record per list row.
+const AIRCRAFT_CONTROLS: [ControlRecord; 17] = [
+    control(
+        585,
+        310,
+        623,
+        350,
+        1,
+        true,
+        true,
+        PreflightAction::InstallMapPage,
+    ),
+    control(
+        585,
+        388,
+        623,
+        428,
+        28,
+        true,
+        true,
+        PreflightAction::InstallLoadoutOrLaunch,
+    ),
+    control(
+        17,
+        310,
+        55,
+        350,
+        72,
+        true,
+        true,
+        PreflightAction::AircraftSelectPrev,
+    ),
+    control(
+        17,
+        388,
+        55,
+        428,
+        80,
+        true,
+        true,
+        PreflightAction::AircraftSelectNext,
+    ),
+    aircraft_row(0),
+    aircraft_row(1),
+    aircraft_row(2),
+    aircraft_row(3),
+    aircraft_row(4),
+    aircraft_row(5),
+    aircraft_row(6),
+    aircraft_row(7),
+    aircraft_row(8),
+    aircraft_row(9),
+    aircraft_row(10),
+    aircraft_row(11),
+    aircraft_row(12),
 ];
 
 /// IBM set-1 scancode for one physical key - the byte the oracle's key
@@ -1339,6 +1439,22 @@ pub struct PreflightFlow {
     /// 10-slot × 3-variant grid; text labels are FONTMGR-drawn over the
     /// blank faces.
     pub buttons_art: Option<MapArt>,
+    /// Host aircraft page: display names in registry order. The selection
+    /// index is the preflight's working copy of the configured aircraft;
+    /// the app shell observes it and persists changes.
+    pub aircraft_rows: Vec<String>,
+    pub aircraft_index: usize,
+    /// False in the multiplayer loadout editor - aircraft are pinned to
+    /// the Comanche there, so the page installs straight through to the
+    /// oracle loadout chain exactly like a single-aircraft registry.
+    pub aircraft_enabled: bool,
+    /// Rendered portrait of the selected airframe in the menu palette,
+    /// refreshed by the app shell when the selection changes.
+    pub aircraft_preview: Option<MapArt>,
+    /// Front-on render of the selected airframe for the loadout band -
+    /// the host replacement for the oracle's static armed-Comanche
+    /// artwork, invalidated alongside the selection portrait.
+    pub loadout_band: Option<MapArt>,
 }
 
 impl PreflightFlow {
@@ -1370,6 +1486,11 @@ impl PreflightFlow {
             screen_art: None,
             loadout_art: None,
             buttons_art: None,
+            aircraft_rows: Vec::new(),
+            aircraft_index: 0,
+            aircraft_enabled: true,
+            aircraft_preview: None,
+            loadout_band: None,
         }
     }
 
@@ -1393,6 +1514,9 @@ impl PreflightFlow {
                 self.dispatch(&BRIEFING_CONTROLS, &mut loadout, jim, input, mouse)
             }
             PreflightPage::Map => self.dispatch(&MAP_CONTROLS, &mut loadout, jim, input, mouse),
+            PreflightPage::Aircraft => {
+                self.dispatch(&AIRCRAFT_CONTROLS, &mut loadout, jim, input, mouse)
+            }
             PreflightPage::Loadout => {
                 self.dispatch(&LOADOUT_CONTROLS, &mut loadout, jim, input, mouse)
             }
@@ -1513,6 +1637,12 @@ impl PreflightFlow {
             PreflightAction::OrdnanceDown(family) => {
                 loadout.is_some_and(|state| state.decrement_enabled(family))
             }
+            // Host deviation: airframes without EFAMS geometry never expose
+            // the boundary toggle - the control goes inert like a disabled
+            // oracle record instead of flipping a meaningless flag.
+            PreflightAction::ToggleEfams => {
+                loadout.is_some_and(|state| state.efams_capable())
+            }
             _ => true,
         }
     }
@@ -1533,6 +1663,20 @@ impl PreflightFlow {
             if self.press_flash_ticks == 0 {
                 self.press_flash = None;
             }
+        }
+    }
+
+    /// 004bd8f1: DAT_004bc375 nonzero jumps straight to the launch path;
+    /// only an initialized loadout shows the page.
+    fn install_loadout_or_launch(&mut self, loadout: &mut Option<&mut LoadoutState>) {
+        if loadout
+            .as_deref()
+            .is_some_and(|state| state.controls_initialized())
+        {
+            self.page = PreflightPage::Loadout;
+        } else {
+            self.page = PreflightPage::Loading;
+            self.loading_ticks = 0;
         }
     }
 
@@ -1578,17 +1722,49 @@ impl PreflightFlow {
             PreflightAction::InstallBriefingPage => {
                 self.page = PreflightPage::Briefing;
             }
-            PreflightAction::InstallLoadoutOrLaunch => {
-                // 004bd8f1: DAT_004bc375 nonzero jumps straight to the
-                // launch path; only an initialized loadout shows the page.
-                if loadout
-                    .as_deref()
-                    .is_some_and(|state| state.controls_initialized())
-                {
-                    self.page = PreflightPage::Loadout;
+            PreflightAction::InstallLoadoutOrLaunch => self.install_loadout_or_launch(loadout),
+            PreflightAction::InstallAircraftPage => {
+                // Host insertion into the oracle chain: the aircraft page
+                // appears only when selection is enabled and the registry
+                // offers more than the always-present Comanche. Otherwise
+                // the chain collapses back onto the oracle behavior.
+                if self.aircraft_enabled && self.aircraft_rows.len() > 1 {
+                    self.page = PreflightPage::Aircraft;
                 } else {
-                    self.page = PreflightPage::Loading;
-                    self.loading_ticks = 0;
+                    self.install_loadout_or_launch(loadout);
+                }
+            }
+            PreflightAction::BackFromLoadout => {
+                if self.aircraft_enabled && self.aircraft_rows.len() > 1 {
+                    self.page = PreflightPage::Aircraft;
+                } else {
+                    self.page = PreflightPage::Map;
+                    self.map_selected = 0;
+                    self.map_vel = (0, 0);
+                    self.map_pan_ticks = 1;
+                }
+            }
+            PreflightAction::AircraftSelectPrev => {
+                let next = self.aircraft_index.saturating_sub(1);
+                if next != self.aircraft_index {
+                    self.aircraft_index = next;
+                    self.aircraft_preview = None;
+                    self.loadout_band = None;
+                }
+            }
+            PreflightAction::AircraftSelectNext => {
+                if self.aircraft_index + 1 < self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT) {
+                    self.aircraft_index += 1;
+                    self.aircraft_preview = None;
+                    self.loadout_band = None;
+                }
+            }
+            PreflightAction::AircraftPick(row) => {
+                let row = row as usize;
+                if row < self.aircraft_rows.len() && row != self.aircraft_index {
+                    self.aircraft_index = row;
+                    self.aircraft_preview = None;
+                    self.loadout_band = None;
                 }
             }
             PreflightAction::LaunchLoadout => {
@@ -2592,6 +2768,7 @@ impl PreflightFlow {
                 ramps,
                 chrome.colors.indices[frontend_visuals::scheme_entry::WHITE_BRIGHT],
             ),
+            PreflightPage::Aircraft => self.render_aircraft(out, fonts, ramps),
             PreflightPage::Loadout => {
                 self.render_loadout(loadout, mission_token, out, fonts, ramps)
             }
@@ -2736,6 +2913,107 @@ impl PreflightFlow {
         );
     }
 
+    /// Host-added aircraft page: the helicopter list on the left, the 3D
+    /// portrait on the right, oracle nav chrome below. Built entirely from
+    /// the shared chrome primitives - the oracle has no counterpart screen.
+    fn render_aircraft(&self, out: &mut [u8], fonts: &MenuFonts, ramps: &[[u8; 24]; 9]) {
+        composite_screen_art(out, self.screen_art.as_ref());
+        let (ix, iy, iw, ih) = INTERIOR;
+        fill_rect(out, 640, 480, ix, iy, iw, ih, INTERIOR_INDEX);
+        let green = &ramps[text_color_slot(fontmgr::TextColor::Green)];
+        let white = &ramps[text_color_slot(fontmgr::TextColor::White)];
+        if let Some(font) = fonts.bank_index(PREFLIGHT_FONT_CLASS) {
+            let title = "SELECT AIRCRAFT";
+            let width = (byte_chars(title)
+                .map(|byte| font.advance_width(byte))
+                .sum::<i32>()
+                - i32::from(font.horizontal_spacing))
+            .max(0);
+            draw_menu_glyph_text(out, 640, 480, font, 318 - width / 2, 72, title, green);
+            for (row, name) in self.aircraft_rows.iter().take(AIRCRAFT_ROW_COUNT).enumerate() {
+                let y = AIRCRAFT_ROW_Y0 + row as i32 * AIRCRAFT_ROW_PITCH;
+                let selected = row == self.aircraft_index;
+                if selected {
+                    stroke_rect(
+                        out,
+                        640,
+                        (
+                            AIRCRAFT_ROW_X0 - 4,
+                            y - 2,
+                            AIRCRAFT_ROW_X1 + 4,
+                            y + i32::from(font.cell_height) + 1,
+                        ),
+                        LOADOUT_BOX_COLOR,
+                    );
+                }
+                draw_menu_glyph_text(
+                    out,
+                    640,
+                    480,
+                    font,
+                    AIRCRAFT_ROW_X0 + 6,
+                    y + 3,
+                    name,
+                    if selected { green } else { white },
+                );
+            }
+        }
+        if let Some(preview) = self
+            .aircraft_preview
+            .as_ref()
+            .filter(|preview| preview.width > 0 && preview.height > 0)
+        {
+            let dest_x = 330;
+            let dest_y = 110;
+            stroke_rect(
+                out,
+                640,
+                (
+                    dest_x - 2,
+                    dest_y - 2,
+                    dest_x + preview.width as i32 + 1,
+                    dest_y + preview.height as i32 + 1,
+                ),
+                LOADOUT_BOX_COLOR,
+            );
+            blit_sheet_plain(
+                out,
+                640,
+                480,
+                preview,
+                0,
+                0,
+                dest_x,
+                dest_y,
+                preview.width as i32,
+                preview.height as i32,
+            );
+        }
+        // Nav rows: BACK white, NEXT green, ▲/▼ white unless clamped at a
+        // list end, «/»/1X/2X meaningless here and dim.
+        let last = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT).saturating_sub(1);
+        let rows = [
+            ROW_WHITE,
+            ROW_GREEN,
+            if self.aircraft_index > 0 { ROW_WHITE } else { ROW_DIM },
+            if self.aircraft_index < last { ROW_WHITE } else { ROW_DIM },
+            ROW_DIM,
+            ROW_DIM,
+            ROW_DIM,
+            ROW_DIM,
+        ];
+        draw_controls(
+            out,
+            640,
+            480,
+            fonts,
+            ramps,
+            self.buttons_art.as_ref(),
+            &rows,
+            self.press_flash,
+        );
+    }
+
     fn render_loadout(
         &self,
         loadout: Option<&LoadoutState>,
@@ -2755,7 +3033,30 @@ impl PreflightFlow {
         }
         let initialized = loadout.is_some_and(|state| state.controls_initialized());
         let show_efams = loadout.is_some_and(|state| state.show_efams());
-        if show_efams {
+        // Host deviation: the front-on render of the selected airframe
+        // replaces the oracle's static armed-Comanche artwork so the band
+        // follows the aircraft choice. The oracle band is EFAMS-gated; the
+        // render shows the clean airframe regardless of stores fit. The
+        // static artwork stays as the fallback when no render is available.
+        if let Some(band) = self
+            .loadout_band
+            .as_ref()
+            .filter(|band| band.width > 0 && band.height > 0)
+        {
+            let (bx, by, _, _) = LOADOUT_BAND;
+            blit_sheet_plain(
+                out,
+                640,
+                480,
+                band,
+                0,
+                0,
+                bx,
+                by,
+                band.width as i32,
+                band.height as i32,
+            );
+        } else if show_efams {
             if let Some(buttons) = self.buttons_art.as_ref() {
                 if buttons.width == 640 {
                     let (bx, by, bw, bh) = LOADOUT_BAND;
@@ -2767,9 +3068,15 @@ impl PreflightFlow {
             draw_centered(out, 640, 480, "FIXED LOADOUT", 300, 1, 5);
         } else {
             let occupants = loadout.map(|state| state.hardpoint_occupants());
+            // Host deviation: slot positions follow the selected airframe's
+            // geometry - the oracle table for the Comanche, a synthesized
+            // symmetric spread for other helicopters until per-aircraft
+            // artwork exists.
+            let geometry = loadout.map_or((INTERNAL_HARDPOINTS, 8), |state| state.hardpoint_geometry());
+            let layout_table = cg_mission::preflight::hardpoint_layout_for(geometry.0, geometry.1);
             if let (Some(buttons), Some(occupants)) = (self.buttons_art.as_ref(), occupants) {
-                for (slot, layout) in HARDPOINT_LAYOUT.iter().enumerate() {
-                    if slot >= INTERNAL_HARDPOINTS && !show_efams {
+                for (slot, layout) in layout_table.iter().enumerate() {
+                    if layout.area == cg_mission::preflight::HardpointArea::Efams && !show_efams {
                         continue;
                     }
                     let Some(family) = occupants[slot] else {
@@ -3476,6 +3783,63 @@ mod tests {
     }
 
     #[test]
+    fn aircraft_page_sits_between_map_and_loadout_when_rows_exist() {
+        let mut flow = flow();
+        let mut loadout = LoadoutState::from_mission_header(&header(0));
+        flow.aircraft_rows = vec!["RAH-66 Comanche".to_string(), "AH-64D Apache".to_string()];
+        flow.page = PreflightPage::Map;
+        // Map NEXT installs the aircraft page rather than the loadout.
+        flow.update(Some(&mut loadout), None, &key_input(Key::Enter), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Aircraft);
+        // Arrow-down moves the selection and invalidates the portrait.
+        flow.aircraft_preview = Some(MapArt {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            plane: None,
+        });
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 1);
+        assert!(flow.aircraft_preview.is_none());
+        // Clamped at the last row, never wrapping.
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 1);
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowUp), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 0);
+        // A row click picks directly; a click below the list hits nothing.
+        flow.update(Some(&mut loadout), None, &empty_input(), &click(150, 120 + 24 + 4));
+        assert_eq!(flow.aircraft_index, 1);
+        // NEXT continues to the loadout; the loadout BACK returns here.
+        flow.update(Some(&mut loadout), None, &key_input(Key::Enter), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Loadout);
+        flow.update(Some(&mut loadout), None, &key_input(Key::Escape), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Aircraft);
+        // Aircraft BACK returns to the map page.
+        flow.update(Some(&mut loadout), None, &key_input(Key::Escape), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Map);
+    }
+
+    #[test]
+    fn aircraft_page_collapses_for_single_row_or_disabled_selection() {
+        let mut flow = flow();
+        let mut loadout = LoadoutState::from_mission_header(&header(0));
+        flow.page = PreflightPage::Map;
+        // One-row registry (Comanche only): the oracle chain is preserved.
+        flow.aircraft_rows = vec!["RAH-66 Comanche".to_string()];
+        flow.update(Some(&mut loadout), None, &key_input(Key::Enter), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Loadout);
+        // Disabled selection (multiplayer loadout editor) collapses the
+        // page even with multiple rows, in both directions.
+        flow.aircraft_rows.push("AH-64D Apache".to_string());
+        flow.aircraft_enabled = false;
+        flow.page = PreflightPage::Map;
+        flow.update(Some(&mut loadout), None, &key_input(Key::Enter), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Loadout);
+        flow.update(Some(&mut loadout), None, &key_input(Key::Escape), &NO_MOUSE);
+        assert_eq!(flow.page, PreflightPage::Map);
+    }
+
+    #[test]
     fn map_record_selection_keys_are_clamped_not_wrapped() {
         let mut flow = flow();
         let jim = jim();
@@ -3673,6 +4037,7 @@ mod tests {
         for page in [
             PreflightPage::Briefing,
             PreflightPage::Map,
+            PreflightPage::Aircraft,
             PreflightPage::Loadout,
             PreflightPage::Loading,
         ] {

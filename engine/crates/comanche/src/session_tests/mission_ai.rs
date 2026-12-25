@@ -308,7 +308,7 @@ fn c1m2_spawn_binds_real_vehicle_ai_and_player_target_flags() {
     };
     assert_eq!(sim.ground_ai_state(tank_id).unwrap().control, 0x38);
 
-    let player_model = load_player_model(&mut assets, mission.as_ref(), &palette)
+    let player_model = load_player_model(&mut assets, mission.as_ref(), &palette, "PLAYER.AI")
         .expect("PLAYER.AI theater model loads");
     assert_eq!(
         player_model.object_flags, 0xb3,

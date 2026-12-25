@@ -51,6 +51,42 @@ impl WeaponSlot {
         let next_index = (self.index() as i32 + delta).rem_euclid(slot_count);
         Self::ALL[next_index as usize]
     }
+
+    /// Cycle past slots the aircraft's `disabled_weapons` mask forbids.
+    /// Each input quantum still consumes exactly one step of the oracle
+    /// cycle - the skip advances within that step - so a zero mask is
+    /// bit-identical to the plain modular `cycle`. When every weapon slot
+    /// is disabled the cycle degrades to the unfiltered oracle behavior
+    /// rather than spinning forever (the wingman command channel is never
+    /// maskable, so this is only a theoretical guard).
+    pub fn cycle_skipping_disabled(self, delta: i32, disabled: u8) -> Self {
+        if disabled == 0 {
+            return self.cycle(delta);
+        }
+        let step = delta.signum();
+        let mut slot = self;
+        for _ in 0..delta.abs() {
+            slot = slot.cycle(step);
+            let mut hops = 1;
+            while crate::sim::weapon_toggle::for_weapon_slot(slot)
+                .map(|bit| disabled & bit != 0)
+                .unwrap_or(false)
+                && hops < Self::ALL.len()
+            {
+                slot = slot.cycle(step);
+                hops += 1;
+            }
+        }
+        slot
+    }
+
+    /// Whether this slot is forbidden by an OR-ed `weapon_toggle` mask.
+    /// The wingman command channel maps to no bit and is never disabled.
+    pub fn disabled_by(self, mask: u8) -> bool {
+        crate::sim::weapon_toggle::for_weapon_slot(self)
+            .map(|bit| mask & bit != 0)
+            .unwrap_or(false)
+    }
 }
 
 /// Per-slot ammunition/equipment counts. Artillery, wingman uses, and
@@ -120,6 +156,20 @@ impl WeaponStores {
         } else {
             false
         }
+    }
+
+    /// Clamp every expendable store to the aircraft profile's per-class
+    /// caps. Applied at loadout construction to both the runtime cells
+    /// and the untruncated FARP capacities, so an airframe-limited class
+    /// can never be carried or rearmed past its cap. Wingmen are not
+    /// ammunition and stay uncapped.
+    pub fn apply_store_caps(&mut self, caps: &WeaponStores) {
+        self.cannon = self.cannon.min(caps.cannon);
+        self.rockets = self.rockets.min(caps.rockets);
+        self.stingers = self.stingers.min(caps.stingers);
+        self.hellfires = self.hellfires.min(caps.hellfires);
+        self.artillery = self.artillery.min(caps.artillery);
+        self.sidewinders = self.sidewinders.min(caps.sidewinders);
     }
 
     /// One oracle FARP/depot service quantum. The byte-decoded cascade at

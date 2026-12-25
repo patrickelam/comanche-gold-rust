@@ -310,9 +310,13 @@ pub(crate) fn debug_frame(
     out: &str,
     ticks: usize,
 ) {
-    let width = 320 * mult;
-    let height = 200 * mult;
-    let (mut session, palette) = build_mission_session(assets, stem, mult);
+    let (width, height) = crate::cli_config::cli_resolution_override()
+        .unwrap_or((320 * mult, 200 * mult));
+    let (mut session, palette) = if (width, height) == (320 * mult, 200 * mult) {
+        build_mission_session(assets, stem, mult)
+    } else {
+        build_mission_session_sized(assets, stem, width, height)
+    };
     let mut indexed = vec![0u8; width * height];
     let input = InputState {
         pressed: Vec::new(),

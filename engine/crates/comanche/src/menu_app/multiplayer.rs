@@ -632,6 +632,12 @@ impl GameApp {
             return;
         }
         self.preflight_mp_loadout = true;
+        // Multiplayer pins the Comanche until per-slot aircraft exist in
+        // the lobby START state: the aircraft page collapses out of the
+        // chain and the oracle briefing → map → loadout path is preserved.
+        if let Some(flow) = self.preflight_flow.as_mut() {
+            flow.aircraft_enabled = false;
+        }
         join.status = "Select loadout - completion returns to the lobby".to_string();
     }
 

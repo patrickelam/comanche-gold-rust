@@ -22,6 +22,7 @@ pub mod object;
 pub mod replay;
 pub mod savegame;
 pub mod sim;
+pub mod vehicle;
 pub mod weapons;
 
 pub use config::{
@@ -51,6 +52,7 @@ pub use sim::{
     GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND, MISSILE_OBJECT_SOUND_LOOP,
     WING_DIRECT_FIRE_SOUND,
 };
+pub use vehicle::{scale_fixed, VehicleProfile, FIXED_ONE};
 pub use weapons::{WeaponSlot, WeaponStores};
 
 /// The sim tick rate - locked, inviolable.

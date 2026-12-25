@@ -958,6 +958,7 @@ mod tests {
             wind_x: 0,
             wind_z: 0,
             enhanced_rockets: false,
+            vehicle: cg_core::VehicleProfile::COMANCHE,
         };
         const PACKET_COUNT: u64 = 12;
         let repeated_event = cg_netproto::WorldEvent {

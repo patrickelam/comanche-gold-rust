@@ -1,5 +1,219 @@
 use super::*;
 
+/// Apache profile mirroring the helicopters.cfg section: Comanche flight
+/// values, Comanche-only equipment removed, APACHE.AI visual model.
+fn apache_profile() -> cg_core::VehicleProfile {
+    cg_core::VehicleProfile {
+        model_asset: "APACHE.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 16,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        ..cg_core::VehicleProfile::COMANCHE
+    }
+}
+
+#[test]
+fn apache_profile_spawns_assembly_ownship_and_flies() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _palette) = crate::mission_setup::build_mission_session_sized_with_loadout(
+        &mut vfs,
+        "C1M1",
+        320,
+        200,
+        None,
+        apache_profile(),
+    );
+    // The ownship visual loads through the generic assembly path, not the
+    // 24-part COMA table.
+    let model = session
+        .player_model
+        .as_ref()
+        .expect("apache player model loaded");
+    match &model.kind {
+        crate::mission_objects::PlayerModelKind::Assembly { parts, plot_verb } => {
+            assert_eq!(plot_verb, "helo", "APACHE.AI uses the generic helo verb");
+            assert!(!parts.is_empty());
+        }
+        crate::mission_objects::PlayerModelKind::Coma(_) => {
+            panic!("apache must not load through the COMA layout")
+        }
+    }
+    // The sim-side spawn registered the player type from APACHE.AI's own
+    // collision model rather than falling back to the 0xb3 flag mask.
+    let player_id = session.sim.player.expect("player spawned");
+    let player = session.sim.objects.get(player_id).expect("player live");
+    assert_eq!(player.flags & 0x80, 0x80, "good-team bit present: real type registration");
+    assert!(player.alive);
+    // The airframe flies: thirty ticks of spool-up and idle physics run
+    // without departure, and the external ownship assembly articulates.
+    for _ in 0..30 {
+        session.advance(&empty_input());
+    }
+    let player = session.sim.objects.get(player_id).expect("player still live");
+    assert!(player.alive);
+    assert_ne!(
+        player.dynamics.rotor_rail, 0,
+        "rotor spool rail driven off zero by the auto-start"
+    );
+    // Fixed-gear airframe: the gear channel never leaves its initial
+    // deployed state - the actuator toggle is inert without retractable
+    // gear, so the lane sits exactly where spawn put it.
+    assert_eq!(
+        player.dynamics.gear_channel,
+        5 << 28,
+        "fixed gear lane never drives off the deployed endpoint"
+    );
+}
+
+#[test]
+fn attack_roster_profiles_spawn_assembly_ownships_and_fly() {
+    // Every helicopters.cfg airframe end to end: the .AI record parses,
+    // the parts load through the generic assembly path, the player
+    // registers good-team, and thirty ticks of spool-up physics run
+    // without departure. The Werewolf row pins the coaxial `wolf` plot
+    // verb; everything else flies the generic `helo` layout.
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let config = cg_core::Config::parse(include_str!("../../../../helicopters.cfg"));
+    let roster: &[(&str, &str)] = &[
+        ("havoc", "helo"),
+        ("hind", "helo"),
+        ("tiger", "helo"),
+        ("rooivalk", "helo"),
+        ("scobra", "helo"),
+        ("werewolf", "wolf"),
+        ("gazelle", "helo"),
+        ("blackhawk", "helo"),
+        ("mi8", "helo"),
+    ];
+    for &(section, expected_verb) in roster {
+        let profile = cg_core::VehicleProfile::COMANCHE.apply_config(&config, section);
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized_with_loadout(
+                &mut vfs,
+                "C1M1",
+                320,
+                200,
+                None,
+                profile,
+            );
+        let model = session
+            .player_model
+            .as_ref()
+            .unwrap_or_else(|| panic!("{section} player model loaded"));
+        match &model.kind {
+            crate::mission_objects::PlayerModelKind::Assembly { parts, plot_verb } => {
+                assert_eq!(
+                    plot_verb, expected_verb,
+                    "{section} assembly plot verb"
+                );
+                assert!(!parts.is_empty(), "{section} assembly carries parts");
+            }
+            crate::mission_objects::PlayerModelKind::Coma(_) => {
+                panic!("{section} must not load through the COMA layout")
+            }
+        }
+        let player_id = session
+            .sim
+            .player
+            .unwrap_or_else(|| panic!("{section} player spawned"));
+        let player = session
+            .sim
+            .objects
+            .get(player_id)
+            .unwrap_or_else(|| panic!("{section} player live"));
+        assert_eq!(
+            player.flags & 0x80,
+            0x80,
+            "{section} spawns good-team despite enemy-authored .AI record"
+        );
+        for _ in 0..30 {
+            session.advance(&empty_input());
+        }
+        let player = session
+            .sim
+            .objects
+            .get(player_id)
+            .unwrap_or_else(|| panic!("{section} player still live"));
+        assert!(player.alive, "{section} survived thirty ticks");
+        assert_ne!(
+            player.dynamics.rotor_rail, 0,
+            "{section} rotor spool rail driven off zero"
+        );
+        assert_eq!(
+            player.dynamics.gear_channel,
+            5 << 28,
+            "{section} fixed gear never leaves the deployed endpoint"
+        );
+    }
+}
+
+#[test]
+fn comanche_variant_profiles_keep_the_coma_layout() {
+    // The Buff/Xtreme health variants are authored as full Comanche
+    // airframes: their .AI records carry the same 24-part articulated
+    // layout, so they render through the byte-exact COMA plot table and
+    // differ from stock only in hull.
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let config = cg_core::Config::parse(include_str!("../../../../helicopters.cfg"));
+    for section in ["buff", "xtrm"] {
+        let profile = cg_core::VehicleProfile::COMANCHE.apply_config(&config, section);
+        let (session, _palette) = crate::mission_setup::build_mission_session_sized_with_loadout(
+            &mut vfs,
+            "C1M1",
+            320,
+            200,
+            None,
+            profile,
+        );
+        let model = session
+            .player_model
+            .as_ref()
+            .unwrap_or_else(|| panic!("{section} player model loaded"));
+        assert!(
+            matches!(
+                model.kind,
+                crate::mission_objects::PlayerModelKind::Coma(_)
+            ),
+            "{section} keeps the COMA layout"
+        );
+    }
+}
+
+#[test]
+fn comanche_spawn_unchanged_next_to_apache() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (session, _palette) = crate::mission_setup::build_mission_session_sized_with_loadout(
+        &mut vfs,
+        "C1M1",
+        320,
+        200,
+        None,
+        cg_core::VehicleProfile::COMANCHE,
+    );
+    let model = session
+        .player_model
+        .as_ref()
+        .expect("comanche player model loaded");
+    assert!(
+        matches!(
+            model.kind,
+            crate::mission_objects::PlayerModelKind::Coma(_)
+        ),
+        "the oracle airframe keeps the COMA layout"
+    );
+}
+
 #[derive(Default)]
 struct SyntheticAssets {
     files: std::collections::HashMap<String, Vec<u8>>,

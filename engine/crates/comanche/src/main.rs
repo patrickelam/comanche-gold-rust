@@ -15,18 +15,20 @@
 
 use cg_asset::Vfs;
 
+mod aircraft_preview;
 mod asset_stack;
 mod audio;
 mod bar0;
 mod camera;
 mod cinematic;
 mod cli_config;
-mod cockpit_light;
+mod cockpit;
 mod config_store;
 mod debug_tools;
 mod draw2d;
 mod fontmgr;
 mod frontend_visuals;
+mod helicopters;
 mod hud;
 mod input;
 mod menu_app;
@@ -57,6 +59,14 @@ use cli_config::mission_resolution;
 use mission_session::run_mission_session;
 use replay_options::parse_replay_options;
 use replay_runner::run_replay;
+
+// Compatibility re-exports for the cockpit folder move: consumers keep
+// their historical `crate::cockpit_light`-style paths while the modules
+// live under `cockpit/`. New code should use `crate::cockpit::light` etc.
+pub(crate) use cockpit::{
+    apache as cockpit_apache, canvas as cockpit_canvas, custom as cockpit_custom,
+    light as cockpit_light, plan as cockpit_plan,
+};
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();

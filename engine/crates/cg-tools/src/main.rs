@@ -24,6 +24,7 @@ use cg_harness::rng_ledger_compare::compare_rng_ledgers_jsonl;
 use cg_harness::rng_stream::compare_rng_streams_jsonl;
 use input::{read_source, BytesSource};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -61,6 +62,8 @@ const USAGE: &str = "usage:
   cg-tools 3do inspect --pff <archive> <entry>
   cg-tools 3do export <file>
   cg-tools 3do export --pff <archive> <entry>
+  cg-tools 3do pilot-view <file> <output.png> [--eye x,y,z] [--faces a,b,c] [--all-edges] [--textured] [--width N] [--height N] [--fov-deg N]
+  cg-tools 3do pilot-view --pff <archive> <entry> <output.png> [--eye x,y,z] [--faces a,b,c] [--all-edges] [--textured] [--width N] [--height N] [--fov-deg N]
   cg-tools rec info <file>
   cg-tools rec events <file>
   cg-tools rec artifact-info <file>
@@ -79,6 +82,8 @@ const USAGE: &str = "usage:
   cg-tools fb contact-measure <capture.json> --region x0,x1,y0,y1 [--json OUT]
   cg-tools image ppm-to-png <in.ppm> <out.png>
   cg-tools image crop-png <in> <out> <x> <y> <w> <h> [scale]
+  cg-tools image composite-green-cutout <base> <overlay> <out> [--hole x,y,w,h]...
+  cg-tools image hstack <out> <input>...
   cg-tools scenario compare --profile <state|audio|objects|render> <left> <right>
   cg-tools capture compress <capture-dir> <output-dir>
   cg-tools capture compare-rust <capture-dir> <rust-semantic.jsonl> <crosswalk.json> [--json OUT] [--max-ticks N]";
@@ -136,6 +141,12 @@ fn run(args: &[String]) -> Result<(), CliError> {
     if argv.len() >= 2 && argv[0] == "image" && argv[1] == "crop-png" {
         return emit(fb::crop_png_command(&argv[2..]));
     }
+    if argv.len() >= 2 && argv[0] == "image" && argv[1] == "composite-green-cutout" {
+        return emit(fb::composite_green_cutout_command(&argv[2..]));
+    }
+    if argv.len() >= 2 && argv[0] == "image" && argv[1] == "hstack" {
+        return emit(fb::hstack_command(&argv[2..]));
+    }
     if argv.len() >= 2 && argv[0] == "scenario" && argv[1] == "compare" {
         return emit(scenario::scenario_compare_command(&argv[2..]));
     }
@@ -144,6 +155,9 @@ fn run(args: &[String]) -> Result<(), CliError> {
     }
     if argv.len() >= 4 && argv[0] == "capture" && argv[1] == "compare-rust" {
         return capture_compare_rust_command(&argv[2..]);
+    }
+    if argv.len() >= 3 && argv[0] == "3do" && argv[1] == "pilot-view" {
+        return emit_cli(three_do_pilot_view_command(&argv[2..]));
     }
     match argv.as_slice() {
         ["--help"] | ["-h"] => {
@@ -291,6 +305,141 @@ fn run(args: &[String]) -> Result<(), CliError> {
         ["image", "ppm-to-png", input, output] => emit(fb::ppm_to_png_command(input, output)),
         _ => Err(CliError::Usage),
     }
+}
+
+fn parse_pilot_eye(value: &str) -> Result<[f32; 3], CliError> {
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.len() != 3 {
+        return Err(CliError::runtime(format!(
+            "--eye must be x,y,z in model-space feet: {value}"
+        )));
+    }
+    let mut eye = [0.0f32; 3];
+    for (slot, part) in eye.iter_mut().zip(parts) {
+        *slot = part
+            .parse::<f32>()
+            .map_err(|_| CliError::runtime(format!("invalid --eye coordinate: {part}")))?;
+    }
+    Ok(eye)
+}
+
+fn parse_face_filter(value: &str) -> Result<BTreeSet<usize>, CliError> {
+    let mut faces = BTreeSet::new();
+    for part in value.split(',') {
+        faces.insert(
+            part.parse::<usize>()
+                .map_err(|_| CliError::runtime(format!("invalid --faces index: {part}")))?,
+        );
+    }
+    Ok(faces)
+}
+
+fn three_do_pilot_view_command(args: &[&str]) -> Result<String, CliError> {
+    let (data, output, option_start, pff_archive) = if args.first() == Some(&"--pff") {
+        if args.len() < 4 {
+            return Err(CliError::runtime(
+                "usage: cg-tools 3do pilot-view --pff <archive> <entry> <output.png> [--eye x,y,z] [--faces a,b,c] [--width N] [--height N] [--fov-deg N]".to_string(),
+            ));
+        }
+        (
+            read_source(BytesSource::PffEntry {
+                archive: args[1],
+                entry: args[2],
+            })?,
+            args[3],
+            4,
+            Some(args[1]),
+        )
+    } else {
+        if args.len() < 2 {
+            return Err(CliError::runtime(
+                "usage: cg-tools 3do pilot-view <file> <output.png> [--eye x,y,z] [--faces a,b,c] [--width N] [--height N] [--fov-deg N]".to_string(),
+            ));
+        }
+        (
+            read_source(BytesSource::File(args[0]))?,
+            args[1],
+            2,
+            None,
+        )
+    };
+    let mut options = three_do::PilotViewOptions::default();
+    let mut textured = false;
+    let mut index = option_start;
+    while index < args.len() {
+        if args[index] == "--all-edges" {
+            options.all_edges = true;
+            index += 1;
+            continue;
+        }
+        if args[index] == "--textured" {
+            textured = true;
+            index += 1;
+            continue;
+        }
+        let value = args.get(index + 1).ok_or_else(|| {
+            CliError::runtime(format!("missing value for {}", args[index]))
+        })?;
+        match args[index] {
+            "--eye" => options.eye = parse_pilot_eye(value)?,
+            "--faces" => options.faces = Some(parse_face_filter(value)?),
+            "--width" => {
+                options.width = value
+                    .parse::<usize>()
+                    .map_err(|_| CliError::runtime(format!("invalid --width: {value}")))?
+            }
+            "--height" => {
+                options.height = value
+                    .parse::<usize>()
+                    .map_err(|_| CliError::runtime(format!("invalid --height: {value}")))?
+            }
+            "--fov-deg" => {
+                options.horizontal_fov_degrees = value
+                    .parse::<f32>()
+                    .map_err(|_| CliError::runtime(format!("invalid --fov-deg: {value}")))?
+            }
+            unknown => return Err(CliError::runtime(format!("unknown pilot-view option: {unknown}"))),
+        }
+        index += 2;
+    }
+    if textured {
+        let archive_path = pff_archive.ok_or_else(|| {
+            CliError::runtime("--textured currently requires the --pff input form".to_string())
+        })?;
+        let mut archive = pff::open_pff(archive_path).map_err(CliError::runtime)?;
+        let rendered = three_do::render_pilot_textured_view(&data, &options, |texture| {
+            archive.extract(texture).ok().flatten()
+        })
+        .map_err(CliError::runtime)?;
+        fs::write(output, &rendered.png)
+            .map_err(|e| CliError::runtime(format!("{output}: {e}")))?;
+        return Ok(serde_json::json!({
+            "output": output,
+            "width": rendered.width,
+            "height": rendered.height,
+            "eye": options.eye,
+            "horizontal_fov_degrees": options.horizontal_fov_degrees,
+            "textured": true,
+            "triangles_included": rendered.triangles_included,
+            "textures_resolved": rendered.textures_resolved,
+            "textures_missing": rendered.textures_missing,
+        })
+        .to_string());
+    }
+    let rendered = three_do::pilot_view_png(&data, &options).map_err(CliError::runtime)?;
+    fs::write(output, &rendered.png)
+        .map_err(|e| CliError::runtime(format!("{output}: {e}")))?;
+    Ok(serde_json::json!({
+        "output": output,
+        "width": rendered.width,
+        "height": rendered.height,
+        "eye": options.eye,
+        "horizontal_fov_degrees": options.horizontal_fov_degrees,
+        "all_edges": options.all_edges,
+        "triangles_included": rendered.triangles_included,
+        "edges_drawn": rendered.edges_drawn,
+    })
+    .to_string())
 }
 
 fn read_rec_artifact(path: &str) -> Result<(RecArtifact, &'static str), CliError> {

@@ -90,7 +90,7 @@ fn configure_valid_tads_target(session: &mut MissionSession) {
     let player_upper = session
         .player_model
         .as_ref()
-        .and_then(|player_model| player_model.parts.first())
+        .and_then(|player_model| player_model.body_model())
         .map(|part| type_collision_profile(part).upper_extent)
         .unwrap_or(0);
     let los_clear = |session: &MissionSession, target_id, target: &cg_core::Object| {

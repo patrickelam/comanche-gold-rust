@@ -68,6 +68,15 @@ impl Config {
     pub fn get_or<'a>(&'a self, section: &str, key: &str, default: &'a str) -> &'a str {
         self.get(section, key).unwrap_or(default)
     }
+
+    /// Every section name present in the document, sorted for deterministic
+    /// enumeration. Section order is not preserved by the parse table, so
+    /// callers that need a stable ordering (menus, registries) get it here.
+    pub fn section_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.values.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
 }
 
 /// Apply `section/key = value` edits to config text while preserving all

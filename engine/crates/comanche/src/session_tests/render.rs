@@ -1665,11 +1665,12 @@ fn cmah_bl2_hicolor_texture_ingests_as_shade_rows() {
 fn player_flat_store_gray_inherits_c1m4_night_adaptation() {
     let Some(mut vfs) = regression_asset_vfs() else { return };
     let (session, palette) = build_mission_session_sized(&mut vfs, "C1M4", 32, 20);
-    let model = &session
+    let model = session
         .player_model
         .as_ref()
         .expect("player model")
-        .parts[18];
+        .coma_part(18)
+        .expect("stock session keeps the 24-part COMA table");
     assert!(model.name.eq_ignore_ascii_case("CMBH_FAM"));
     let face = model
         .faces

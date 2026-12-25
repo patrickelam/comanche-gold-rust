@@ -165,6 +165,9 @@ pub(crate) struct MissionConfig {
     /// Lobby player-slot count frozen at construction; zero in
     /// single-player sessions.
     pub(crate) player_slot_count: usize,
+    /// Player aircraft behavioral profile frozen at construction. Mirrors
+    /// the sim's construction input for host-side prediction.
+    pub(crate) vehicle: cg_core::VehicleProfile,
 }
 
 impl MissionConfig {
@@ -185,6 +188,7 @@ impl MissionConfig {
             enhanced_rockets: sim.enhanced_rockets,
             weapon_capacity: sim.weapon_capacity,
             player_slot_count: sim.player_slots.len(),
+            vehicle: sim.player_vehicle,
         }
     }
 }

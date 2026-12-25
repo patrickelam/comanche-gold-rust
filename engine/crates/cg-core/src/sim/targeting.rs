@@ -372,15 +372,29 @@ impl Sim {
         else {
             return;
         };
+        // Equipment effects on the signature inputs. Aircraft without an
+        // internal bay carry ordnance externally, so the stores rail is
+        // permanently fully exposed; aircraft incapable of EFAMS never
+        // carry the external rails regardless of the loadout boundary.
+        let effective_stores_rail = if self.player_vehicle.internal_bay {
+            self.stores_rail
+        } else {
+            super::ordnance::BAY_RAIL_LIMIT
+        };
+        let effective_efams = self.efams && self.player_vehicle.efams_capable;
         let radius = case_d_detection_radius(
             object_radius,
             height_above_terrain,
-            self.stores_rail,
+            effective_stores_rail,
             gear_rail,
-            self.efams,
+            effective_efams,
             self.cannon_signature_timer != 0,
             self.signature_suppression_countdown != 0,
         );
+        // Per-aircraft stealth scaling: fixed-point multiply, exact identity
+        // for the Comanche's 1.0. Other airframes are louder; nothing in the
+        // oracle is stealthier than the Comanche baseline geometry.
+        let radius = ((radius as u64 * self.player_vehicle.detection_scale as u32 as u64) >> 16) as u32;
         if let Some(state) = self.destruction.get_mut(&key) {
             state.detection_radius = radius;
         }
@@ -1429,11 +1443,20 @@ impl Sim {
                 self.tm_memory_scan_pending = true;
             }
         } else {
+            // Airframe weapon restrictions bind at selection time too: a
+            // disabled class cannot be directly selected, and cycling
+            // skips past it. The stock Comanche mask is zero, which keeps
+            // every input byte-identical to the unfiltered oracle cycle.
+            let disabled = self.player_vehicle.disabled_weapons;
             if let Some(slot) = inputs.weapon_select {
-                self.selected_weapon = slot;
+                if !slot.disabled_by(disabled) {
+                    self.selected_weapon = slot;
+                }
             }
             if inputs.weapon_cycle != 0 {
-                self.selected_weapon = self.selected_weapon.cycle(inputs.weapon_cycle);
+                self.selected_weapon = self
+                    .selected_weapon
+                    .cycle_skipping_disabled(inputs.weapon_cycle, disabled);
             }
         }
         // TM mode key logic (targeting-spec §6/§7). These are persistent

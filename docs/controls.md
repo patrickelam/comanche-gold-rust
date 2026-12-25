@@ -227,7 +227,7 @@ While the wingman-order modal is open, digits 1 through 8 select orders instead 
 
 ## Gamepad
 
-Gamepad buttons are ordinary tokens on the action lines — see [Configuration file](#configuration-file). The `[gamepad]` section carries what is genuinely device-specific: axis assignments, tuning, and device selection. Keyboard input wins a flight axis whenever it is nonzero.
+Gamepad buttons are ordinary tokens on the action lines — see [Configuration file](#configuration-file). The `[gamepad]` section carries what is genuinely device-specific: axis assignments, tuning, and device selection. Keyboard input wins a flight axis whenever it is nonzero. For joysticks and HOTAS controllers see [joystick-setup.md](joystick-setup.md).
 
 **Nothing is bound by default.** No gamepad token exists anywhere unless you write it, so no button or axis ever acts through a compiled-in default. The `[gamepad]` header in `engine/comanche.cfg.example` shows a suggested standard-gamepad layout as comments; copy what you want onto the action lines.
 

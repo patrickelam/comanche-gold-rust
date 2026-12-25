@@ -909,7 +909,7 @@ mod tests {
             rail_animating: 0,
             rail_reversing: 0,
             pending_hardpoint: 255,
-            hardpoint_parity: 0,
+            hardpoint_counter: 0,
             landing_cue_valid: 0,
             landing_cue_horizontal_distance: 0,
             landing_cue_effective_radius: 0,

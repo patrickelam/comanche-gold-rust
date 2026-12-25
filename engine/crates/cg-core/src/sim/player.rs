@@ -67,7 +67,9 @@ pub struct PlayerSlotState {
     pub rail_animating: bool,
     pub rail_reversing: bool,
     pub pending_hardpoint: Option<WeaponSlot>,
-    pub hardpoint_parity: bool,
+    /// Per-slot hardpoint alternation counter - the mod-N generalization
+    /// of the oracle parity bit, cycled by the airframe's hardpoint count.
+    pub hardpoint_counter: u32,
 }
 
 /// One oracle STARTPOS/EDIT registration resolved into a full player
@@ -117,7 +119,7 @@ impl Sim {
             rail_animating: self.rail_animating,
             rail_reversing: self.rail_reversing,
             pending_hardpoint: self.pending_hardpoint,
-            hardpoint_parity: self.hardpoint_parity,
+            hardpoint_counter: self.hardpoint_counter,
         }
     }
 
@@ -150,7 +152,7 @@ impl Sim {
         self.rail_animating = lane.rail_animating;
         self.rail_reversing = lane.rail_reversing;
         self.pending_hardpoint = lane.pending_hardpoint;
-        self.hardpoint_parity = lane.hardpoint_parity;
+        self.hardpoint_counter = lane.hardpoint_counter;
     }
 
     /// Initialize the multiplayer player lanes. `objects` are the spawned
@@ -234,7 +236,14 @@ impl Sim {
         lane.weapons.rockets = runtime[0];
         lane.weapons.stingers = runtime[1];
         lane.weapons.hellfires = runtime[2];
-        lane.efams = stores.show_efams;
+        // Airframe limits bind per-slot exactly like the single-player
+        // construction clamp: no EFAMS boundary for incapable airframes,
+        // and the profile's store caps clamp every expendable lane.
+        lane.efams = stores.show_efams && self.player_vehicle.efams_capable;
+        if let Some(caps) = self.player_vehicle.store_caps {
+            lane.weapons.apply_store_caps(&caps);
+            lane.weapon_capacity.apply_store_caps(&caps);
+        }
         lane.selected_weapon = lane.weapon_capacity.oracle_initial_selection();
         if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
             *spawn_lane = self.player_slots[slot].clone();

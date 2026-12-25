@@ -128,5 +128,8 @@ pub fn options_from_modifiers(
         advanced_cannon,
         preflight_stores: None,
         collisions_enabled: true,
+        // Aircraft selection does not exist yet: every player flies the
+        // Comanche profile, which reproduces oracle behavior bit-exactly.
+        vehicle: cg_core::VehicleProfile::COMANCHE,
     }
 }

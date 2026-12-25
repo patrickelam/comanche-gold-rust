@@ -10,8 +10,12 @@ use cg_mission::{AssemblyPart, Theater, TransformEntry};
 use cg_render::poly::{self, AttitudeEntry, Instance, PolyCamera};
 use cg_render::Frame;
 
-const WIDTH: usize = 320;
-const HEIGHT: usize = 200;
+/// Default preview frame. The browser downsamples the PNG into the
+/// inspector's CSS box, so rendering well above the display size is what
+/// keeps the model's rasterized edges smooth; 2x the original 320x200
+/// thumbnail is the ship default.
+pub const WIDTH: usize = 640;
+pub const HEIGHT: usize = 400;
 /// Oracle 16.16 one-foot object scale.
 const OBJ_SCALE: i64 = 0x15555;
 
@@ -172,16 +176,32 @@ fn evaluate_pose(
     Some(pose)
 }
 
-/// Render the unit's high-detail plot assembly to a PNG. `camo` selects
-/// the theater (Green/Desert/Snow part fall-through); `palette` is the
-/// mission's color-map palette. Models that fail to load are skipped;
-/// returns `Err` only when nothing renderable exists.
+/// Render the unit's high-detail plot assembly to a PNG at the default
+/// resolution. `camo` selects the theater (Green/Desert/Snow part
+/// fall-through); `palette` is the mission's color-map palette. Models
+/// that fail to load are skipped; returns `Err` only when nothing
+/// renderable exists.
 pub fn render_unit_preview_png(
     ai_text: &str,
     camo: &str,
     assets: &mut dyn AssetSource,
     palette: &[[u8; 3]; 256],
     view: PreviewView,
+) -> Result<Vec<u8>, String> {
+    render_unit_preview_png_sized(ai_text, camo, assets, palette, view, WIDTH, HEIGHT)
+}
+
+/// Resolution-parameterized preview render. The rasterizer re-resolves
+/// every polygon edge at the requested size, so larger frames genuinely
+/// sharpen the model rather than upscaling a small one.
+pub fn render_unit_preview_png_sized(
+    ai_text: &str,
+    camo: &str,
+    assets: &mut dyn AssetSource,
+    palette: &[[u8; 3]; 256],
+    view: PreviewView,
+    width: usize,
+    height: usize,
 ) -> Result<Vec<u8>, String> {
     let theater = Theater::from_camo(camo).unwrap_or(Theater::Green);
     let object = cg_mission::ai::parse_ai(ai_text, theater)
@@ -264,17 +284,17 @@ pub fn render_unit_preview_png(
         z: 0,
         yaw: 0,
         object_lighting: None,
-        kx: 128 * WIDTH as i64,
-        ky: -256 * (2 * HEIGHT / 3) as i64,
-        center_x8: (WIDTH * 128) as i64,
-        center_y8: (HEIGHT * 128) as i64,
-        shear_pivot_y8: (HEIGHT * 128) as i64,
+        kx: 128 * width as i64,
+        ky: -256 * (2 * height / 3) as i64,
+        center_x8: (width * 128) as i64,
+        center_y8: (height * 128) as i64,
+        shear_pivot_y8: (height * 128) as i64,
         depth_scale: cg_render::voxel::DEFAULT_OBJECT_DEPTH_SCALE,
         pitch_roll_cos: 1 << 30,
         roll_shear_a: 0,
         roll_shear_b: 0,
     };
-    let mut frame = Frame::new(WIDTH, HEIGHT);
+    let mut frame = Frame::new(width, height);
     for depth in frame.depth.iter_mut() {
         *depth = u32::MAX;
     }
@@ -315,10 +335,10 @@ pub fn render_unit_preview_png(
         );
     }
 
-    let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+    let mut rgb = Vec::with_capacity(width * height * 3);
     for &palette_index in &frame.pixels {
         let rgb_entry = palette[palette_index as usize];
         rgb.extend_from_slice(&rgb_entry);
     }
-    Ok(crate::terrain_map::encode_png_rgb(WIDTH, HEIGHT, &rgb))
+    Ok(crate::terrain_map::encode_png_rgb(width, height, &rgb))
 }

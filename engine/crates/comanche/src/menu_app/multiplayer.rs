@@ -620,6 +620,16 @@ impl GameApp {
             .iter()
             .find(|entry| entry.slot == slot)
             .and_then(|entry| entry.loadout);
+        let allow_aircraft = join
+            .client
+            .as_ref()
+            .map(|client| client.accept.allow_aircraft_selection)
+            .unwrap_or(false);
+        let own_aircraft = join
+            .roster
+            .iter()
+            .find(|entry| entry.slot == slot)
+            .and_then(|entry| entry.aircraft.clone());
         self.enter_preflight_for_token(&stem, None);
         if let (Some(preflight), Some(stores)) = (self.preflight.as_mut(), own_loadout) {
             preflight.loadout.apply_stores(stores);
@@ -632,10 +642,33 @@ impl GameApp {
             return;
         }
         self.preflight_mp_loadout = true;
-        // Multiplayer pins the Comanche until per-slot aircraft exist in
-        // the lobby START state: the aircraft page collapses out of the
-        // chain and the oracle briefing → map → loadout path is preserved.
-        if let Some(flow) = self.preflight_flow.as_mut() {
+        // Aircraft selection is a lobby permission. When allowed, the
+        // preflight walk keeps its aircraft page - but the rows come from
+        // the embedded shared roster, not the local helicopters.cfg, so
+        // every peer picks from exactly the ids the server resolves. The
+        // working selection initializes from the server-mirrored roster
+        // entry rather than the local single-player selection.
+        if allow_aircraft {
+            self.helicopters = crate::helicopters::embedded_multiplayer_registry();
+            if let Some(flow) = self.preflight_flow.as_mut() {
+                flow.aircraft_rows = self
+                    .helicopters
+                    .iter()
+                    .map(|row| row.display_name.clone())
+                    .collect();
+                let selection = own_aircraft
+                    .unwrap_or_else(|| crate::helicopters::COMANCHE_ID.to_string());
+                self.helicopter_selection = selection.clone();
+                flow.aircraft_index = self
+                    .helicopters
+                    .iter()
+                    .position(|row| row.id.eq_ignore_ascii_case(&selection))
+                    .unwrap_or(0);
+                flow.aircraft_enabled = true;
+                flow.aircraft_preview = None;
+                flow.loadout_band = None;
+            }
+        } else if let Some(flow) = self.preflight_flow.as_mut() {
             flow.aircraft_enabled = false;
         }
         join.status = "Select loadout - completion returns to the lobby".to_string();
@@ -657,6 +690,44 @@ impl GameApp {
                     },
                     (None, _) => join.status = "Loadout data unavailable".to_string(),
                     (_, None) => join.status = "Lobby connection lost".to_string(),
+                }
+                // Aircraft selection publishes independently of stores.
+                // The server normalizes the Comanche to an absent roster
+                // field, so the comparison does the same before deciding
+                // whether anything actually changed - a no-change walk
+                // through the editor must not reset every ready flag.
+                let selection = self.helicopter_selection.trim().to_ascii_lowercase();
+                let normalized = if selection == crate::helicopters::COMANCHE_ID {
+                    None
+                } else {
+                    Some(selection.clone())
+                };
+                let mirrored = join
+                    .client
+                    .as_ref()
+                    .and_then(|client| {
+                        join.roster
+                            .iter()
+                            .find(|entry| entry.slot == client.slot())
+                            .and_then(|entry| entry.aircraft.clone())
+                    })
+                    .map(|id| id.to_ascii_lowercase());
+                if join
+                    .client
+                    .as_ref()
+                    .map(|client| client.accept.allow_aircraft_selection)
+                    .unwrap_or(false)
+                    && normalized != mirrored
+                {
+                    if let Some(client) = join.client.as_mut() {
+                        match client.send_aircraft(&selection) {
+                            Ok(()) => {
+                                join.status = "Aircraft published - ready flags reset".to_string();
+                                join.ready = false;
+                            }
+                            Err(error) => join.status = error,
+                        }
+                    }
                 }
             }
         }
@@ -815,7 +886,25 @@ impl GameApp {
             })?;
         let net = crate::net_client::NetSession::new(client, &start);
         let (width, height) = mission_resolution(None);
-        let (mut session, palette) = crate::mission_setup::build_mission_session_multiplayer(
+        // START-locked per-lane aircraft in sim-lane order. The lobby
+        // permission gates application: a lobby without aircraft selection
+        // never carries roster aircraft, but default-deny keeps a forged
+        // or migrated roster from applying airframes the lobby forbade.
+        let lane_aircraft: Vec<Option<String>> = if start.allow_aircraft_selection {
+            net.slot_lanes
+                .iter()
+                .map(|slot| {
+                    start
+                        .roster
+                        .iter()
+                        .find(|entry| entry.slot == *slot)
+                        .and_then(|entry| entry.aircraft.clone())
+                })
+                .collect()
+        } else {
+            vec![None; net.slot_lanes.len()]
+        };
+        let (mut session, palette) = crate::mission_setup::build_mission_session_multiplayer_with_aircraft(
             &mut self.assets,
             &stem,
             width,
@@ -824,6 +913,7 @@ impl GameApp {
             net.player_count() as u32,
             net.local_lane,
             &net.modifiers,
+            &lane_aircraft,
         );
         // START roster loadouts are lane-local sim state. Apply them after
         // lane initialization but before the first multiplayer quantum; the

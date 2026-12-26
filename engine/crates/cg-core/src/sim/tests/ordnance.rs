@@ -1830,7 +1830,7 @@ fn cannon_lead_fixture(
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     let player = sim.player.unwrap();
-    sim.advanced_cannon = advanced;
+    sim.enhanced_cannon = advanced;
     sim.selected_weapon = WeaponSlot::Cannon;
     sim.objects.get_mut(player).unwrap().vx = player_vx;
     let mut target = rocket(0, 0);
@@ -1861,7 +1861,7 @@ fn cannon_lead_fixture(
 }
 
 #[test]
-fn advanced_cannon_leads_crossing_target_motion() {
+fn enhanced_cannon_leads_crossing_target_motion() {
     let units_per_foot = 0x15555i64;
     let (stock_azimuth, _) = cannon_lead_fixture(false, units_per_foot / 2, 0, 0);
     let (lead_azimuth, _) = cannon_lead_fixture(true, units_per_foot / 2, 0, 0);
@@ -1872,7 +1872,7 @@ fn advanced_cannon_leads_crossing_target_motion() {
 }
 
 #[test]
-fn advanced_cannon_is_stock_for_stationary_targets() {
+fn enhanced_cannon_is_stock_for_stationary_targets() {
     assert_eq!(
         cannon_lead_fixture(true, 0, 0, 0),
         cannon_lead_fixture(false, 0, 0, 0),
@@ -1881,7 +1881,7 @@ fn advanced_cannon_is_stock_for_stationary_targets() {
 }
 
 #[test]
-fn advanced_cannon_leads_vertical_target_motion() {
+fn enhanced_cannon_leads_vertical_target_motion() {
     let units_per_foot = 0x15555i64;
     let (_, stock_elevation) = cannon_lead_fixture(false, 0, units_per_foot / 8, 0);
     let (_, lead_elevation) = cannon_lead_fixture(true, 0, units_per_foot / 8, 0);
@@ -1892,7 +1892,7 @@ fn advanced_cannon_leads_vertical_target_motion() {
 }
 
 #[test]
-fn advanced_cannon_accounts_for_inherited_launcher_velocity() {
+fn enhanced_cannon_accounts_for_inherited_launcher_velocity() {
     let units_per_foot = 0x15555i64;
     // Cannon construction adds (launcher velocity >> 1) to every round.
     // A target lane equal to that inherited lane has zero relative
@@ -1913,7 +1913,7 @@ fn aim_height_fixture(selected: WeaponSlot, enhanced_cannon: bool, enhanced_rock
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     let player = sim.player.unwrap();
-    sim.advanced_cannon = enhanced_cannon;
+    sim.enhanced_cannon = enhanced_cannon;
     sim.enhanced_rockets = enhanced_rockets;
     sim.selected_weapon = selected;
     let mut target = rocket(0, 0);
@@ -1938,14 +1938,14 @@ fn aim_height_fixture(selected: WeaponSlot, enhanced_cannon: bool, enhanced_rock
 /// tests. `terrain` samples world units exactly like the flight services
 /// probe the BULL tick consumes.
 fn cannon_terrain_aim_fixture(
-    advanced_cannon: bool,
+    enhanced_cannon: bool,
     terrain: impl Fn(i32, i32) -> i32 + 'static,
 ) -> (i32, i32) {
     let units_per_foot = 0x15555i64;
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     let player = sim.player.unwrap();
-    sim.advanced_cannon = advanced_cannon;
+    sim.enhanced_cannon = enhanced_cannon;
     sim.selected_weapon = WeaponSlot::Cannon;
     let mut target = rocket(0, 0);
     target.behavior = Behavior::Vehicle;
@@ -1984,7 +1984,7 @@ fn ridge_terrain(ridge_feet: i64) -> impl Fn(i32, i32) -> i32 {
 }
 
 #[test]
-fn advanced_cannon_holds_centre_aim_while_the_arc_clears_terrain() {
+fn enhanced_cannon_holds_centre_aim_while_the_arc_clears_terrain() {
     let (stock_azimuth, stock_elevation) = cannon_terrain_aim_fixture(false, ridge_terrain(0));
     let (lead_azimuth, lead_elevation) = cannon_terrain_aim_fixture(true, ridge_terrain(0));
     assert_eq!(stock_azimuth, lead_azimuth);
@@ -1995,7 +1995,7 @@ fn advanced_cannon_holds_centre_aim_while_the_arc_clears_terrain() {
 }
 
 #[test]
-fn advanced_cannon_raises_aim_only_as_far_as_the_terrain_requires() {
+fn enhanced_cannon_raises_aim_only_as_far_as_the_terrain_requires() {
     let (_, clear_elevation) = cannon_terrain_aim_fixture(true, ridge_terrain(2));
     let (_, partial_elevation) = cannon_terrain_aim_fixture(true, ridge_terrain(4));
     let (_, blocked_elevation) = cannon_terrain_aim_fixture(true, ridge_terrain(20));
@@ -2010,7 +2010,7 @@ fn advanced_cannon_raises_aim_only_as_far_as_the_terrain_requires() {
 }
 
 #[test]
-fn advanced_cannon_without_terrain_services_keeps_the_stock_aim() {
+fn enhanced_cannon_without_terrain_services_keeps_the_stock_aim() {
     // aim_height_fixture installs no flight services: the BULL tick has no
     // terrain probe there and can never hit the ground, so the enhancement
     // must leave the oracle centre aim untouched.
@@ -2019,7 +2019,7 @@ fn advanced_cannon_without_terrain_services_keeps_the_stock_aim() {
     assert_eq!(stock_azimuth, lead_azimuth);
     assert_eq!(
         stock_elevation, lead_elevation,
-        "without a terrain probe the advanced cannon keeps the stock centre aim"
+        "without a terrain probe the enhanced cannon keeps the stock centre aim"
     );
 }
 
@@ -2036,7 +2036,7 @@ fn enhanced_rocket_pitch_channel_aims_a_quarter_height_high() {
 #[test]
 fn raised_aim_point_requires_the_matching_option_and_weapon() {
     // Mismatched pairs stay stock: enhanced rockets do not raise the
-    // cannon solution and advanced cannon does not raise the rocket
+    // cannon solution and enhanced cannon does not raise the rocket
     // channel - and unselected weapon classes never see the offset.
     let (_, stock_cannon_elevation, _) = aim_height_fixture(WeaponSlot::Cannon, false, false);
     let (_, rocket_only_cannon_elevation, _) = aim_height_fixture(WeaponSlot::Cannon, false, true);
@@ -2048,7 +2048,7 @@ fn raised_aim_point_requires_the_matching_option_and_weapon() {
     let (_, _, cannon_only_rocket_pitch) = aim_height_fixture(WeaponSlot::Rockets, true, false);
     assert_eq!(
         stock_rocket_pitch, cannon_only_rocket_pitch,
-        "advanced_cannon with Rockets selected must not raise the rocket pitch offset"
+        "enhanced_cannon with Rockets selected must not raise the rocket pitch offset"
     );
 }
 
@@ -2362,6 +2362,39 @@ fn door_gunner_azimuth_window_trains_off_center_and_pegs_at_edges() {
     // the continuity a plain linear clamp cannot represent.
     let rear = solve(-174 * units_per_foot, 985 * units_per_foot);
     assert_eq!(rear, -degrees(130), "rear-arc target pegs the aft edge");
+}
+
+#[test]
+fn off_center_window_rests_at_center_without_a_lock() {
+    // With no lock the oracle parks the desired lanes at zero - boresight.
+    // A door-gunner mount cannot physically train to boresight, so the
+    // rest lane is the azimuth window's center; the stock symmetric
+    // window keeps the oracle zero exactly.
+    let degrees = cg_mission::oracle_angle_degrees_signed;
+    let rest_for = |min: i32, max: i32| -> i32 {
+        let mut sim = Sim::new();
+        spawn_player(&mut sim);
+        sim.player_vehicle = crate::vehicle::VehicleProfile {
+            gun_azimuth_min: min,
+            gun_azimuth_max: max,
+            ..crate::vehicle::VehicleProfile::COMANCHE
+        };
+        let player = sim.player.unwrap();
+        sim.current_target = None;
+        sim.selected_weapon = WeaponSlot::Cannon;
+        sim.update_cannon_fire_control(true);
+        sim.objects.get(player).unwrap().dynamics.desired_gun_azimuth
+    };
+    assert_eq!(
+        rest_for(-degrees(130), -degrees(20)),
+        -degrees(75),
+        "door gunner rests at the -130..-20 window center"
+    );
+    assert_eq!(
+        rest_for(-degrees(60), degrees(60)),
+        0,
+        "stock symmetric window keeps the oracle boresight rest"
+    );
 }
 
 #[test]
@@ -3804,4 +3837,118 @@ fn rocket_emits_stationary_smoke_trail_segments_during_burn() {
         .iter()
         .filter(|object| object.behavior == Behavior::Effect)
         .all(|object| object.damage == 0 && object.blast_radius == 0));
+}
+
+#[test]
+fn fixed_cannon_rest_and_target_elevations_converge_to_configured_tilt() {
+    // Fixed-gun airframes never articulate the cannon: both servo commands
+    // clamp to boresight, with the profile's configured fixed tilt standing
+    // in for zero elevation so rounds leave on the tilted bore. The
+    // positional chase must converge the live elevation lane to the tilt
+    // exactly, target or no target - and a trainable airframe must ignore
+    // the same tilt value entirely.
+    let tilt = cg_mission::oracle_angle_degrees_signed(5);
+    let run = |trainable: bool| -> (i32, i32) {
+        let mut sim = Sim::new();
+        spawn_player(&mut sim);
+        sim.player_vehicle = crate::vehicle::VehicleProfile {
+            trainable_cannon: trainable,
+            cannon_fixed_tilt: tilt,
+            ..crate::vehicle::VehicleProfile::COMANCHE
+        };
+        for _ in 0..64 {
+            sim.step(&SimInputs::default());
+        }
+        let dynamics = &sim.objects.get(sim.player.unwrap()).unwrap().dynamics;
+        (dynamics.desired_gun_elevation, dynamics.gun_elevation)
+    };
+    let (fixed_desired, fixed_live) = run(false);
+    assert_eq!(
+        fixed_desired, tilt,
+        "fixed gun commands the tilted bore even at rest"
+    );
+    assert_eq!(
+        fixed_live, tilt,
+        "the positional chase converges the fixed gun onto the tilt"
+    );
+    let (trainable_desired, trainable_live) = run(true);
+    assert_eq!(
+        trainable_desired, 0,
+        "trainable cannon rests at boresight regardless of the tilt key"
+    );
+    assert_eq!(trainable_live, 0);
+}
+
+#[test]
+fn fixed_cannon_arc_steers_bore_within_configured_degrees() {
+    // A nonzero fixed arc lets fire control steer the mostly-fixed bore:
+    // the gun articulates toward a locked off-boresight target but never
+    // beyond the arc in azimuth, and rest positions stay exactly on the
+    // tilted bore when nothing is locked.
+    let tilt = cg_mission::oracle_angle_degrees_signed(5).wrapping_neg();
+    let arc = cg_mission::oracle_angle_degrees_signed(3);
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        trainable_cannon: false,
+        cannon_fixed_tilt: tilt,
+        cannon_fixed_arc: arc,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    sim.stores_rail = 0x4000_0000;
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = 400 * 87_381;
+    target.z = 800 * 87_381;
+    target.alt = 0;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+    sim.step(&SimInputs {
+        weapon_select: Some(WeaponSlot::Rockets),
+        ..SimInputs::default()
+    });
+    for _ in 0..64 {
+        sim.step(&SimInputs::default());
+    }
+    let dynamics = &sim.objects.get(sim.player.unwrap()).unwrap().dynamics;
+    assert_ne!(
+        dynamics.gun_azimuth, 0,
+        "the flexible mount articulates toward the lateral target"
+    );
+    assert!(
+        dynamics.gun_azimuth.abs() <= arc,
+        "azimuth stays inside the arc: {} vs {}",
+        dynamics.gun_azimuth,
+        arc
+    );
+    assert!(
+        (dynamics.gun_elevation - tilt).abs() <= arc,
+        "elevation stays within the arc of the tilted bore: {} vs tilt {} arc {}",
+        dynamics.gun_elevation,
+        tilt,
+        arc
+    );
+
+    // Nothing locked: the bore settles back to the tilt exactly, with no
+    // residual articulation from the arc.
+    sim.current_target = None;
+    for _ in 0..128 {
+        sim.step(&SimInputs::default());
+    }
+    let dynamics = &sim.objects.get(sim.player.unwrap()).unwrap().dynamics;
+    // The oracle halving chase parks at most one angle unit shy of the
+    // command lane (diff 1 halves to 0), so rest equality tolerates that
+    // single unit - a six-millionth of a degree.
+    assert!(
+        (dynamics.gun_elevation - tilt).abs() <= 1,
+        "rest is the tilted bore within the servo park unit: {} vs {}",
+        dynamics.gun_elevation,
+        tilt
+    );
+    assert!(
+        dynamics.gun_azimuth.abs() <= 1,
+        "rest azimuth is boresight within the servo park unit"
+    );
 }

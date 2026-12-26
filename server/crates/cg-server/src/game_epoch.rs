@@ -817,8 +817,13 @@ fn run(
     critical_control_drops: Arc<AtomicU64>,
     shared_tick: Arc<AtomicU64>,
 ) {
+    let mut options = config.options.clone();
+    // Per-lane airframes fixed at START: the spawn resolves hull/collision/
+    // model facts from this vector, and the lane install below binds the
+    // same profiles into each slot's per-tick behavior lanes.
+    options.slot_vehicles = config.lane_vehicles.clone();
     let result = build_epoch_vfs(&config).and_then(|(mut vfs, stem)| {
-        build_mission(&mut vfs, &stem, &config.options)
+        build_mission(&mut vfs, &stem, &options)
             .map_err(|error| format!("{stem}: {error}"))
     });
     let mut build = match result {
@@ -828,6 +833,12 @@ fn run(
             return;
         }
     };
+    // Vehicle lanes install before loadouts: the loadout clamp reads the
+    // lane's airframe (EFAMS capability, store caps), so the airframe must
+    // already be bound when stores are applied.
+    for (lane, vehicle) in config.lane_vehicles.iter().enumerate() {
+        build.sim.set_player_slot_vehicle(lane, *vehicle);
+    }
     for (lane, loadout) in config.lane_loadouts.iter().enumerate() {
         if let Some(stores) = loadout {
             build.sim.set_player_slot_loadout(lane, *stores, config.ammo_multiplier);

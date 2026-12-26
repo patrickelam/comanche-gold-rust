@@ -357,19 +357,22 @@ const SEAT_ATTACHMENT_SCALE: i32 = 87_381;
 
 /// Byte-exact cockpit seat displacement `(x,z,alt)` for the player
 /// object, mirroring helper 00425744 + its caller's add into the camera
-/// position globals.
-fn seat_attachment_displacement(object: &ObjectSnapshot) -> (i64, i64, i64) {
+/// position globals. `lateral` is the host extension for side-by-side
+/// airframes: it shifts the seat attachment's x component before the
+/// attitude transform, so zero reproduces the oracle displacement exactly.
+fn seat_attachment_displacement(object: &ObjectSnapshot, lateral: i32) -> (i64, i64, i64) {
     let entries = [cg_mission::TransformEntry {
         pitch: object.pitch,
         roll: object.roll,
         yaw: object.yaw,
     }];
-    let (disp_x, disp_z, disp_y) = cg_mission::attachment_displacement(
-        COMA_SEAT_ATTACHMENT,
-        SEAT_ATTACHMENT_SCALE,
-        &entries,
-        1,
-    );
+    let attachment = [
+        COMA_SEAT_ATTACHMENT[0] + lateral,
+        COMA_SEAT_ATTACHMENT[1],
+        COMA_SEAT_ATTACHMENT[2],
+    ];
+    let (disp_x, disp_z, disp_y) =
+        cg_mission::attachment_displacement(attachment, SEAT_ATTACHMENT_SCALE, &entries, 1);
     (disp_x as i64, disp_z as i64, disp_y as i64)
 }
 
@@ -654,6 +657,14 @@ pub struct CameraSystem {
     /// bit `Y.4` (`DAT_00412644 & 0x10`). It controls the per-frame object
     /// exclusion channel before mode dispatch.
     pub see_blades_from_inside: bool,
+
+    /// Pilot seat lateral displacement in model-attachment units, added to
+    /// the seat attachment's x component before the attitude transform.
+    /// Zero reproduces the oracle centerline seat exactly; side-by-side
+    /// airframes carry the pilot-in-command offset from their vehicle
+    /// profile. Host extension with no oracle analogue - the oracle only
+    /// ever flew the centerline Comanche.
+    seat_lateral_offset: i32,
 }
 
 impl Default for CameraSystem {
@@ -692,7 +703,16 @@ impl CameraSystem {
             drop_anchor: None,
             teammate: None,
             see_blades_from_inside: false,
+            seat_lateral_offset: 0,
         }
+    }
+
+    /// Install the pilot seat lateral displacement for this session's
+    /// aircraft, in model-attachment units (positive = right seat). Called
+    /// once at session construction from the vehicle profile; zero is the
+    /// oracle centerline behavior.
+    pub fn set_seat_lateral_offset(&mut self, offset: i32) {
+        self.seat_lateral_offset = offset;
     }
 
     pub fn mode(&self) -> u8 {
@@ -1059,7 +1079,7 @@ impl CameraSystem {
                 | MODE_TEAM_MATE
                 | MODE_VR_TRACKING
         ) {
-            let (dx, dz, dy) = seat_attachment_displacement(seat_obj);
+            let (dx, dz, dy) = seat_attachment_displacement(seat_obj, self.seat_lateral_offset);
             pose.x = cg_core::object::object_position_add(pose.x, dx);
             pose.z = cg_core::object::object_position_add(pose.z, dz);
             pose.alt = cg_core::object::object_position_add(pose.alt, dy);
@@ -1810,6 +1830,28 @@ mod tests {
     }
 
     #[test]
+    fn lateral_seat_offset_shifts_the_cockpit_eye_horizontally() {
+        let mut cam = CameraSystem::new();
+        cam.select_mode(MODE_FORWARD_COCKPIT);
+        cam.set_seat_lateral_offset(175_000);
+        let ownship = obj();
+        let offset_pose = cam.compute_pose(&ownship, None, None, flat);
+        let mut centerline = CameraSystem::new();
+        centerline.select_mode(MODE_FORWARD_COCKPIT);
+        let center_pose = centerline.compute_pose(&ownship, None, None, flat);
+        // Flat attitude: the offset is purely horizontal - the eye altitude
+        // is unchanged, while the horizontal position moves off centerline.
+        assert_eq!(offset_pose.alt, center_pose.alt);
+        let horizontal_shift = (offset_pose.x - center_pose.x).abs() + (offset_pose.z - center_pose.z).abs();
+        assert!(horizontal_shift > 0, "right-seat offset moves the eye off the centerline");
+        // Zero offset is byte-identical to the oracle centerline behavior.
+        let (x0, z0, y0) = seat_attachment_displacement(&ownship, 0);
+        let (x1, z1, y1) = seat_attachment_displacement(&ownship, 175_000);
+        assert!((x0, z0) != (x1, z1));
+        assert_eq!(y0, y1);
+    }
+
+    #[test]
     fn missile_reciprocity_rule_is_exact() {
         assert!(reciprocal_link_valid(7, 1, 3, 3));
         assert!(!reciprocal_link_valid(-1, 1, 3, 3));
@@ -1836,7 +1878,7 @@ mod tests {
         // seat attachment displacement - no +0x94 term.
         cam.select_mode(MODE_FORWARD_COCKPIT);
         let pose = cam.compute_pose(&ownship, None, None, flat);
-        let (_, _, seat_disp_alt) = seat_attachment_displacement(&ownship);
+        let (_, _, seat_disp_alt) = seat_attachment_displacement(&ownship, 0);
         assert_eq!(pose.alt, ownship.alt + seat_disp_alt);
         cam.select_mode(MODE_FULL_SCREEN);
         let pose = cam.compute_pose(&ownship, None, None, flat);
@@ -1863,7 +1905,7 @@ mod tests {
         // transform, and the seat displacement is computed from the mate's
         // attitude as well.
         assert_eq!(pose.yaw, mate.yaw);
-        let (dx, dz, dy) = seat_attachment_displacement(&mate);
+        let (dx, dz, dy) = seat_attachment_displacement(&mate, 0);
         assert_eq!(pose.x, mate.x + dx);
         assert_eq!(pose.z, mate.z + dz);
         assert_eq!(pose.alt, mate.alt + dy);

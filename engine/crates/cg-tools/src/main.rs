@@ -79,6 +79,8 @@ const USAGE: &str = "usage:
   cg-tools replay compare-rng-ledger <oracle-draws.jsonl> <rust-events.jsonl> [--max-tick N] [--min-tick N]
   cg-tools fb compare <left-capture> <right-capture> [--frame N] [--json OUT]
   cg-tools fb capture-to-png <capture.json> <out.png>
+  cg-tools fb palette-probe <capture.json> <r,g,b>... [--count N]
+  cg-tools fb palette-histogram <capture.json> --region x0,x1,y0,y1 [--count N]
   cg-tools fb contact-measure <capture.json> --region x0,x1,y0,y1 [--json OUT]
   cg-tools image ppm-to-png <in.ppm> <out.png>
   cg-tools image crop-png <in> <out> <x> <y> <w> <h> [scale]
@@ -138,6 +140,12 @@ fn run(args: &[String]) -> Result<(), CliError> {
     if argv.len() >= 2 && argv[0] == "fb" && argv[1] == "contact-measure" {
         return emit(fb::contact_measure_command(&argv[2..]));
     }
+    if argv.len() >= 2 && argv[0] == "fb" && argv[1] == "palette-probe" {
+        return emit(fb::palette_probe_command(&argv[2..]));
+    }
+    if argv.len() >= 2 && argv[0] == "fb" && argv[1] == "palette-histogram" {
+        return emit(fb::palette_histogram_command(&argv[2..]));
+    }
     if argv.len() >= 2 && argv[0] == "image" && argv[1] == "crop-png" {
         return emit(fb::crop_png_command(&argv[2..]));
     }
@@ -165,6 +173,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         ["pff", "info", archive] => emit(pff::pff_info_json(archive)),
+        ["mission", "info", archive, stem] => emit(pff::mission_info_json(archive, stem)),
         ["pff", "check", archive] => emit(pff::pff_check_json(archive)),
         ["pff", "list", archive] => emit(pff::pff_list_json(archive, None)),
         ["pff", "list", archive, filter] => emit(pff::pff_list_json(archive, Some(filter))),

@@ -12,7 +12,7 @@ pub const MAX_FRAME: usize = 1 << 20;
 /// Clients parse and apply the START-locked enhanced-rockets gameplay flag.
 pub const CAPABILITY_ENHANCED_ROCKETS: &str = "enhanced_rockets";
 /// Clients parse and apply the START-locked advanced-cannon fire-control flag.
-pub const CAPABILITY_ADVANCED_CANNON: &str = "advanced_cannon";
+pub const CAPABILITY_ENHANCED_CANNON: &str = "enhanced_cannon";
 /// Clients parse and apply the START-locked gameplay tuning profile.
 pub const CAPABILITY_GAMEPLAY_TUNING: &str = "gameplay_tuning";
 /// Clients implement the mandatory mission-bundle transfer/ack handshake.
@@ -21,6 +21,10 @@ pub const CAPABILITY_MISSION_SYNC: &str = "mission_sync";
 pub const CAPABILITY_LOADOUT_SELECTION: &str = "loadout_selection";
 /// Clients implement the thin-client server-authoritative wire family.
 pub const CAPABILITY_MULTIPLAYER: &str = cg_netproto::CAPABILITY_MULTIPLAYER;
+/// Clients parse and apply per-player aircraft selections: they render
+/// remote player helicopters with the selected airframe model and predict
+/// their own lane with the selected vehicle profile.
+pub const CAPABILITY_AIRCRAFT_SELECTION: &str = "aircraft_selection";
 /// Clients implement nonce-bound lobby-password proof instead of plaintext
 /// password transmission.
 pub const CAPABILITY_JOIN_AUTH: &str = "join_auth";
@@ -84,6 +88,8 @@ pub mod ty {
     /// waiting rather than simulating an empty world. The lobby connection
     /// itself stays open — rematch-ready.
     pub const MISSION_EXIT: u8 = 0x23;
+    /// C→S JSON `AircraftSelection` — flyable airframe chosen while waiting.
+    pub const AIRCRAFT: u8 = 0x24;
     /// S→C JSON `{message}` — fatal notice before socket close.
     pub const CLOSE: u8 = 0x7f;
 
@@ -157,9 +163,13 @@ pub struct JoinAccept {
     #[serde(default)]
     pub enhanced_rockets: bool,
     #[serde(default)]
-    pub advanced_cannon: bool,
+    pub enhanced_cannon: bool,
     #[serde(default)]
     pub allow_enhanced_render_distance: bool,
+    /// Lobby permission: players may select non-Comanche aircraft. When
+    /// false, selections are rejected and every player flies the Comanche.
+    #[serde(default)]
+    pub allow_aircraft_selection: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +207,15 @@ pub struct PlayerRename {
     pub name: String,
 }
 
+/// Waiting-lobby aircraft selection for the sending player's roster slot.
+/// The id names a section of the embedded shared roster
+/// (`cg_core::helicopter_roster`); unknown ids are rejected, and the
+/// selection is ignored entirely when the lobby forbids aircraft selection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AircraftSelection {
+    pub aircraft: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RosterEntry {
     pub slot: u8,
@@ -204,6 +223,10 @@ pub struct RosterEntry {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loadout: Option<LoadoutSelection>,
+    /// Selected aircraft id (embedded shared roster section). Absent means
+    /// the oracle Comanche — the default every fallback resolves to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aircraft: Option<String>,
     #[serde(default)]
     pub mission_synced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,9 +248,11 @@ pub struct LobbySnapshot {
     #[serde(default)]
     pub enhanced_rockets: bool,
     #[serde(default)]
-    pub advanced_cannon: bool,
+    pub enhanced_cannon: bool,
     #[serde(default)]
     pub allow_enhanced_render_distance: bool,
+    #[serde(default)]
+    pub allow_aircraft_selection: bool,
     #[serde(default)]
     pub gameplay_tuning: Option<serde_json::Value>,
     /// Always `"modern"`.

@@ -41,7 +41,7 @@ fn tool_table() -> Vec<(&'static str, &'static str, &'static str)> {
         ("save_mission", WRITE, "Persist mission files to <data>/missions/<stem>/ for hosting"),
         ("list_lobbies", LOBBY, "List active game lobbies"),
         ("create_lobby", LOBBY, "Create a game lobby for a retail or custom mission; omitted gameplay settings inherit the last-used server defaults"),
-        ("update_lobby", LOBBY, "Update a waiting lobby's settings (enhanced_rockets, advanced_cannon, allow_enhanced_render_distance, gameplay_tuning)"),
+        ("update_lobby", LOBBY, "Update a waiting lobby's settings (enhanced_rockets, enhanced_cannon, allow_enhanced_render_distance, gameplay_tuning)"),
         ("stop_lobby", LOBBY, "Stop a running lobby back to waiting"),
         ("restart_lobby", LOBBY, "Restart a lobby's mission: stop the epoch, refresh the custom mission bundle, return to waiting for a fresh tick-0 start"),
     ]
@@ -334,14 +334,18 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
                     .get("enhanced_rockets")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(defaults.enhanced_rockets),
-                advanced_cannon: args
-                    .get("advanced_cannon")
+                enhanced_cannon: args
+                    .get("enhanced_cannon")
                     .and_then(|value| value.as_bool())
-                    .unwrap_or(defaults.advanced_cannon),
+                    .unwrap_or(defaults.enhanced_cannon),
                 allow_enhanced_render_distance: args
                     .get("allow_enhanced_render_distance")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(defaults.allow_enhanced_render_distance),
+                allow_aircraft_selection: args
+                    .get("allow_aircraft_selection")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(defaults.allow_aircraft_selection),
                 gameplay_tuning,
                 sync_mode: arg_str(args, "sync_mode")
                     .map(str::to_string)
@@ -370,15 +374,17 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             };
             let updates_gameplay_defaults = args.get("gameplay_tuning").is_some()
                 || args.get("enhanced_rockets").is_some()
-                || args.get("advanced_cannon").is_some()
-                || args.get("allow_enhanced_render_distance").is_some();
+                || args.get("enhanced_cannon").is_some()
+                || args.get("allow_enhanced_render_distance").is_some()
+                || args.get("allow_aircraft_selection").is_some();
             if let Some(tuning_profile) = tuning {
                 lobby.update_gameplay_tuning(tuning_profile)?;
             }
             lobby.update_enhancements(
                 args.get("enhanced_rockets").and_then(|value| value.as_bool()),
-                args.get("advanced_cannon").and_then(|value| value.as_bool()),
+                args.get("enhanced_cannon").and_then(|value| value.as_bool()),
                 args.get("allow_enhanced_render_distance").and_then(|value| value.as_bool()),
+                args.get("allow_aircraft_selection").and_then(|value| value.as_bool()),
             )?;
             if updates_gameplay_defaults {
                 if let Err(e) = state.remember_lobby_defaults(&lobby) {
@@ -391,8 +397,9 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             Ok(CallOut::Json(json!({
                 "ok": true,
                 "enhanced_rockets": lobby.enhanced_rockets(),
-                "advanced_cannon": lobby.advanced_cannon(),
+                "enhanced_cannon": lobby.enhanced_cannon(),
                 "allow_enhanced_render_distance": lobby.allow_enhanced_render_distance(),
+                "allow_aircraft_selection": lobby.allow_aircraft_selection(),
                 "gameplay_tuning": lobby
                     .gameplay_tuning()
                     .map(|tuning| crate::lobby::gameplay_tuning_to_json(&tuning)),

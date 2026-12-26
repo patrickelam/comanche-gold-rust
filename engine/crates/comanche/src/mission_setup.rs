@@ -183,6 +183,7 @@ pub(crate) fn load_forward_cockpit_panel(
     height: usize,
     style: CockpitStyle,
     fonts: &hud::HudFonts,
+    seat_lateral: i32,
 ) -> Option<CockpitPanel> {
     match style {
         CockpitStyle::Comanche => load_cockpit_pair_named(
@@ -197,7 +198,7 @@ pub(crate) fn load_forward_cockpit_panel(
             true,
         ),
         _ => crate::cockpit_custom::build_panel_for_style(
-            style, width, height, palette, fonts,
+            style, width, height, palette, fonts, adaptation, seat_lateral,
         ),
     }
 }
@@ -1095,14 +1096,14 @@ pub(crate) fn start_modifier_enhanced_rockets(
     start_modifier_custom_flag_bool(modifiers, "enhanced_rockets")
 }
 
-/// Effective `advanced_cannon` from a lobby `START` modifier set. It uses
+/// Effective `enhanced_cannon` from a lobby `START` modifier set. It uses
 /// the same tolerant custom-flag wire contract and stock fallback as
 /// `enhanced_rockets`; the server injects the authoritative value before
 /// tick 0 so every peer resolves the identical cannon fire-control law.
-pub(crate) fn start_modifier_advanced_cannon(
+pub(crate) fn start_modifier_enhanced_cannon(
     modifiers: &crate::net_client::LobbyModifiers,
 ) -> bool {
-    start_modifier_custom_flag_bool(modifiers, "advanced_cannon")
+    start_modifier_custom_flag_bool(modifiers, "enhanced_cannon")
 }
 
 fn start_modifier_custom_flag_bool(
@@ -1164,6 +1165,7 @@ pub(crate) fn build_mission_session_sized_with_loadout(
         None,
         None,
         vehicle,
+        Vec::new(),
     )
 }
 
@@ -1192,6 +1194,7 @@ pub(crate) fn build_mission_session_with_tuning(
         // Replay/harness construction always flies the oracle airframe;
         // aircraft selection is an interactive single-player input only.
         cg_core::VehicleProfile::COMANCHE,
+        Vec::new(),
     )
 }
 
@@ -1213,20 +1216,67 @@ pub(crate) fn build_mission_session_multiplayer(
     local_slot: usize,
     modifiers: &crate::net_client::LobbyModifiers,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
+    build_mission_session_multiplayer_with_aircraft(
+        assets,
+        stem,
+        width,
+        height,
+        preflight_stores,
+        player_count,
+        local_slot,
+        modifiers,
+        &[],
+    )
+}
+
+/// Multiplayer construction carrying the START-locked per-lane aircraft
+/// selections: `lane_aircraft` is parallel to the sorted lane order with
+/// each entry the roster aircraft id (embedded shared roster) or `None`
+/// for the oracle Comanche. Unresolvable ids fall back to the Comanche -
+/// the server validates selections at locking time, so this is defense in
+/// depth against a truncated/migrated roster. Local helicopters.cfg is
+/// never authority here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_mission_session_multiplayer_with_aircraft(
+    assets: &mut dyn AssetSource,
+    stem: &str,
+    width: usize,
+    height: usize,
+    preflight_stores: Option<cg_mission::LoadoutStores>,
+    player_count: u32,
+    local_slot: usize,
+    modifiers: &crate::net_client::LobbyModifiers,
+    lane_aircraft: &[Option<String>],
+) -> (MissionSession, Box<[[u8; 3]; 256]>) {
+    let lanes = player_count.clamp(1, 10) as usize;
+    let slot_vehicles: Vec<cg_core::VehicleProfile> = (0..lanes)
+        .map(|lane| {
+            lane_aircraft
+                .get(lane)
+                .and_then(|id| id.as_deref())
+                .and_then(cg_core::helicopter_roster::resolve_multiplayer_profile)
+                .unwrap_or(cg_core::VehicleProfile::COMANCHE)
+        })
+        .collect();
+    // The local lane's airframe drives ownship presentation: model asset,
+    // cockpit composition, prediction profile, and HUD geometry all key
+    // off the session-level vehicle.
+    let local_vehicle = slot_vehicles
+        .get(local_slot)
+        .copied()
+        .unwrap_or(cg_core::VehicleProfile::COMANCHE);
     let (mut session, palette) = build_mission_session_inner(
         assets,
         stem,
         width,
         height,
         preflight_stores,
-        player_count.clamp(1, 10) as usize,
+        lanes,
         local_slot,
         Some(modifiers),
         None,
-        // Multiplayer flies the Comanche on every slot until per-slot
-        // aircraft selection exists in the lobby START state; local
-        // helicopters.cfg is never authority here.
-        cg_core::VehicleProfile::COMANCHE,
+        local_vehicle,
+        slot_vehicles,
     );
     if player_count <= 1 {
         // A solo client on a server lobby still steps through
@@ -1251,6 +1301,7 @@ fn build_mission_session_inner(
     mp_modifiers: Option<&crate::net_client::LobbyModifiers>,
     tuning_override: Option<cg_core::sim::GameplayTuning>,
     vehicle: cg_core::VehicleProfile,
+    slot_vehicles: Vec<cg_core::VehicleProfile>,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     // configuration: tuning and keybinds are data - file first, oracle
     // defaults underneath. Frontend and pause-menu edits write back to the
@@ -1286,7 +1337,7 @@ fn build_mission_session_inner(
     // `start_modifier_enhanced_rockets`). Replay runners override the fields
     // explicitly after construction so oracle comparisons always run stock
     // unless the replay itself opts in.
-    let (gameplay_tuning, sim_modifiers, ammo_multiplier, enhanced_rockets, advanced_cannon) =
+    let (gameplay_tuning, sim_modifiers, ammo_multiplier, enhanced_rockets, enhanced_cannon) =
         match mp_modifiers {
             Some(modifiers) => (
                 modifiers.gameplay_tuning.clone(),
@@ -1298,7 +1349,7 @@ fn build_mission_session_inner(
                 },
                 modifiers.ammo_multiplier,
                 start_modifier_enhanced_rockets(modifiers),
-                start_modifier_advanced_cannon(modifiers),
+                start_modifier_enhanced_cannon(modifiers),
             ),
             None => (
                 Some(tuning_override.unwrap_or_else(|| {
@@ -1310,7 +1361,7 @@ fn build_mission_session_inner(
                     config.bool_or("enhancements", "enhanced_rockets", false)
                 }),
                 config.as_ref().is_some_and(|config| {
-                    config.bool_or("enhancements", "advanced_cannon", false)
+                    config_store::enhanced_cannon_from_config(config)
                 }),
             ),
         };
@@ -1342,13 +1393,17 @@ fn build_mission_session_inner(
         sim_modifiers,
         ammo_multiplier,
         enhanced_rockets,
-        advanced_cannon,
+        enhanced_cannon,
         preflight_stores,
         collisions_enabled,
         // The interactive menu launch path resolves the player's configured
-        // aircraft selection into this profile; replay and multiplayer
-        // entries pin the oracle Comanche explicitly.
+        // aircraft selection into this profile; replay entries pin the
+        // oracle Comanche explicitly. Multiplayer resolves the local lane
+        // from the START-locked roster and carries every lane's airframe
+        // in `slot_vehicles` so per-slot spawn facts and lockstep behavior
+        // lanes follow each pilot's selection.
         vehicle,
+        slot_vehicles,
     };
     let build = cg_mission_build::build_mission(assets, stem, &options)
         .expect("terrain must load from asset stack");
@@ -1361,6 +1416,8 @@ fn build_mission_session_inner(
         player_object_ids,
         player_collision,
         player_objtype,
+        player_slot_objtypes,
+        player_slot_collisions,
         ..
     } = build;
 
@@ -1415,97 +1472,139 @@ fn build_mission_session_inner(
         mission_object_render_bindings(assets, mission.as_ref(), &palette, &spawns);
     let player_model = load_player_model(assets, mission.as_ref(), &palette, vehicle.model_asset);
 
-    // Remote players render through the same articulated COMA assembly as a
+    // Remote players render through the same articulated assembly as a
     // mission WINGMAN object, so every pilot sees the other helicopters
     // flying and firing in-world. Every slot except the local ownship gets
     // a binding - the ownship renders through the player-model path, with
     // cockpit visibility governed by camera dispatch's blade-detail rule.
+    // Multiplayer pilots may fly different airframes: each slot binds the
+    // type record its vehicle spawned with (`player_slot_objtypes`), so a
+    // Hind lane renders the Hind model rather than the fleet-default
+    // Comanche. Geometry loads memoize per type record - a uniform roster
+    // still loads its models exactly once.
     if player_count > 1 {
-        if let Some(objtype) = player_objtype.as_deref() {
-            let mut model_cache = std::collections::HashMap::new();
-            let palette_adaptation = mission_palette_adaptation(mission.as_ref());
-            let mut textured_faces = 0usize;
-            let mut textures_loaded = 0usize;
-            let mut texture_failures = Vec::new();
-            let mut fallback_plot_warnings = std::collections::HashSet::new();
-            let (parts, _) = load_plot_slot(
-                assets,
-                &mut model_cache,
-                objtype,
-                "PLAYER",
-                &palette,
-                palette_adaptation,
-                &mut textured_faces,
-                &mut textures_loaded,
-                &mut texture_failures,
-                &mut fallback_plot_warnings,
-                0,
-            );
-            let lod_extra: Vec<(String, Vec<ObjectRenderPart>)> = [1usize, 2]
-                .into_iter()
-                .map(|lod| {
-                    let (slot_parts, _) = load_plot_slot(
-                        assets,
-                        &mut model_cache,
-                        objtype,
-                        "PLAYER",
-                        &palette,
-                        palette_adaptation,
-                        &mut textured_faces,
-                        &mut textures_loaded,
-                        &mut texture_failures,
-                        &mut fallback_plot_warnings,
-                        lod,
-                    );
-                    let verb = objtype
-                        .plot
-                        .get(lod)
-                        .map(|plot| plot.verb.clone())
-                        .unwrap_or_default();
-                    (verb, slot_parts)
-                })
-                .collect();
-            let (cull_radius, vertical_center, upper_extent) = player_collision
-                .map(|profile| {
-                    (
-                        profile.coarse_radius,
-                        (profile.upper_extent + profile.lower_extent) >> 1,
-                        profile.upper_extent,
-                    )
-                })
-                .unwrap_or((0, 0, 0));
-            for (slot_index, &id) in player_object_ids.iter().enumerate() {
-                if slot_index == local_slot {
-                    continue;
-                }
-                object_models.push(ObjectRenderBinding {
-                    id,
-                    type_index: u32::MAX,
-                    dead_type_index: None,
-                    display_name: objtype.display_name.clone(),
-                    object_class: objtype.object_class,
-                    plot_verb: objtype
-                        .plot
-                        .first()
-                        .map(|plot| plot.verb.clone())
-                        .unwrap_or_default(),
-                    dead_plot_verb: String::new(),
-                    move_verb: objtype.move_verb.clone(),
-                    move_rate: objtype.move_rate,
-                    move_control: objtype.move_control,
-                    parts: parts.clone(),
-                    dead_parts: Vec::new(),
-                    cull_radius,
-                    vertical_center,
-                    upper_extent,
-                    lod_cutoffs: [
-                        objtype.plot.first().and_then(|plot| plot.cutoff),
-                        objtype.plot.get(1).and_then(|plot| plot.cutoff),
-                    ],
-                    lod_extra: lod_extra.clone(),
-                    live_template: None,
-                });
+        let mut model_cache = std::collections::HashMap::new();
+        let palette_adaptation = mission_palette_adaptation(mission.as_ref());
+        let mut textured_faces = 0usize;
+        let mut textures_loaded = 0usize;
+        let mut texture_failures = Vec::new();
+        let mut fallback_plot_warnings = std::collections::HashSet::new();
+        // Memo keyed by type-record identity: (parts, lod_extra, collision
+        // extents, cutoffs) per distinct slot objtype.
+        struct SlotGeometry {
+            parts: Vec<ObjectRenderPart>,
+            lod_extra: Vec<(String, Vec<ObjectRenderPart>)>,
+            cull_radius: i64,
+            vertical_center: i64,
+            upper_extent: i64,
+            lod_cutoffs: [Option<i32>; 2],
+        }
+        let mut geometry_memo: Vec<(*const cg_mission::ObjectType, SlotGeometry)> = Vec::new();
+        for (slot_index, &id) in player_object_ids.iter().enumerate() {
+            if slot_index == local_slot {
+                continue;
             }
+            let slot_objtype = player_slot_objtypes
+                .get(slot_index)
+                .and_then(|entry| entry.as_deref())
+                .or(player_objtype.as_deref());
+            let slot_collision = player_slot_collisions
+                .get(slot_index)
+                .copied()
+                .flatten()
+                .or(player_collision);
+            let Some(objtype) = slot_objtype else { continue };
+            let memo_key = objtype as *const cg_mission::ObjectType;
+            if !geometry_memo.iter().any(|(key, _)| *key == memo_key) {
+                let (parts, _) = load_plot_slot(
+                    assets,
+                    &mut model_cache,
+                    objtype,
+                    "PLAYER",
+                    &palette,
+                    palette_adaptation,
+                    &mut textured_faces,
+                    &mut textures_loaded,
+                    &mut texture_failures,
+                    &mut fallback_plot_warnings,
+                    0,
+                );
+                let lod_extra: Vec<(String, Vec<ObjectRenderPart>)> = [1usize, 2]
+                    .into_iter()
+                    .map(|lod| {
+                        let (slot_parts, _) = load_plot_slot(
+                            assets,
+                            &mut model_cache,
+                            objtype,
+                            "PLAYER",
+                            &palette,
+                            palette_adaptation,
+                            &mut textured_faces,
+                            &mut textures_loaded,
+                            &mut texture_failures,
+                            &mut fallback_plot_warnings,
+                            lod,
+                        );
+                        let verb = objtype
+                            .plot
+                            .get(lod)
+                            .map(|plot| plot.verb.clone())
+                            .unwrap_or_default();
+                        (verb, slot_parts)
+                    })
+                    .collect();
+                let (cull_radius, vertical_center, upper_extent) = slot_collision
+                    .map(|profile| {
+                        (
+                            i64::from(profile.coarse_radius),
+                            i64::from((profile.upper_extent + profile.lower_extent) >> 1),
+                            i64::from(profile.upper_extent),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0));
+                geometry_memo.push((
+                    memo_key,
+                    SlotGeometry {
+                        parts,
+                        lod_extra,
+                        cull_radius,
+                        vertical_center,
+                        upper_extent,
+                        lod_cutoffs: [
+                            objtype.plot.first().and_then(|plot| plot.cutoff),
+                            objtype.plot.get(1).and_then(|plot| plot.cutoff),
+                        ],
+                    },
+                ));
+            }
+            let Some((_, geometry)) = geometry_memo.iter().find(|(key, _)| *key == memo_key)
+            else {
+                continue;
+            };
+            object_models.push(ObjectRenderBinding {
+                id,
+                type_index: u32::MAX,
+                dead_type_index: None,
+                display_name: objtype.display_name.clone(),
+                object_class: objtype.object_class,
+                plot_verb: objtype
+                    .plot
+                    .first()
+                    .map(|plot| plot.verb.clone())
+                    .unwrap_or_default(),
+                dead_plot_verb: String::new(),
+                move_verb: objtype.move_verb.clone(),
+                move_rate: objtype.move_rate,
+                move_control: objtype.move_control,
+                parts: geometry.parts.clone(),
+                dead_parts: Vec::new(),
+                cull_radius: geometry.cull_radius,
+                vertical_center: geometry.vertical_center,
+                upper_extent: geometry.upper_extent,
+                lod_cutoffs: geometry.lod_cutoffs,
+                lod_extra: geometry.lod_extra.clone(),
+                live_template: None,
+            });
         }
     }
     let mut sound_assets = std::collections::HashMap::new();
@@ -1561,7 +1660,7 @@ fn build_mission_session_inner(
     // blend classes share the same immutable table later.
     let blend_table = std::sync::Arc::new(cg_harness::build_palette_blend_table(&palette));
     let cockpit_adaptation = mission_palette_adaptation(mission.as_ref());
-    let cockpit_style = configured_cockpit_style(config.as_ref());
+    let cockpit_style = configured_cockpit_style(&vehicle);
     let hud_fonts = hud::HudFonts::load(assets);
     let cockpit = load_forward_cockpit_panel(
         assets,
@@ -1572,6 +1671,7 @@ fn build_mission_session_inner(
         height,
         cockpit_style,
         &hud_fonts,
+        vehicle.seat_lateral_offset,
     );
     let cockpit_left = load_cockpit_pair_named(
         assets,
@@ -1799,6 +1899,7 @@ fn build_mission_session_inner(
         cockpit_style,
         width as i32,
         height as i32,
+        vehicle.seat_lateral_offset,
     )
     .forward_world
     .h
@@ -1806,6 +1907,7 @@ fn build_mission_session_inner(
     .max(1);
     let mut camera_system = camera::CameraSystem::new();
     camera_system.see_blades_from_inside = see_blades_from_inside;
+    camera_system.set_seat_lateral_offset(vehicle.seat_lateral_offset);
     let shade_table = clouds
         .as_ref()
         .map(|clouds| std::sync::Arc::new(clouds.shade_table.clone()));
@@ -1948,6 +2050,7 @@ fn build_mission_session_inner(
             .unwrap_or_default(),
         cockpit_adaptation,
         cockpit_style,
+        seat_lateral_offset: vehicle.seat_lateral_offset,
         cockpit,
         cockpit_left,
         cockpit_right,

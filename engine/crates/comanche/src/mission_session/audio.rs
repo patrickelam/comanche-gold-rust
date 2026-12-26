@@ -221,6 +221,14 @@ impl MissionSession {
                 cg_mission::Effect::PlaySound { asset, trigger } => {
                     let name = asset.as_str_lossy();
                     let key = name.to_ascii_uppercase();
+                    // The embedded script's fast-with-gear-down advisory
+                    // (OCV017) is meaningless on airframes whose gear cannot
+                    // retract: the pilot can never act on it. The trigger
+                    // evaluation itself is left alone - only the report is
+                    // muted for them.
+                    if key == "OCV017.WAV" && !self.sim.player_vehicle.retractable_gear {
+                        continue;
+                    }
                     if trigger {
                         let duration_ticks =
                             match (self.audio.as_ref(), self.sound_assets.get(&key)) {

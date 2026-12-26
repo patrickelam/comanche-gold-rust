@@ -179,9 +179,9 @@ next epoch.
   value inside mission construction before tick 0 - local client
   configuration MUST NOT influence a networked session's rocket
   behavior.
-- **`advanced_cannon`** is a server-authoritative gameplay option. The
+- **`enhanced_cannon`** is a server-authoritative gameplay option. The
   server injects it into every peer's `START` as
-  `modifiers.custom_flags["advanced_cannon"]` under the same JSON bool,
+  `modifiers.custom_flags["enhanced_cannon"]` under the same JSON bool,
   tolerant string, absent-or-malformed-means-stock contract as
   `enhanced_rockets`.
   Every participant resolves the identical value inside mission
@@ -223,10 +223,10 @@ legacy `JOIN.password` field empty and complete the nonce-bound
 `modern-multiplayer.md`; the password itself MUST NOT be serialized into
 a JOIN frame or any later lobby frame.
 
-A lobby with `enhanced_rockets` or `advanced_cannon` enabled, a
+A lobby with `enhanced_rockets` or `enhanced_cannon` enabled, a
 non-stock `gameplay_tuning` profile, or any selected player loadout
 MUST reject joiners lacking the corresponding optional capability
-(`enhanced_rockets`, `advanced_cannon`, `gameplay_tuning`,
+(`enhanced_rockets`, `enhanced_cannon`, `gameplay_tuning`,
 `loadout_selection`) - silently admitting one would pair stock and
 enhanced simulations, or stock and tuned simulations, in the same
 epoch. The same rule binds the other direction: enabling the setting on

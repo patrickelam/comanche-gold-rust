@@ -1,15 +1,298 @@
-//! Mi-28 Havoc cockpit profile - placeholder composition.
+//! Mil Mi-28 Havoc cockpit profile.
 //!
-//! Shares the generic placeholder layout and the Soviet turquoise interior
-//! theme until a bespoke Havoc panel is designed. To develop this cockpit,
-//! replace the `havoc_plan` delegation with local composition functions
-//! and adjust `HAVOC_LAYOUT` to the real panel geometry.
+//! Original composition mixing the era game-reference layout with real
+//! Mi-28N photography: cyan/turquoise Soviet side consoles, a dark central
+//! instrument slab, the prominent HUD combiner glass frame rising out of
+//! the glareshield center, analog gauges on the left, and the weapons
+//! panel on the right. The live displays sit low in the center slab.
 
-use super::generic::{generic_plan, PLACEHOLDER_LAYOUT, SOVIET_THEME};
-use super::plan::{CockpitLayout, CockpitPlan};
+use super::canvas::{CockpitTheme, Paint};
+use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
 
-pub(crate) const HAVOC_LAYOUT: CockpitLayout = PLACEHOLDER_LAYOUT;
+const HAVOC_THEME: CockpitTheme = CockpitTheme {
+    black: [5, 7, 8],
+    panel_dark: [15, 40, 42],
+    panel: [26, 96, 100],
+    panel_light: [66, 146, 148],
+    edge: [150, 156, 148],
+    rubber: [8, 10, 11],
+    green: [90, 255, 104],
+    green_dim: [19, 126, 48],
+    amber: [255, 190, 38],
+    red: [232, 54, 36],
+    white: [224, 226, 210],
+};
+
+pub(crate) const HAVOC_LAYOUT: CockpitLayout = CockpitLayout {
+    design_width: 640,
+    design_height: 480,
+    world_bottom: 330,
+    left_display: DesignRect::new(202, 336, 112, 92),
+    right_display: DesignRect::new(326, 336, 112, 92),
+    rotor_instrument_fill_height: true,
+    extend_aperture_to_frame_bottom: false,
+    panel_extension: PanelExtension::RepeatBottomRow,
+};
+
+fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
+    CockpitElement::FillPolygon {
+        points: points.to_vec(),
+        paint,
+    }
+}
+
+fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
+    CockpitElement::Rect { x0, y0, x1, y1, paint }
+}
+
+fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
+    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
+}
+
+fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
+    CockpitElement::Line { x0, y0, x1, y1, paint }
+}
+
+fn thick_line(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: i32,
+    paint: Paint,
+) -> CockpitElement {
+    CockpitElement::ThickLine {
+        x0,
+        y0,
+        x1,
+        y1,
+        thickness,
+        paint,
+    }
+}
+
+fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
+    CockpitElement::Circle { cx, cy, radius, paint }
+}
+
+fn ring(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
+    CockpitElement::Ring { cx, cy, radius, paint }
+}
+
+fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
+    CockpitElement::Gauge {
+        cx,
+        cy,
+        radius,
+        needle_angle,
+    }
+}
+
+fn push_canopy(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // Angular armored greenhouse: converging flat-pane frames with a flat
+    // center windscreen, slimmer than the Hind but similarly geometric.
+    elements.extend([
+        thick_line(20, 170, 90, 50, 8, Rubber),
+        thick_line(90, 50, 170, 0, 7, Rubber),
+        thick_line(620, 170, 550, 50, 8, Rubber),
+        thick_line(550, 50, 470, 0, 7, Rubber),
+        thick_line(160, 110, 480, 110, 4, Rubber),
+    ]);
+    for (x, y) in [(66, 92), (128, 24), (574, 92), (512, 24), (240, 110), (400, 110)] {
+        elements.push(circle(x, y, 2, Edge));
+    }
+}
+
+fn push_hud_combiner(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // The signature HUD frame: a wide metal arch rising from the
+    // glareshield center with the combiner glass left transparent inside.
+    elements.extend([
+        poly(
+            &[
+                (238, 330),
+                (238, 210),
+                (252, 178),
+                (268, 160),
+                (372, 160),
+                (388, 178),
+                (402, 210),
+                (402, 330),
+                (384, 330),
+                (384, 214),
+                (374, 190),
+                (362, 178),
+                (278, 178),
+                (266, 190),
+                (256, 214),
+                (256, 330),
+            ],
+            PanelDark,
+        ),
+        line(256, 214, 238, 210, Edge),
+        line(384, 214, 402, 210, Edge),
+        rect(262, 322, 378, 340, Rubber),
+        circle(250, 330, 4, Edge),
+        circle(390, 330, 4, Edge),
+    ]);
+}
+
+fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    let contour = [
+        (0, 356),
+        (30, 352),
+        (70, 344),
+        (115, 334),
+        (160, 328),
+        (480, 328),
+        (525, 334),
+        (570, 344),
+        (610, 352),
+        (640, 356),
+        (640, 540),
+        (0, 540),
+    ];
+    elements.push(poly(&contour, PanelDark));
+    let seam: Vec<(i32, i32)> = contour
+        .iter()
+        .map(|&(x, y)| (x, if y < 500 { y + 11 } else { y }))
+        .collect();
+    elements.push(CockpitElement::FillPolygon {
+        points: seam,
+        paint: Rubber,
+    });
+    let main_panel: Vec<(i32, i32)> = contour
+        .iter()
+        .map(|&(x, y)| (x, if y < 500 { y + 24 } else { y }))
+        .collect();
+    elements.extend([
+        CockpitElement::FillPolygon {
+            points: main_panel.clone(),
+            paint: PanelDark,
+        },
+        CockpitElement::SurfaceNoiseInPolygon {
+            points: main_panel,
+            spacing: 8,
+            seed: 0x1a28_00a1,
+            dark: Black,
+            light: PanelDark,
+        },
+    ]);
+    for pair in contour[..10].windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        elements.push(line(x0, y0, x1, y1, Rubber));
+    }
+}
+
+fn push_left_instruments(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // Analog flight cluster on cyan enamel left of the displays.
+    elements.extend([
+        rect(92, 336, 196, 442, Panel),
+        outline(92, 336, 196, 442, Edge),
+    ]);
+    for row in 0..2 {
+        for column in 0..2 {
+            elements.push(gauge(120 + column * 48, 362 + row * 42, 17, 0.5 + (row * 2 + column) as f32 * 0.85));
+        }
+    }
+    for column in 0..3 {
+        elements.extend([
+            rect(102 + column * 32, 424, 126 + column * 32, 436, Black),
+            outline(102 + column * 32, 424, 126 + column * 32, 436, PanelLight),
+        ]);
+    }
+}
+
+fn push_right_weapons_panel(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // Red-lit weapons/ordnance panel right of the displays on cyan enamel.
+    elements.extend([
+        rect(444, 336, 548, 442, Panel),
+        outline(444, 336, 548, 442, Edge),
+        rect(458, 350, 534, 402, Black),
+        outline(458, 350, 534, 402, Red),
+    ]);
+    for row in 0..3 {
+        for column in 0..4 {
+            let x = 466 + column * 17;
+            let y = 358 + row * 14;
+            elements.push(rect(x, y, x + 11, y + 8, if row == 1 { Red } else { PanelDark }));
+        }
+    }
+    for column in 0..3 {
+        elements.extend([
+            rect(456 + column * 30, 416, 478 + column * 30, 430, Black),
+            outline(456 + column * 30, 416, 478 + column * 30, 430, PanelLight),
+        ]);
+    }
+}
+
+fn push_center_console(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    elements.extend([
+        rect(160, 448, 480, 480, Panel),
+        outline(160, 448, 480, 480, Edge),
+        poly(&[(256, 484), (384, 484), (396, 540), (244, 540)], PanelDark),
+        circle(320, 506, 14, Black),
+        ring(320, 506, 14, Rubber),
+        poly(
+            &[(314, 494), (326, 494), (330, 518), (336, 540), (304, 540), (310, 518)],
+            Rubber,
+        ),
+    ]);
+    for index in 0..8 {
+        let x = 176 + index * 38;
+        elements.extend([
+            rect(x, 456, x + 26, 470, Black),
+            outline(x, 456, x + 26, 470, PanelLight),
+        ]);
+    }
+}
+
+fn push_side_consoles(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    elements.extend([
+        poly(&[(0, 366), (60, 344), (110, 540), (0, 540)], Panel),
+        poly(&[(640, 366), (580, 344), (530, 540), (640, 540)], Panel),
+    ]);
+    for row in 0..5 {
+        for column in 0..2 {
+            let lx = 18 + column * 28;
+            let rx = 574 + column * 28;
+            let y = 380 + row * 24;
+            elements.extend([
+                rect(lx, y, lx + 18, y + 10, Black),
+                outline(lx, y, lx + 18, y + 10, PanelLight),
+                rect(rx, y, rx + 18, y + 10, Black),
+                outline(rx, y, rx + 18, y + 10, PanelLight),
+            ]);
+        }
+    }
+}
 
 pub(crate) fn havoc_plan() -> CockpitPlan {
-    generic_plan(&HAVOC_LAYOUT, SOVIET_THEME, "MI-28 HAVOC", 0x28a1_0001)
+    let mut elements = Vec::with_capacity(192);
+    push_canopy(&mut elements);
+    push_hud_combiner(&mut elements);
+    push_panel_shell(&mut elements);
+    push_left_instruments(&mut elements);
+    push_right_weapons_panel(&mut elements);
+    push_center_console(&mut elements);
+    push_side_consoles(&mut elements);
+    elements.extend([
+        CockpitElement::DisplayBezel {
+            display: HAVOC_LAYOUT.left_display,
+        },
+        CockpitElement::DisplayBezel {
+            display: HAVOC_LAYOUT.right_display,
+        },
+    ]);
+    CockpitPlan {
+        theme: HAVOC_THEME,
+        elements,
+    }
 }

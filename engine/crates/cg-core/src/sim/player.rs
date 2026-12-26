@@ -70,6 +70,12 @@ pub struct PlayerSlotState {
     /// Per-slot hardpoint alternation counter - the mod-N generalization
     /// of the oracle parity bit, cycled by the airframe's hardpoint count.
     pub hardpoint_counter: u32,
+    /// Per-slot airframe profile. Multiplayer pilots may fly different
+    /// helicopters; the active lane is swapped into `Sim::player_vehicle`
+    /// for the slot's turn so every player-path consumer (flight
+    /// integration, detection signature, fire control, stores handling)
+    /// operates on that slot's airframe unchanged.
+    pub vehicle: crate::vehicle::VehicleProfile,
 }
 
 /// One oracle STARTPOS/EDIT registration resolved into a full player
@@ -120,6 +126,7 @@ impl Sim {
             rail_reversing: self.rail_reversing,
             pending_hardpoint: self.pending_hardpoint,
             hardpoint_counter: self.hardpoint_counter,
+            vehicle: self.player_vehicle,
         }
     }
 
@@ -153,6 +160,7 @@ impl Sim {
         self.rail_reversing = lane.rail_reversing;
         self.pending_hardpoint = lane.pending_hardpoint;
         self.hardpoint_counter = lane.hardpoint_counter;
+        self.player_vehicle = lane.vehicle;
     }
 
     /// Initialize the multiplayer player lanes. `objects` are the spawned
@@ -238,9 +246,11 @@ impl Sim {
         lane.weapons.hellfires = runtime[2];
         // Airframe limits bind per-slot exactly like the single-player
         // construction clamp: no EFAMS boundary for incapable airframes,
-        // and the profile's store caps clamp every expendable lane.
-        lane.efams = stores.show_efams && self.player_vehicle.efams_capable;
-        if let Some(caps) = self.player_vehicle.store_caps {
+        // and the profile's store caps clamp every expendable lane. The
+        // lane's own vehicle governs - multiplayer pilots fly different
+        // airframes, so the workspace profile must not leak across slots.
+        lane.efams = stores.show_efams && lane.vehicle.efams_capable;
+        if let Some(caps) = lane.vehicle.store_caps {
             lane.weapons.apply_store_caps(&caps);
             lane.weapon_capacity.apply_store_caps(&caps);
         }
@@ -253,6 +263,39 @@ impl Sim {
             self.install_player_lane(&lane);
         }
         true
+    }
+
+    /// Bind one multiplayer pilot's airframe profile after lane
+    /// initialization and before tick 0. The profile becomes slot-local
+    /// state and part of the respawn lane snapshot, so every peer swaps
+    /// the same airframe into the workspace for that slot's turn. Spawned
+    /// object state (hull, collision, visual model) is fixed at spawn;
+    /// this setter governs the per-tick behavior lanes.
+    pub fn set_player_slot_vehicle(
+        &mut self,
+        slot: usize,
+        vehicle: crate::vehicle::VehicleProfile,
+    ) -> bool {
+        let Some(lane) = self.player_slots.get_mut(slot) else {
+            return false;
+        };
+        lane.vehicle = vehicle;
+        if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
+            spawn_lane.vehicle = vehicle;
+        }
+        if slot == self.local_player_slot as usize {
+            self.player_vehicle = vehicle;
+        }
+        true
+    }
+
+    /// Lane-resolved airframe profile for one multiplayer slot - the
+    /// workspace value outside multiplayer lane operation.
+    pub fn player_slot_vehicle(&self, slot: usize) -> crate::vehicle::VehicleProfile {
+        self.player_slots
+            .get(slot)
+            .map(|lane| lane.vehicle)
+            .unwrap_or(self.player_vehicle)
     }
 
     /// Player-object handle for one multiplayer slot, if bound.

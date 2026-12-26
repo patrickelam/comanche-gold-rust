@@ -621,7 +621,7 @@ impl Bot {
             password,
             &[
                 "enhanced_rockets".to_string(),
-                "advanced_cannon".to_string(),
+                "enhanced_cannon".to_string(),
                 proto::CAPABILITY_MISSION_SYNC.to_string(),
                 proto::CAPABILITY_MULTIPLAYER.to_string(),
                 proto::CAPABILITY_JOIN_AUTH.to_string(),
@@ -897,8 +897,9 @@ fn test_lobby_spec(name: &str, min_players: u8, max_players: u8, password: Optio
         mission_bytes: b"PK\x03\x04fake-bundle".to_vec(),
         modifiers: proto::Modifiers::default(),
         enhanced_rockets: false,
-        advanced_cannon: false,
+        enhanced_cannon: false,
         allow_enhanced_render_distance: false,
+        allow_aircraft_selection: false,
         gameplay_tuning: None,
         sync_mode: "modern".to_string(),
     }
@@ -1204,7 +1205,7 @@ async fn lobby_rest_and_mission_sync() {
         mission_sha256: String::new(),
         capabilities: vec![
             proto::CAPABILITY_ENHANCED_ROCKETS.to_string(),
-            proto::CAPABILITY_ADVANCED_CANNON.to_string(),
+            proto::CAPABILITY_ENHANCED_CANNON.to_string(),
             proto::CAPABILITY_MISSION_SYNC.to_string(),
             proto::CAPABILITY_MULTIPLAYER.to_string(),
         ],
@@ -1435,7 +1436,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
             "death_policy": "oracle_respawn",
         },
         "enhanced_rockets": true,
-        "advanced_cannon": true,
+        "enhanced_cannon": true,
         "allow_enhanced_render_distance": true,
         "gameplay_tuning": profile,
         "sync_mode": "modern",
@@ -1455,7 +1456,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
     assert_eq!((inherited.min_players, inherited.max_players), (2, 6));
     assert_eq!(inherited.sync_mode(), "modern");
     assert!(inherited.enhanced_rockets());
-    assert!(inherited.advanced_cannon());
+    assert!(inherited.enhanced_cannon());
     assert!(inherited.allow_enhanced_render_distance());
     assert!(inherited.modifiers.infinite_ammo);
     assert!(inherited.modifiers.invulnerable_players);
@@ -1488,7 +1489,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
     assert_eq!((defaults.min_players, defaults.max_players), (2, 6));
     assert_eq!(defaults.sync_mode, "modern");
     assert!(!defaults.enhanced_rockets);
-    assert!(defaults.advanced_cannon);
+    assert!(defaults.enhanced_cannon);
     assert!(defaults.allow_enhanced_render_distance);
     assert!(defaults.gameplay_tuning.is_none());
     assert!(defaults.modifiers.infinite_ammo);
@@ -1503,7 +1504,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     let addr = spawn_game(mgr.clone()).await;
     let mut spec = test_lobby_spec("enhanced", 1, 10, None);
     spec.enhanced_rockets = true;
-    spec.advanced_cannon = true;
+    spec.enhanced_cannon = true;
     spec.allow_enhanced_render_distance = true;
     mgr.create(spec).unwrap();
 
@@ -1526,7 +1527,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     .await;
     assert!(rocket_only.is_err(), "cannon-incapable joiner must be rejected");
     let reason = rocket_only.err().unwrap();
-    assert!(reason.contains("advanced_cannon"), "{reason}");
+    assert!(reason.contains("enhanced_cannon"), "{reason}");
 
     // A capable client joins; JOIN_ACCEPT mirrors both flags and the
     // modifiers payload already carries the injected custom flag.
@@ -1536,7 +1537,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     let start = bot.wait_for(2000, |frame| frame.ty == ty::START).await.expect("START");
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], true, "{start_json}");
-    assert_eq!(start_json["modifiers"]["custom_flags"]["advanced_cannon"], true, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], true, "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], true, "{start_json}");
 }
 
@@ -1568,7 +1569,7 @@ async fn stock_lobby_defaults_and_start_shape() {
     // Stock epochs pin the flag explicitly false so every peer resolves
     // the same value; the render permission defaults to denied.
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], false, "{start_json}");
-    assert_eq!(start_json["modifiers"]["custom_flags"]["advanced_cannon"], false, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], false, "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], false, "{start_json}");
 }
 
@@ -1609,11 +1610,11 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     let response = http.request(
         "PUT",
         &format!("/api/lobbies/{lobby_id}"),
-        Some(("application/json".into(), json!({"advanced_cannon": true}).to_string().into_bytes())),
+        Some(("application/json".into(), json!({"enhanced_cannon": true}).to_string().into_bytes())),
         None,
     );
     assert_eq!(response.status, 409, "{}", response.body);
-    assert!(response.body.contains("advanced_cannon"), "{}", response.body);
+    assert!(response.body.contains("enhanced_cannon"), "{}", response.body);
 
     // The visual permission toggles freely.
     let response = http.request(
@@ -1626,7 +1627,7 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     let snap: Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(snap["allow_enhanced_render_distance"], true, "{snap}");
     assert_eq!(snap["enhanced_rockets"], false, "{snap}");
-    assert_eq!(snap["advanced_cannon"], false, "{snap}");
+    assert_eq!(snap["enhanced_cannon"], false, "{snap}");
 
     // Once the incapable player leaves, the gameplay option can enable —
     // and a fresh START carries it.
@@ -1641,7 +1642,7 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
         &format!("/api/lobbies/{lobby_id}"),
         Some((
             "application/json".into(),
-            json!({"enhanced_rockets": true, "advanced_cannon": true}).to_string().into_bytes(),
+            json!({"enhanced_rockets": true, "enhanced_cannon": true}).to_string().into_bytes(),
         )),
         None,
     );
@@ -1654,7 +1655,7 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     let start = bot.wait_for(2000, |frame| frame.ty == ty::START).await.expect("START");
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], true, "{start_json}");
-    assert_eq!(start_json["modifiers"]["custom_flags"]["advanced_cannon"], true, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], true, "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], true, "{start_json}");
     let response = http.request(
         "PUT",
@@ -1705,7 +1706,7 @@ async fn gameplay_tuning_lobby_edit_gate_start_and_freeze() {
     // profile: ready flags clear so nobody launches under unseen settings.
     let caps = vec![
         proto::CAPABILITY_ENHANCED_ROCKETS.to_string(),
-        proto::CAPABILITY_ADVANCED_CANNON.to_string(),
+        proto::CAPABILITY_ENHANCED_CANNON.to_string(),
         proto::CAPABILITY_GAMEPLAY_TUNING.to_string(),
         proto::CAPABILITY_MISSION_SYNC.to_string(),
         proto::CAPABILITY_MULTIPLAYER.to_string(),
@@ -2058,4 +2059,174 @@ async fn retail_mission_swap_resyncs_connected_client() {
     let start = bot.wait_for(2000, |frame| frame.ty == ty::START).await.expect("START");
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["mission_sha256"], json!(bot.mission_sha256));
+}
+
+// ---- per-player aircraft selection ----------------------------------------
+
+async fn send_aircraft(bot: &mut Bot, aircraft: &str) {
+    proto::write_frame(
+        &mut bot.wr,
+        &Frame::json(ty::AIRCRAFT, &proto::AircraftSelection {
+            aircraft: aircraft.to_string(),
+        }),
+    )
+    .await
+    .expect("aircraft frame write");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aircraft_selection_flow() {
+    let state = test_state("aircraftflow");
+    let (_host, mut http) = admin_http(state.clone()).await;
+    let game_addr = spawn_game(state.lobbies.clone()).await;
+    let mission = create_custom_mission(&mut http, "ACF01", "Aircraft Flow");
+    let lobby_id = create_http_lobby(&mut http, "Aircraft", &format!("custom:{mission}"), 1);
+    let response = http.put_json(
+        &format!("/api/lobbies/{lobby_id}"),
+        &json!({"allow_aircraft_selection": true}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let caps = [
+        proto::CAPABILITY_MISSION_SYNC.to_string(),
+        proto::CAPABILITY_MULTIPLAYER.to_string(),
+        proto::CAPABILITY_JOIN_AUTH.to_string(),
+        proto::CAPABILITY_AIRCRAFT_SELECTION.to_string(),
+    ];
+    let mut bot = Bot::join_caps(&game_addr, lobby_id, "pilot", "", &caps)
+        .await
+        .expect("join");
+    let accept_state = wait_lobby_state_matching(&mut bot, 2000, |state| {
+        state["allow_aircraft_selection"] == true
+    })
+    .await
+    .expect("snapshot carries the aircraft permission");
+
+    assert!(
+        accept_state["roster"][0]["aircraft"].is_null(),
+        "fresh join must have no aircraft selection: {accept_state}"
+    );
+
+    send_aircraft(&mut bot, "hind").await;
+    let state_push = wait_lobby_state_matching(&mut bot, 2000, |state| {
+        state["roster"][0]["aircraft"] == "hind"
+    })
+    .await
+    .expect("roster mirrors the hind selection");
+    assert_eq!(state_push["roster"][0]["aircraft"], "hind");
+
+    // Reselecting the default Comanche clears the field so the wire
+    // representation of the stock ride is the absent key.
+    send_aircraft(&mut bot, "comanche").await;
+    let cleared = wait_lobby_state_matching(&mut bot, 2000, |state| {
+        state["roster"][0]["aircraft"].is_null()
+    })
+    .await
+    .expect("comanche selection clears the field");
+    assert!(cleared["roster"][0]["aircraft"].is_null());
+
+    // Unknown roster ids are rejected: the previous (empty) selection
+    // survives the bogus frame.
+    send_aircraft(&mut bot, "xwing").await;
+    send_aircraft(&mut bot, "hind").await;
+    let final_state = wait_lobby_state_matching(&mut bot, 2000, |state| {
+        state["roster"][0]["aircraft"] == "hind"
+    })
+    .await
+    .expect("hind selection sticks");
+    assert_eq!(final_state["roster"][0]["aircraft"], "hind");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aircraft_selection_requires_lobby_permission() {
+    let state = test_state("aircraftdeny");
+    let (_host, mut http) = admin_http(state.clone()).await;
+    let game_addr = spawn_game(state.lobbies.clone()).await;
+    // The lobby leaves allow_aircraft_selection unset: selections must
+    // never apply no matter what the client asks for.
+    let mission = create_custom_mission(&mut http, "ACD01", "Aircraft Deny");
+    let lobby_id = create_http_lobby(&mut http, "No Aircraft", &format!("custom:{mission}"), 1);
+
+    let caps = [
+        proto::CAPABILITY_MISSION_SYNC.to_string(),
+        proto::CAPABILITY_MULTIPLAYER.to_string(),
+        proto::CAPABILITY_JOIN_AUTH.to_string(),
+        proto::CAPABILITY_AIRCRAFT_SELECTION.to_string(),
+    ];
+    let mut bot = Bot::join_caps(&game_addr, lobby_id, "pilot", "", &caps)
+        .await
+        .expect("join");
+    let snapshot = wait_lobby_state_matching(&mut bot, 2000, |state| {
+        state["allow_aircraft_selection"] == false
+    })
+    .await
+    .expect("snapshot denies aircraft selection");
+
+    assert!(snapshot["roster"][0]["aircraft"].is_null(), "{snapshot}");
+    send_aircraft(&mut bot, "hind").await;
+    // Give the server a beat to process the frame, then verify the roster
+    // never picked the aircraft up. There is no affirmative rejection
+    // frame — the selection is silently refused — so confirm by absence.
+    let mut frames_left = 20;
+    while frames_left > 0 {
+        frames_left -= 1;
+        match bot.wait_for(150, |frame| frame.ty == ty::LOBBY_STATE).await {
+            Some(state_frame) => {
+                let state: Value = state_frame.parse_json().unwrap();
+                assert!(
+                    state["roster"][0]["aircraft"].is_null(),
+                    "unpermitted selection must not mirror: {state}"
+                );
+            }
+            None => break,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aircraft_selection_start_locks_and_surfaces_in_start_json() {
+    let state = test_state("aircraftstart");
+    let (_host, mut http) = admin_http(state.clone()).await;
+    let game_addr = spawn_game(state.lobbies.clone()).await;
+    let mission = create_custom_mission(&mut http, "ACS01", "Aircraft Start");
+    let lobby_id = create_http_lobby(&mut http, "Aircraft Start", &format!("custom:{mission}"), 1);
+    let response = http.put_json(
+        &format!("/api/lobbies/{lobby_id}"),
+        &json!({"allow_aircraft_selection": true}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let caps = [
+        proto::CAPABILITY_MISSION_SYNC.to_string(),
+        proto::CAPABILITY_MULTIPLAYER.to_string(),
+        proto::CAPABILITY_JOIN_AUTH.to_string(),
+        proto::CAPABILITY_AIRCRAFT_SELECTION.to_string(),
+    ];
+    let mut bot = Bot::join_caps(&game_addr, lobby_id, "pilot", "", &caps)
+        .await
+        .expect("join");
+    send_aircraft(&mut bot, "hind").await;
+    assert!(
+        wait_lobby_state_matching(&mut bot, 2000, |state| {
+            state["roster"][0]["aircraft"] == "hind"
+        })
+        .await
+        .is_some(),
+        "selection must mirror before start"
+    );
+
+    bot.ready().await;
+    let response = http.post_empty(&format!("/api/lobbies/{lobby_id}/start"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let start = bot.wait_for(2000, |frame| frame.ty == ty::START).await.expect("START");
+    let start_json: Value = start.parse_json().unwrap();
+    assert_eq!(start_json["allow_aircraft_selection"], true, "{start_json}");
+    assert!(
+        start_json["roster"]
+            .as_array()
+            .expect("start roster")
+            .iter()
+            .any(|entry| entry["aircraft"] == "hind"),
+        "START roster carries the aircraft selection: {start_json}"
+    );
 }

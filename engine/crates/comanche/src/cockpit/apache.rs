@@ -30,6 +30,7 @@ pub(crate) const APACHE_LAYOUT: CockpitLayout = CockpitLayout {
     left_display: DesignRect::new(148, 330, 124, 122),
     right_display: DesignRect::new(367, 330, 124, 122),
     rotor_instrument_fill_height: true,
+    extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
 

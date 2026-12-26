@@ -33,6 +33,26 @@ def rust_files(root: Path):
     yield from sorted(root.rglob("*.rs"))
 
 
+def references_crate(text: str, crate_name: str) -> bool:
+    """True when the source references the crate as Rust code — a qualified
+    path (`name::`) or a use/extern-crate declaration — rather than merely
+    mentioning the bare word in a string literal or comment. The oracle
+    airframe's lowercase roster id, for example, is a data string and not
+    a crate reference."""
+    for match in re.finditer(re.escape(crate_name), text):
+        pos, end = match.start(), match.end()
+        if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_"):
+            continue
+        if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+            continue
+        if text[end:].startswith("::"):
+            return True
+        before = text[:pos]
+        if before.endswith("use ") or before.endswith("extern crate "):
+            return True
+    return False
+
+
 def check_core_layering() -> None:
     forbidden_crates = ("cg_render", "cg_shell", "comanche")
     core_manifest = CORE.parent / "Cargo.toml"
@@ -49,7 +69,7 @@ def check_core_layering() -> None:
         text = path.read_text(encoding="utf-8")
         rel = path.relative_to(ROOT)
         for crate_name in forbidden_crates:
-            if crate_name in text:
+            if references_crate(text, crate_name):
                 failures.append(f"{rel}: cg-core references presentation/host crate `{crate_name}`")
         for label, pattern in forbidden_patterns.items():
             if pattern.search(text):
@@ -91,7 +111,7 @@ def check_lower_crate_boundaries() -> None:
             text = path.read_text(encoding="utf-8")
             rel = path.relative_to(ROOT)
             for crate_name in forbidden:
-                if crate_name in text:
+                if references_crate(text, crate_name):
                     failures.append(f"{rel}: {crate_label} references upstream crate `{crate_name}`")
             if crate_label in {"cg-mission", "cg-core", "cg-mission-build"}:
                 production_text = text.split("#[cfg(test)]", 1)[0]

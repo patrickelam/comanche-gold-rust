@@ -154,6 +154,7 @@ pub(crate) fn parse_roster(value: &serde_json::Value) -> Vec<RosterEntry> {
                     mission_synced: row["mission_synced"].as_bool().unwrap_or(false),
                     mission_sync_error: row["mission_sync_error"].as_str().map(str::to_string),
                     loadout: parse_loadout_stores(&row["loadout"]),
+                    aircraft: row["aircraft"].as_str().map(str::to_string),
                 })
                 .collect()
         })
@@ -373,7 +374,7 @@ impl NetClient {
             // is mandatory for every lobby; the optional gameplay
             // tokens admit this client to lobbies whose START-locked
             // enhancements require them.
-            "capabilities": ["enhanced_rockets", "advanced_cannon", "gameplay_tuning", "mission_sync", "loadout_selection", cg_netproto::CAPABILITY_MULTIPLAYER, CAPABILITY_JOIN_AUTH],
+            "capabilities": ["enhanced_rockets", "enhanced_cannon", "gameplay_tuning", "mission_sync", "loadout_selection", "aircraft_selection", cg_netproto::CAPABILITY_MULTIPLAYER, CAPABILITY_JOIN_AUTH],
             "modern_codec_version": cg_netproto::CODEC_VERSION,
         });
         let join_frame = Frame::json(ty::JOIN, join_value);
@@ -432,6 +433,9 @@ impl NetClient {
                     mission_sha256: json["mission_sha256"].as_str().unwrap_or_default().to_string(),
                     roster: parse_roster(&json["roster"]),
                     allow_enhanced_render_distance: json["allow_enhanced_render_distance"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    allow_aircraft_selection: json["allow_aircraft_selection"]
                         .as_bool()
                         .unwrap_or(false),
                     udp_port: json["udp_port"].as_u64().map(|port| port as u16),
@@ -803,6 +807,21 @@ impl NetClient {
         )
     }
 
+    /// Publish this player's aircraft selection for the lobby roster. The
+    /// server validates the id against the embedded shared roster, mirrors
+    /// the selection back in LOBBY_STATE, and locks it into the next
+    /// START roster. Selections are rejected server-side unless the lobby
+    /// allows aircraft selection.
+    pub fn send_aircraft(&mut self, aircraft: &str) -> Result<(), String> {
+        write_frame(
+            &mut self.stream,
+            &Frame::json(
+                ty::AIRCRAFT,
+                serde_json::json!({"aircraft": aircraft}),
+            ),
+        )
+    }
+
     /// Publish a waiting-lobby display-name edit. The server mirrors it
     /// back through the next LOBBY_STATE roster snapshot.
     pub fn set_player_name(&mut self, name: &str) -> Result<(), String> {
@@ -1001,6 +1020,9 @@ impl NetClient {
                 modifiers: parse_modifiers(&json["modifiers"])?,
                 roster: parse_roster(&json["roster"]),
                 allow_enhanced_render_distance: json["allow_enhanced_render_distance"]
+                    .as_bool()
+                    .unwrap_or(false),
+                allow_aircraft_selection: json["allow_aircraft_selection"]
                     .as_bool()
                     .unwrap_or(false),
             }));
@@ -1529,7 +1551,7 @@ mod tests {
                 "tick": 0,
                 "epoch": 3,
                 "mission_sha256": "ab",
-                "modifiers": {"custom_flags": {"enhanced_rockets": true, "advanced_cannon": true}},
+                "modifiers": {"custom_flags": {"enhanced_rockets": true, "enhanced_cannon": true}},
                 "roster": [],
                 "allow_enhanced_render_distance": true,
                 "sync_mode": "modern",
@@ -1540,7 +1562,7 @@ mod tests {
             .unwrap()
             .expect("START parse");
         assert_eq!(start.modifiers.custom_flags["enhanced_rockets"], json!(true));
-        assert_eq!(start.modifiers.custom_flags["advanced_cannon"], json!(true));
+        assert_eq!(start.modifiers.custom_flags["enhanced_cannon"], json!(true));
         assert!(start.allow_enhanced_render_distance);
         let session = NetSession::new(client, &start);
         assert!(session.allow_enhanced_render_distance);
@@ -1637,10 +1659,11 @@ mod tests {
             json["capabilities"],
             json!([
                 "enhanced_rockets",
-                "advanced_cannon",
+                "enhanced_cannon",
                 "gameplay_tuning",
                 "mission_sync",
                 "loadout_selection",
+                "aircraft_selection",
                 "modern_mp_v2",
                 "join_auth"
             ])

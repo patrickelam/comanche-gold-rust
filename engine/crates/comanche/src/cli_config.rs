@@ -43,8 +43,9 @@ pub(crate) enum RendererMode {
 }
 
 /// Forward-cockpit artwork/layout family. `Comanche` is the canonical retail
-/// panel; the others are original procedural panels - the Apache's bespoke,
-/// the rest placeholder compositions awaiting per-aircraft designs.
+/// panel; the others are original procedural panels keyed to the selected
+/// helicopter, each a bespoke composition iterated against reference
+/// photography.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CockpitStyle {
     Comanche,
@@ -72,18 +73,19 @@ impl CockpitStyle {
             "scobra" | "cobra" | "ah1" | "ah-1" => Some(Self::Scobra),
             "werewolf" | "ka50" | "ka-50" | "hokum" => Some(Self::Werewolf),
             "gazelle" | "sa342" => Some(Self::Gazelle),
-            "blackhawk" | "mh60" | "mh-60" | "black hawk" => Some(Self::Blackhawk),
+            "blackhawk" | "mh60" | "mh-60" | "mh60blck" | "black hawk" => Some(Self::Blackhawk),
             "mi8" | "mi-8" | "hip" => Some(Self::Mi8),
             _ => None,
         }
     }
 }
 
-/// Resolve the cockpit style. `--cockpit <family>` (or `--cockpit-style`)
-/// is the explicit per-run override; otherwise `[video] cockpit` supplies
-/// the persistent host default. Absent/unknown values keep the canonical
-/// retail cockpit.
-pub(crate) fn configured_cockpit_style(config: Option<&cg_core::Config>) -> CockpitStyle {
+/// Resolve the cockpit style from the aircraft actually being flown: the
+/// cockpit is a property of the airframe, not an independent user setting.
+/// `--cockpit <family>` remains as a per-run development override for
+/// cockpit artwork iteration. Airframes without a bespoke panel (buff,
+/// xtrm) keep the canonical retail cockpit.
+pub(crate) fn configured_cockpit_style(vehicle: &cg_core::VehicleProfile) -> CockpitStyle {
     if let Some(value) = flag_value("--cockpit").or_else(|| flag_value("--cockpit-style")) {
         if let Some(style) = CockpitStyle::parse(&value) {
             return style;
@@ -91,15 +93,13 @@ pub(crate) fn configured_cockpit_style(config: Option<&cg_core::Config>) -> Cock
         eprintln!("warning: unknown --cockpit value {value:?} - expected an aircraft family name");
         return CockpitStyle::Comanche;
     }
-    if let Some(value) = config.and_then(|config| config.get("video", "cockpit")) {
-        if let Some(style) = CockpitStyle::parse(value) {
-            return style;
-        }
-        if !value.trim().is_empty() {
-            eprintln!("warning: unknown [video] cockpit value {value:?} - expected an aircraft family name");
-        }
-    }
-    CockpitStyle::Comanche
+    let stem = vehicle
+        .model_asset
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    CockpitStyle::parse(&stem).unwrap_or(CockpitStyle::Comanche)
 }
 
 /// Resolve the interactive world renderer. `[enhancements] gpu_renderer`
@@ -640,12 +640,32 @@ mod tests {
     }
 
     #[test]
-    fn cockpit_style_reads_video_config_and_defaults_stock() {
-        assert_eq!(configured_cockpit_style(None), CockpitStyle::Comanche);
-        let config = cg_core::Config::parse("[video]\ncockpit = apache\n");
-        assert_eq!(configured_cockpit_style(Some(&config)), CockpitStyle::Apache);
-        let unknown = cg_core::Config::parse("[video]\ncockpit = nonsensical\n");
-        assert_eq!(configured_cockpit_style(Some(&unknown)), CockpitStyle::Comanche);
+    fn cockpit_style_follows_the_flown_airframe() {
+        assert_eq!(
+            configured_cockpit_style(&cg_core::VehicleProfile::COMANCHE),
+            CockpitStyle::Comanche
+        );
+        let apache = cg_core::VehicleProfile {
+            model_asset: "APACHE.AI",
+            ..cg_core::VehicleProfile::COMANCHE
+        };
+        assert_eq!(configured_cockpit_style(&apache), CockpitStyle::Apache);
+        let gazelle = cg_core::VehicleProfile {
+            model_asset: "GAZELLE.AI",
+            ..apache
+        };
+        assert_eq!(configured_cockpit_style(&gazelle), CockpitStyle::Gazelle);
+        let blackhawk = cg_core::VehicleProfile {
+            model_asset: "MH60BLCK.AI",
+            ..apache
+        };
+        assert_eq!(configured_cockpit_style(&blackhawk), CockpitStyle::Blackhawk);
+        // Airframes without a bespoke panel fall back to the retail cockpit.
+        let buff = cg_core::VehicleProfile {
+            model_asset: "PLAYBUFF.AI",
+            ..apache
+        };
+        assert_eq!(configured_cockpit_style(&buff), CockpitStyle::Comanche);
     }
 
     #[test]

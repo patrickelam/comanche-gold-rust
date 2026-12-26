@@ -29,11 +29,11 @@ pub(crate) struct ReplayOptions {
     /// comanche.cfg `[enhancements]` settings; this flag is the only way a
     /// recording replay runs the enhanced rocket aim channels.
     pub(crate) enhanced_rockets: bool,
-    /// Explicit opt-in for the `advanced_cannon` gameplay enhancement.
+    /// Explicit opt-in for the `enhanced_cannon` gameplay enhancement.
     /// Replay defaults to stock oracle fire control regardless of the local
     /// comanche.cfg `[enhancements]` settings; this flag is the only way a
     /// recording replay runs cannon target leading.
-    pub(crate) advanced_cannon: bool,
+    pub(crate) enhanced_cannon: bool,
     /// Explicit opt-in for the non-oracle render-distance presets.
     /// Replay defaults to the stock rendering path regardless of the local
     /// `comanche.cfg` `[enhancements]` settings; these are the only way a
@@ -142,7 +142,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
         frame_dump_size: (640, 480),
         rng_ledger: false,
         enhanced_rockets: false,
-        advanced_cannon: false,
+        enhanced_cannon: false,
         enhanced_render: 0,
         enhanced_terrain: None,
         enhanced_objects: None,
@@ -206,7 +206,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
             continue;
         }
         if arg == "--advanced-cannon" {
-            options.advanced_cannon = true;
+            options.enhanced_cannon = true;
             index += 1;
             continue;
         }
@@ -290,6 +290,12 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
                 let value = take_value(&mut index)?;
                 options.frame_dump_size = parse_resolution(&value)
                     .ok_or_else(|| "--frame-dump-size expects WIDTHxHEIGHT".to_string())?;
+            }
+            // Consumed globally by cli_config::configured_cockpit_style for
+            // cockpit-art iteration renders; the replay options themselves
+            // only need to tolerate the flag pair in the argument stream.
+            "--cockpit" | "--cockpit-style" => {
+                let _ = take_value(&mut index)?;
             }
             _ => return Err(format!("unknown replay option {arg:?}")),
         }

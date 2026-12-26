@@ -517,6 +517,11 @@ pub struct HudInput<'a> {
     /// Round radar scope scan inputs. None preserves non-oracle/test callers
     /// that do not have an object-table scan context.
     pub radar: Option<RadarScopeInput<'a>>,
+    /// Display-speed overspeed flash threshold. The oracle hardcodes 166
+    /// for its only airframe; the per-aircraft value derives from the
+    /// vehicle profile's flapback onset (the top-speed knob), so faster
+    /// aircraft warn later and slower ones earlier.
+    pub overspeed_threshold: i32,
 }
 
 /// Torque metric from flight-model spec §9.2:

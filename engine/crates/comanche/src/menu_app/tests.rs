@@ -307,7 +307,7 @@ use super::*;
                     "mission_synced": false
                 }],
                 "enhanced_rockets": false,
-                "advanced_cannon": false,
+                "enhanced_cannon": false,
                 "allow_enhanced_render_distance": false,
                 "sync_mode": "modern",
                 "modern_codec_version": cg_netproto::CODEC_VERSION
@@ -1219,8 +1219,8 @@ use super::*;
         assert_eq!(app.options_selected, 0);
         // The page is exactly its gameplay-enhancement rows plus Back - no
         // scroll window. Rendering rows live on the Video page.
-        assert_eq!(app.options_entries().len(), 3);
-        for expected in 1..=2 {
+        assert_eq!(app.options_entries().len(), 4);
+        for expected in 1..=3 {
             app.advance(&key_tap(Key::ArrowDown));
             assert_eq!(app.options_selected, expected);
         }
@@ -1277,19 +1277,19 @@ use super::*;
         app.options_selected = 0;
         app.advance(&key_tap(Key::Enter));
         assert!(app.enhancements.enhanced_rockets);
-        assert!(!app.enhancements.advanced_cannon);
+        assert!(!app.enhancements.enhanced_cannon);
         assert_eq!(app.enhancements.terrain_distance_level, 0);
         assert_eq!(app.enhancements.object_distance_level, 0);
         let text = std::fs::read_to_string(&cfg).expect("toggle must write comanche.cfg");
         assert!(text.contains("enhanced_rockets = true"));
-        assert!(text.contains("advanced_cannon = false"));
+        assert!(text.contains("enhanced_cannon = false"));
         assert!(text.contains("terrain_distance = 0"));
         assert!(text.contains("object_distance = 0"));
 
         // Re-entry re-reads the file: the written value survives reload.
         app.enter_options(Some(MenuScreen::Main));
         assert!(app.enhancements.enhanced_rockets);
-        assert!(!app.enhancements.advanced_cannon);
+        assert!(!app.enhancements.enhanced_cannon);
         assert_eq!(app.enhancements.terrain_distance_level, 0);
         assert_eq!(app.enhancements.object_distance_level, 0);
 
@@ -1304,13 +1304,13 @@ use super::*;
 
         // The second gameplay row persists independently through the same
         // enhancement document write.
-        app.options_selected = 1; // Advanced Cannon
+        app.options_selected = 1; // Enhanced Cannon
         app.advance(&key_tap(Key::Enter));
-        assert!(app.enhancements.advanced_cannon);
-        let text = std::fs::read_to_string(&cfg).expect("advanced cannon must persist");
-        assert!(text.contains("advanced_cannon = true"), "{text}");
+        assert!(app.enhancements.enhanced_cannon);
+        let text = std::fs::read_to_string(&cfg).expect("enhanced cannon must persist");
+        assert!(text.contains("enhanced_cannon = true"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
-        assert!(app.enhancements.advanced_cannon);
+        assert!(app.enhancements.enhanced_cannon);
 
         // The two distance channels edit independently from the Video page:
         // with terrain OFF, cycling the Object Detail row to the top level

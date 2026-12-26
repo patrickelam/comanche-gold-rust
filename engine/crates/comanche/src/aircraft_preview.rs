@@ -63,12 +63,25 @@ impl PreviewAttitude {
         sink_fifths: 0,
         frame_body_only: true,
     };
+    /// Straight-down plan view for the loadout screen's large airframe
+    /// render - the orientation the oracle's static artwork uses, nose
+    /// toward the top of the frame with the rotor disk unfolded.
+    pub(crate) const TOP: Self = Self {
+        yaw: 0x8000_0000,
+        pitch: 0xC000_0000,
+        roll: 0,
+        sink_fifths: 0,
+        frame_body_only: false,
+    };
 }
 
 /// Render the helicopter type record's visual model into a small indexed
 /// bitmap. `palette` is the preflight menu palette the bitmap blits into;
 /// `backdrop` fills the pixels no geometry covers. Returns `None` when the
 /// model fails to load - the menu page then simply shows no portrait.
+/// `zoom_percent` scales the fitted camera distance (100 exactly frames
+/// the airframe; larger backs off), `raise_percent` lifts the airframe in
+/// frame by that fraction of its fitted radius.
 pub(crate) fn render_aircraft_preview(
     assets: &mut dyn AssetSource,
     model_asset: &str,
@@ -77,6 +90,8 @@ pub(crate) fn render_aircraft_preview(
     height: usize,
     backdrop: u8,
     attitude: PreviewAttitude,
+    zoom_percent: i64,
+    raise_percent: i64,
 ) -> Option<AircraftPreview> {
     // No mission context at menu time: the neutral adaptation tuple keeps
     // colors unshifted, and the Green theater is parse_ai's default
@@ -151,11 +166,14 @@ pub(crate) fn render_aircraft_preview(
     let radius_y = (extent_y.1 - extent_y.0) / 2;
     let center_x = (extent_x.0 + extent_x.1) / 2;
     let center_y = (extent_y.0 + extent_y.1) / 2;
-    let camera_distance = (radius_x * 2)
+    let camera_distance = ((radius_x * 2)
         .max(radius_y * 6 / 5 * width as i64 / height as i64)
-        .clamp(25 * OBJ_SCALE, 400 * OBJ_SCALE);
+        .clamp(25 * OBJ_SCALE, 400 * OBJ_SCALE))
+        * zoom_percent.max(1)
+        / 100;
     let radius = radius_x.max(radius_y);
     let sink_offset = radius * attitude.sink_fifths / 5;
+    let raise_offset = radius * raise_percent / 100;
 
     // The synthetic portrait object: editorial three-quarter attitude, no
     // rotor spin, no lift (sharp rotor meshes), gear/bay rails at zero so
@@ -168,7 +186,7 @@ pub(crate) fn render_aircraft_preview(
         unit: None,
         x: -center_x,
         z: -camera_distance,
-        alt: -center_y - sink_offset,
+        alt: -center_y - sink_offset + raise_offset,
         flags: 0,
         damage: 0,
         hull: 0,
@@ -283,6 +301,8 @@ mod tests {
                     cell_h,
                     18,
                     attitude,
+                    100,
+                    0,
                 ) else {
                     eprintln!("{model_asset}: no render at yaw step {step}");
                     continue;
@@ -316,6 +336,8 @@ mod tests {
                 58,
                 18,
                 super::PreviewAttitude::FRONT,
+                100,
+                0,
             ) {
                 let mut magnified = vec![0u8; band.width * 2 * band.height * 2];
                 for row in 0..band.height * 2 {
@@ -336,6 +358,28 @@ mod tests {
                 .expect("png encodes");
                 std::fs::write(out_dir.join(format!("aircraft-band-{stem}.png")), png)
                     .expect("band sheet writes");
+            }
+            // The loadout plan view at its screen size, for orientation
+            // verification against the oracle's static artwork.
+            if let Some(top) = super::render_aircraft_preview(
+                &mut vfs,
+                model_asset,
+                &palette,
+                476,
+                403,
+                18,
+                super::PreviewAttitude::TOP,
+                100,
+                0,
+            ) {
+                let mut rgb = Vec::with_capacity(top.pixels.len() * 3);
+                for &index in &top.pixels {
+                    rgb.extend_from_slice(&palette[index as usize]);
+                }
+                let png = cg_harness::image_file::encode_png_rgb(top.width, top.height, &rgb)
+                    .expect("png encodes");
+                std::fs::write(out_dir.join(format!("aircraft-top-{stem}.png")), png)
+                    .expect("top sheet writes");
             }
         }
     }

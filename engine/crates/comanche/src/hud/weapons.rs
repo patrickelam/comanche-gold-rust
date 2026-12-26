@@ -539,6 +539,10 @@ pub struct WeaponStatusInput {
     pub count: i64,
     /// Stores rail `DAT_00490d80` analog, range `0..0x40000000`.
     pub stores_rail: u32,
+    /// Whether the subject airframe has the Comanche's internal weapons
+    /// bay. Bayless aircraft carry ordnance externally - always in firing
+    /// position - so their counts render primary regardless of the rail.
+    pub internal_bay: bool,
     /// `DAT_0043621f` analog: suppresses the Hellfire secondary fallback.
     pub hellfire_count_no_dim: bool,
     /// Control byte bit 0x80: target-priority mode.
@@ -563,12 +567,15 @@ pub fn weapon_count_width(state: u8) -> usize {
 
 /// Count/box colour selection, spec §5.2: the rail comparison is unsigned
 /// `>= 0x40000000` for primary. Hellfire states 3 and 6 suppress the
-/// secondary fallback when `hellfire_count_no_dim` is set.
+/// secondary fallback when `hellfire_count_no_dim` is set. A bayless
+/// airframe's externally-mounted stores are always in firing position,
+/// so they render primary at any rail position.
 pub fn weapon_count_uses_primary(input: &WeaponStatusInput) -> bool {
+    let rail_open = !input.internal_bay || input.stores_rail >= (1 << 30);
     match input.state {
         0 | 4 => true,
-        1 | 2 => input.stores_rail >= (1 << 30),
-        3 | 6 => input.hellfire_count_no_dim || input.stores_rail >= (1 << 30),
+        1 | 2 => rail_open,
+        3 | 6 => input.hellfire_count_no_dim || rail_open,
         _ => true,
     }
 }
@@ -614,8 +621,14 @@ pub fn draw_weapon_status_block(
             cell_top_y -= font.line_advance();
         } else {
             // Count on its own centred line, boxed per spec §5.3:
-            // `[start-gap-1, cell-1, cursor, cell+metric]`.
-            let count_text = format_oracle_count(input.count, weapon_count_width(state));
+            // `[start-gap-1, cell-1, cursor, cell+metric]`. The oracle's
+            // per-class widths assume its own store sizes; the roster's
+            // volume fits (a 192-round rocket truck) outgrow the missile
+            // byte width, so the field widens to the value's digit count
+            // rather than truncating the significant digits away.
+            let width = weapon_count_width(state)
+                .max(input.count.unsigned_abs().to_string().len());
+            let count_text = format_oracle_count(input.count, width);
             let count_pen = if weapon_count_uses_primary(input) {
                 colors.primary
             } else {

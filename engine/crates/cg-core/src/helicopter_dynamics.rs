@@ -546,10 +546,14 @@ fn integrate_airframe_impl(
         }
         // aa348 underside offset: `-unsigned_high_product(gear_rail * 0x77ffd) - 0xbfffd`.
         // At full deployment (0x50000000) this is the byte-decoded -0xe57fc
-        // contact plane used by player placement and ground contact.
+        // contact plane used by player placement and ground contact. The
+        // fuselage constant is the per-aircraft underside term: the oracle
+        // hardcodes 0xbfffd (9 feet) for the Comanche; larger airframes
+        // carry deeper mined values so their longer gear actually reaches
+        // the ground.
         dynamics.gear_offset = unsigned_high_product(dynamics.gear_channel, 491_517)
             .wrapping_neg()
-            .wrapping_sub(feet(9) as i32);
+            .wrapping_sub(vehicle.gear_underside);
     }
     // DAT_004a2d80 is a latch, not a fresh altitude test: consumers here
     // observe last tick's outcome. The latch itself is the pre-integration

@@ -127,8 +127,9 @@ export const api = {
     mission: string;
     modifiers?: Record<string, unknown>;
     enhanced_rockets?: boolean;
-    advanced_cannon?: boolean;
+    enhanced_cannon?: boolean;
     allow_enhanced_render_distance?: boolean;
+    allow_aircraft_selection?: boolean;
     /** Creation-time gameplay tuning in the `modifiers.tuning` wire shape;
      *  omitted values inherit the server's persisted last-used profile. */
     gameplay_tuning?: Record<string, unknown> | null;
@@ -139,7 +140,7 @@ export const api = {
   }) => apiRequest<{ id: number }>("/api/lobbies", { method: "POST", body: JSON.stringify(body) }),
   /** Partial update of a waiting lobby's settings; the server rejects
    *  edits while an epoch is running, refuses to enable enhanced_rockets
-   *  or advanced_cannon while an incapable player is seated, requires every joined player
+   *  or enhanced_cannon while an incapable player is seated, requires every joined player
    *  to advertise `gameplay_tuning` for a non-stock tuning profile, and
    *  rebuilds the servable bundle for a `mission` swap (both tuning and
    *  mission changes clear all ready flags). */
@@ -148,8 +149,9 @@ export const api = {
     body: {
       name?: string;
       enhanced_rockets?: boolean;
-      advanced_cannon?: boolean;
+      enhanced_cannon?: boolean;
       allow_enhanced_render_distance?: boolean;
+      allow_aircraft_selection?: boolean;
       gameplay_tuning?: Record<string, unknown> | null;
       mission?: string;
     },

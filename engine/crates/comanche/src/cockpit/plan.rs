@@ -55,6 +55,13 @@ pub(crate) struct CockpitLayout {
     /// viewport. Large square custom displays look better when that page is
     /// allowed to use the full supplied rectangle.
     pub rotor_instrument_fill_height: bool,
+    /// The artwork carries transparent openings below `world_bottom` (chin
+    /// or foot windows), so the world render aperture must extend to the
+    /// frame bottom. The voxel fan is linear in scanline quantum and
+    /// zero-anchored at the unextended aperture center, so the continuation
+    /// rows are geometrically exact as long as the camera horizon stays
+    /// anchored to the unextended center.
+    pub extend_aperture_to_frame_bottom: bool,
     pub panel_extension: PanelExtension,
 }
 
@@ -153,6 +160,14 @@ pub(crate) enum CockpitElement {
     /// transparent display opening, not the outer bezel extent.
     DisplayBezel {
         display: DesignRect,
+    },
+    /// Punch a transparent opening through everything painted so far by
+    /// filling the polygon with the transparent zero key. Ordering matters:
+    /// later elements paint back over the opening, so window frames and
+    /// bezels must follow the erase. Used for chin/foot windows that open
+    /// the lower panel corners to the outside world.
+    ErasePolygon {
+        points: Vec<(i32, i32)>,
     },
     /// Static text baked into the panel skin. Dynamic cockpit data belongs in
     /// the runtime instrument/MFD passes, not in this generated artwork.
@@ -470,6 +485,37 @@ fn assign_zones(
     }
 }
 
+/// Horizontal cockpit-art displacement in screen pixels for a seat lateral
+/// offset in model-attachment units. Positive lateral - the right seat -
+/// moves the panel artwork left: the pilot eye sits right of the airframe
+/// centerline while the panel stays fixed to the airframe, so the panel
+/// appears shifted opposite the seat. The 2500-units-per-design-pixel ratio
+/// is a presentation tunable, not a geometric derivation - a physically exact
+/// angular shift would push half the panel off screen.
+pub(crate) fn seat_art_shift_px(lateral: i32, width: usize) -> i32 {
+    -((lateral as i64 * width as i64) / (2500 * 640)) as i32
+}
+
+/// Shift indexed pixel rows horizontally by `shift` pixels (positive moves
+/// content right). Vacated columns fall back to the transparent zero key so
+/// the pilot-side screen edge opens additional outside visibility instead of
+/// smearing panel edge pixels.
+pub(crate) fn shift_rows_horizontal(pixels: &mut [u8], width: usize, shift: i32) {
+    if width == 0 || shift == 0 {
+        return;
+    }
+    let magnitude = (shift.unsigned_abs() as usize).min(width);
+    for row in pixels.chunks_exact_mut(width) {
+        if shift > 0 {
+            row.copy_within(0..width - magnitude, magnitude);
+            row[..magnitude].fill(0);
+        } else {
+            row.copy_within(magnitude..width, 0);
+            row[width - magnitude..].fill(0);
+        }
+    }
+}
+
 /// Render one cockpit vector plan into the same normal/zone pixel channels
 /// consumed by the oracle cockpit compositor. Index zero remains transparent.
 pub(crate) fn render_plan(
@@ -479,12 +525,13 @@ pub(crate) fn render_plan(
     height: usize,
     palette: &[[u8; 3]; 256],
     fonts: &hud::HudFonts,
+    adaptation: (u8, u8, [u8; 3]),
 ) -> (Vec<u8>, Vec<u8>) {
     let forward_extra_rows = (height + 16) >> 5;
     let packed_height = height + forward_extra_rows;
     let mut normal = vec![0u8; width * packed_height];
     let mut zones = vec![0u8; width * packed_height];
-    let pens = Pens::resolve(palette, &plan.theme);
+    let pens = Pens::resolve(palette, &plan.theme, adaptation);
     {
         let mut canvas = Canvas {
             pixels: &mut normal,
@@ -570,6 +617,9 @@ pub(crate) fn render_plan(
                 CockpitElement::DisplayBezel { display } => {
                     display_bezel(&mut canvas, display, pens);
                 }
+                CockpitElement::ErasePolygon { ref points } => {
+                    canvas.fill_poly(points, 0);
+                }
                 CockpitElement::StaticText { .. } => {}
             }
         }
@@ -623,6 +673,7 @@ mod tests {
             left_display: DesignRect::new(100, 300, 150, 120),
             right_display: DesignRect::new(390, 300, 150, 120),
             rotor_instrument_fill_height: true,
+            extend_aperture_to_frame_bottom: false,
             panel_extension: PanelExtension::RepeatBottomRow,
         }
     }

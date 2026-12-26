@@ -27,9 +27,10 @@ pub(crate) const SCOBRA_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 360,
-    left_display: DesignRect::new(72, 338, 128, 114),
-    right_display: DesignRect::new(440, 338, 128, 114),
+    left_display: DesignRect::new(110, 322, 165, 112),
+    right_display: DesignRect::new(365, 322, 165, 112),
     rotor_instrument_fill_height: true,
+    extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
 
@@ -91,60 +92,65 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     elements.extend([
         poly(
-            &[(88, 0), (121, 0), (213, 166), (226, 296), (199, 296), (188, 170)],
+            &[
+                (70, 0),
+                (112, 0),
+                (145, 55),
+                (170, 112),
+                (198, 178),
+                (229, 244),
+                (252, 296),
+                (224, 296),
+                (199, 238),
+                (171, 174),
+                (143, 111),
+                (116, 55),
+                (90, 0),
+            ],
             PanelDark,
         ),
         poly(
-            &[(519, 0), (552, 0), (452, 170), (441, 296), (414, 296), (427, 166)],
+            &[
+                (570, 0),
+                (528, 0),
+                (495, 55),
+                (470, 112),
+                (442, 178),
+                (411, 244),
+                (388, 296),
+                (416, 296),
+                (441, 238),
+                (469, 174),
+                (497, 111),
+                (524, 55),
+                (550, 0),
+            ],
             PanelDark,
         ),
-        poly(&[(188, 158), (452, 158), (461, 174), (179, 174)], PanelDark),
-        poly(&[(224, 170), (249, 170), (304, 296), (281, 296)], PanelDark),
-        poly(&[(391, 170), (416, 170), (359, 296), (336, 296)], PanelDark),
-        poly(&[(286, 169), (303, 169), (303, 300), (286, 300)], PanelDark),
-        poly(&[(337, 169), (354, 169), (354, 300), (337, 300)], PanelDark),
-        thick_line(103, 2, 194, 160, 3, PanelLight),
-        thick_line(537, 2, 446, 160, 3, PanelLight),
-        thick_line(191, 165, 449, 165, 2, Rubber),
-        thick_line(244, 174, 294, 292, 2, Rubber),
-        thick_line(396, 174, 346, 292, 2, Rubber),
-        line(295, 174, 295, 292, PanelLight),
-        line(345, 174, 345, 292, PanelLight),
-        line(303, 174, 303, 292, Rubber),
-        line(337, 174, 337, 292, Rubber),
-        CockpitElement::RivetLine {
-            x0: 109,
-            y0: 15,
-            x1: 200,
-            y1: 151,
-            count: 6,
-            paint: Edge,
-        },
-        CockpitElement::RivetLine {
-            x0: 531,
-            y0: 15,
-            x1: 440,
-            y1: 151,
-            count: 6,
-            paint: Edge,
-        },
-        CockpitElement::RivetLine {
-            x0: 238,
-            y0: 184,
-            x1: 287,
-            y1: 284,
-            count: 5,
-            paint: Edge,
-        },
-        CockpitElement::RivetLine {
-            x0: 402,
-            y0: 184,
-            x1: 353,
-            y1: 284,
-            count: 5,
-            paint: Edge,
-        },
+        poly(
+            &[(180, 158), (240, 145), (400, 145), (460, 158), (452, 172), (398, 161), (242, 161), (188, 172)],
+            PanelDark,
+        ),
+        thick_line(191, 162, 240, 149, 2, Rubber),
+        thick_line(240, 149, 400, 149, 2, Rubber),
+        thick_line(400, 149, 449, 162, 2, Rubber),
     ]);
+    for (x, y) in [
+        (104, 25),
+        (128, 65),
+        (150, 110),
+        (175, 160),
+        (201, 211),
+        (229, 260),
+        (536, 25),
+        (512, 65),
+        (490, 110),
+        (465, 160),
+        (439, 211),
+        (411, 260),
+    ] {
+        elements.push(circle(x, y, 2, Edge));
+    }
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -205,6 +211,14 @@ fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
             dark: PanelDark,
             light: Panel,
         },
+        poly(
+            &[(95, 287), (545, 287), (572, 302), (584, 328), (574, 343), (553, 319), (530, 307), (110, 307), (87, 319), (66, 343), (56, 328), (68, 302)],
+            Rubber,
+        ),
+        poly(
+            &[(110, 293), (530, 293), (552, 305), (560, 321), (548, 325), (527, 313), (113, 313), (92, 325), (80, 321), (88, 305)],
+            PanelDark,
+        ),
         poly(&[(214, 313), (426, 313), (418, 540), (222, 540)], PanelDark),
         line(214, 313, 222, 520, Edge),
         line(426, 313, 418, 520, Edge),
@@ -220,64 +234,57 @@ fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
 fn push_center_instruments(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     elements.extend([
-        rect(218, 309, 422, 337, Panel),
-        outline(218, 309, 422, 337, Edge),
-        gauge(247, 324, 13, -0.7),
-        gauge(294, 324, 13, 0.4),
-        gauge(346, 324, 13, 1.1),
-        gauge(393, 324, 13, 2.4),
-        rect(308, 315, 332, 333, Black),
-        outline(308, 315, 332, 333, Edge),
-        gauge(270, 376, 27, -0.4),
-        gauge(370, 376, 27, 0.8),
-        gauge(270, 437, 27, 1.7),
-        gauge(370, 437, 27, -2.0),
-        circle(320, 377, 8, Black),
-        ring(320, 377, 8, Edge),
-        circle(320, 405, 8, Black),
-        ring(320, 405, 8, Edge),
-        circle(320, 433, 8, Black),
-        ring(320, 433, 8, Edge),
-        rect(304, 454, 336, 468, Black),
-        outline(304, 454, 336, 468, Edge),
+        rect(195, 299, 445, 318, PanelDark),
+        outline(195, 299, 445, 318, Edge),
+        circle(320, 309, 9, Black),
+        ring(320, 309, 9, Edge),
+        rect(286, 438, 354, 477, PanelDark),
+        outline(286, 438, 354, 477, Edge),
+        rect(296, 443, 344, 454, Black),
+        outline(296, 443, 344, 454, Edge),
     ]);
-    for index in 0..3 {
-        let y = 348 + index * 32;
+    for index in 0..8 {
+        let x = 207 + index * 28;
         elements.extend([
-            rect(214, y, 232, y + 15, Black),
-            outline(214, y, 232, y + 15, Edge),
-            rect(408, y, 426, y + 15, Black),
-            outline(408, y, 426, y + 15, Edge),
+            rect(x, 304, x + 20, 314, Black),
+            outline(x, 304, x + 20, 314, PanelLight),
         ]);
+    }
+    for row in 0..3 {
+        for column in 0..4 {
+            let x = 294 + column * 14;
+            let y = 459 + row * 7;
+            elements.push(rect(x, y, x + 10, y + 4, if row == 0 { PanelLight } else { Black }));
+        }
     }
 }
 
 fn push_side_equipment(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     elements.extend([
-        CockpitElement::HazardStripes {
-            x0: 8,
-            y0: 386,
-            x1: 48,
-            y1: 414,
-        },
-        gauge(38, 438, 19, -0.9),
-        rect(12, 337, 54, 361, Black),
-        outline(12, 337, 54, 361, Edge),
-        rect(19, 344, 47, 354, PanelDark),
-        rect(586, 337, 628, 361, Black),
-        outline(586, 337, 628, 361, Edge),
-        rect(593, 344, 621, 354, PanelDark),
-        gauge(602, 438, 19, 2.3),
+        circle(69, 367, 22, Black),
+        ring(69, 367, 22, Edge),
+        ring(69, 367, 15, PanelDark),
+        circle(571, 367, 22, Black),
+        ring(571, 367, 22, Edge),
+        ring(571, 367, 15, PanelDark),
+        rect(22, 405, 84, 466, PanelDark),
+        outline(22, 405, 84, 466, Edge),
+        rect(556, 405, 618, 466, PanelDark),
+        outline(556, 405, 618, 466, Edge),
     ]);
-    for index in 0..4 {
-        let y = 421 + index * 13;
-        elements.extend([
-            rect(9, y, 28, y + 7, Black),
-            outline(9, y, 28, y + 7, Edge),
-            rect(612, y, 631, y + 7, Black),
-            outline(612, y, 631, y + 7, Edge),
-        ]);
+    for row in 0..4 {
+        for column in 0..2 {
+            let lx = 32 + column * 25;
+            let rx = 566 + column * 25;
+            let y = 414 + row * 12;
+            elements.extend([
+                rect(lx, y, lx + 18, y + 7, Black),
+                outline(lx, y, lx + 18, y + 7, PanelLight),
+                rect(rx, y, rx + 18, y + 7, Black),
+                outline(rx, y, rx + 18, y + 7, PanelLight),
+            ]);
+        }
     }
 }
 
@@ -293,12 +300,6 @@ pub(crate) fn scobra_plan() -> CockpitPlan {
         },
         CockpitElement::DisplayBezel {
             display: SCOBRA_LAYOUT.right_display,
-        },
-        CockpitElement::StaticText {
-            center_x: 320,
-            y: 315,
-            text: "AH-1W",
-            paint: Paint::GreenDim,
         },
     ]);
     CockpitPlan {

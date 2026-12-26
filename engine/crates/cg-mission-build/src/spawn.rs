@@ -714,19 +714,23 @@ pub fn spawn_mission_objects(
     spawned
 }
 
-/// The single-player airborne-death morph unconditionally binds type table
-/// record 0x10 (`mov ebx,0x1000; add ebx,0x42e204` at 004aad73) - the
-/// mission type list's fixed FALL wreck slot (`deadcoma`/`deadefam`). The
-/// player's simulated registration carries no adjacent DEAD* pair; this
-/// binds record 0x10's parsed facts so `retemplate_dead_visual` seeds the
-/// wreck's collision extents from the same source the oracle uses. Only the
-/// header dwords matter, so the part model is parsed without texture
-/// loading.
+/// The single-player airborne-death morph binds a fixed FALL wreck record
+/// (`mov ebx,0x1000; add ebx,0x42e204` at 004aad73 binds 0x10) - the
+/// mission type list's crash slots: 0x10 is the Comanche hull wreck
+/// (`deadcoma`/`deadefam`), 0x0e the generic helicopter wreck (`deadcopt`)
+/// every NPC helicopter morphs onto. Comanche-family airframes keep the
+/// oracle's 0x10; any other flown hull morphs onto the generic record
+/// exactly like the NPCs of its type do. The player's simulated
+/// registration carries no adjacent DEAD* pair; this binds the record's
+/// parsed facts so `retemplate_dead_visual` seeds the wreck's collision
+/// extents from the same source the oracle uses. Only the header dwords
+/// matter, so the part model is parsed without texture loading.
 pub(crate) fn fixed_fall_dead_registration(
     assets: &mut dyn AssetSource,
     mission: &cg_mission::Mission,
+    type_index: usize,
 ) -> Option<DeadTypeRegistration> {
-    let name = mission.ai_files.get(16)?;
+    let name = mission.ai_files.get(type_index)?;
     let ai_bytes = assets.extract(&format!("{name}.AI")).ok()??;
     let theater = cg_mission::Theater::from_camo(&mission.header.terrain_camo)
         .unwrap_or(cg_mission::Theater::Green);
@@ -746,7 +750,7 @@ pub(crate) fn fixed_fall_dead_registration(
             })
         });
     Some(DeadTypeRegistration {
-        type_index: 16,
+        type_index: type_index as u32,
         family,
         flags: cg_mission::object_type_flags(&objtype),
         hit_points: i64::from(objtype.hit_points),

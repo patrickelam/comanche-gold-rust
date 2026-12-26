@@ -90,6 +90,7 @@ pub(crate) fn viewport_rects_for_style(
     style: CockpitStyle,
     width: i32,
     height: i32,
+    seat_lateral: i32,
 ) -> mfd::CockpitViewportRects {
     let mut rects = mfd::cockpit_viewport_rects(width, height);
     let Some(profile) = custom_profile_for_style(style) else {
@@ -102,8 +103,14 @@ pub(crate) fn viewport_rects_for_style(
         w: width,
         h: scale_design_length(layout.world_bottom, height, layout.design_height),
     };
+    // The live display content moves with the shifted panel artwork: the MFD
+    // screens are physically part of the airframe-fixed panel, so a lateral
+    // seat displaces them exactly like the surrounding bezels.
+    let shift = crate::cockpit_plan::seat_art_shift_px(seat_lateral, width.max(0) as usize);
     rects.left_panel = scale_design_rect(&layout, layout.left_display, width, height);
+    rects.left_panel.x += shift;
     rects.right_panel = scale_design_rect(&layout, layout.right_display, width, height);
+    rects.right_panel.x += shift;
     rects
 }
 
@@ -112,6 +119,15 @@ pub(crate) fn viewport_rects_for_style(
 pub(crate) fn rotor_instrument_fill_height(style: CockpitStyle) -> bool {
     custom_profile_for_style(style)
         .map(|profile| profile.layout.rotor_instrument_fill_height)
+        .unwrap_or(false)
+}
+
+/// Whether this cockpit family's artwork carries transparent openings below
+/// the world aperture bottom (chin/foot windows), requiring the world render
+/// to extend its clipped aperture to the frame bottom.
+pub(crate) fn aperture_extends_to_frame_bottom(style: CockpitStyle) -> bool {
+    custom_profile_for_style(style)
+        .map(|profile| profile.layout.extend_aperture_to_frame_bottom)
         .unwrap_or(false)
 }
 
@@ -124,19 +140,25 @@ pub(crate) fn build_panel_for_style(
     height: usize,
     palette: &[[u8; 3]; 256],
     fonts: &hud::HudFonts,
+    adaptation: (u8, u8, [u8; 3]),
+    seat_lateral: i32,
 ) -> Option<cockpit_light::CockpitPanel> {
     let profile = custom_profile_for_style(style)?;
     let plan = profile.plan();
     let forward_extra_rows = (height + 16) >> 5;
     let packed_height = height + forward_extra_rows;
-    let (normal, zones) = crate::cockpit_plan::render_plan(
+    let (mut normal, mut zones) = crate::cockpit_plan::render_plan(
         &profile.layout,
         &plan,
         width,
         height,
         palette,
         fonts,
+        adaptation,
     );
+    let shift = crate::cockpit_plan::seat_art_shift_px(seat_lateral, width);
+    crate::cockpit_plan::shift_rows_horizontal(&mut normal, width, shift);
+    crate::cockpit_plan::shift_rows_horizontal(&mut zones, width, shift);
     Some(cockpit_light::build_panel(
         width,
         packed_height,
@@ -205,7 +227,7 @@ mod tests {
 
     #[test]
     fn apache_rectangles_match_reference_layout_at_640x480() {
-        let rects = viewport_rects_for_style(CockpitStyle::Apache, 640, 480);
+        let rects = viewport_rects_for_style(CockpitStyle::Apache, 640, 480, 0);
         assert_eq!(rects.forward_world.h, 370);
         assert_eq!((rects.left_panel.x, rects.left_panel.y), (148, 330));
         assert_eq!((rects.left_panel.w, rects.left_panel.h), (124, 122));
@@ -215,7 +237,7 @@ mod tests {
 
     #[test]
     fn apache_display_slots_scale_together_at_high_resolution() {
-        let rects = viewport_rects_for_style(CockpitStyle::Apache, 1900, 1200);
+        let rects = viewport_rects_for_style(CockpitStyle::Apache, 1900, 1200, 0);
         assert_eq!(rects.forward_world.h, 925);
         assert_eq!((rects.left_panel.x, rects.left_panel.y), (439, 825));
         assert_eq!((rects.left_panel.w, rects.left_panel.h), (369, 305));
@@ -226,7 +248,7 @@ mod tests {
     #[test]
     fn stock_comanche_layout_is_not_rewritten_by_custom_registry() {
         let stock = mfd::cockpit_viewport_rects(640, 480);
-        assert_eq!(viewport_rects_for_style(CockpitStyle::Comanche, 640, 480), stock);
+        assert_eq!(viewport_rects_for_style(CockpitStyle::Comanche, 640, 480, 0), stock);
     }
 
     #[test]
@@ -242,6 +264,7 @@ mod tests {
             480,
             &palette,
             &fonts,
+            (128, 128, [128; 3]),
         );
         let at = |x: usize, y: usize| normal[y * 640 + x];
         assert_eq!(at(200, 350), 0, "left CRT aperture stays transparent");
@@ -270,12 +293,97 @@ mod tests {
             height,
             &palette,
             &fonts,
+            (128, 128, [128; 3]),
         );
-        let rects = viewport_rects_for_style(CockpitStyle::Apache, width as i32, height as i32);
+        let rects =
+            viewport_rects_for_style(CockpitStyle::Apache, width as i32, height as i32, 0);
         for rect in [rects.left_panel, rects.right_panel] {
             let x = (rect.x + rect.w / 2) as usize;
             let y = (rect.y + rect.h / 2) as usize;
             assert_eq!(normal[y * width + x], 0, "display center remains transparent");
         }
+    }
+
+    #[test]
+    fn lateral_seat_shifts_display_rectangles_opposite_the_seat() {
+        // Blackhawk-class right-seat offset: the panel and its live display
+        // rectangles move left; a left-seat offset moves them right. Zero
+        // preserves the centerline layout exactly.
+        let right_seat = viewport_rects_for_style(CockpitStyle::Blackhawk, 640, 480, 150_000);
+        let centerline = viewport_rects_for_style(CockpitStyle::Blackhawk, 640, 480, 0);
+        let left_seat = viewport_rects_for_style(CockpitStyle::Blackhawk, 640, 480, -150_000);
+        assert!(right_seat.left_panel.x < centerline.left_panel.x);
+        assert!(right_seat.right_panel.x < centerline.right_panel.x);
+        assert!(left_seat.left_panel.x > centerline.left_panel.x);
+        assert_eq!(
+            centerline.left_panel.x - right_seat.left_panel.x,
+            left_seat.left_panel.x - centerline.left_panel.x,
+            "shift magnitude mirrors for symmetric seat offsets"
+        );
+    }
+
+    #[test]
+    fn shifted_panel_display_holes_still_align_with_shifted_rectangles() {
+        let palette = test_palette();
+        let fonts = empty_fonts();
+        let profile = custom_profile_for_style(CockpitStyle::Blackhawk).unwrap();
+        let plan = profile.plan();
+        let (width, height) = (640usize, 480usize);
+        let seat = 150_000;
+        let (mut normal, _zones) = crate::cockpit_plan::render_plan(
+            &profile.layout,
+            &plan,
+            width,
+            height,
+            &palette,
+            &fonts,
+            (128, 128, [128; 3]),
+        );
+        let shift = crate::cockpit_plan::seat_art_shift_px(seat, width);
+        crate::cockpit_plan::shift_rows_horizontal(&mut normal, width, shift);
+        let rects = viewport_rects_for_style(CockpitStyle::Blackhawk, 640, 480, seat);
+        assert_ne!(shift, 0, "nonzero lateral produces a nonzero shift");
+        for rect in [rects.left_panel, rects.right_panel] {
+            let x = (rect.x + rect.w / 2) as usize;
+            let y = (rect.y + rect.h / 2) as usize;
+            assert_eq!(
+                normal[y * width + x],
+                0,
+                "shifted display center remains transparent at the shifted rectangle"
+            );
+        }
+    }
+
+    #[test]
+    fn night_adaptation_casts_procedural_theme_colors() {
+        // C1M2-class night adaptation: deep green color cast. Procedural
+        // cockpit pens must acquire the cast exactly like the retail PCX
+        // artwork palettes do - before adaptation the neutral gray panel
+        // colors matched into the master palette unmodified.
+        let mut palette = [[0u8; 3]; 256];
+        for index in 1..256 {
+            let value = index as u8;
+            palette[index] = [value, value, value];
+        }
+        palette[77] = [40, 120, 60];
+        let theme = crate::cockpit_canvas::CockpitTheme {
+            black: [10, 10, 12],
+            panel_dark: [32, 34, 38],
+            panel: [48, 50, 54],
+            panel_light: [70, 72, 76],
+            edge: [90, 92, 96],
+            rubber: [20, 20, 22],
+            green: [60, 220, 90],
+            green_dim: [30, 110, 45],
+            amber: [230, 170, 40],
+            red: [220, 60, 40],
+            white: [220, 220, 220],
+        };
+        let day = crate::cockpit_canvas::Pens::resolve(&palette, &theme, (128, 128, [128; 3]));
+        let night = crate::cockpit_canvas::Pens::resolve(&palette, &theme, (90, 129, [60, 180, 80]));
+        assert_ne!(
+            day.panel, night.panel,
+            "night adaptation recolors even neutral panel grays"
+        );
     }
 }

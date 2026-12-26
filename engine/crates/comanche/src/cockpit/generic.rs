@@ -188,6 +188,7 @@ pub(crate) const PLACEHOLDER_LAYOUT: CockpitLayout = CockpitLayout {
     left_display: DesignRect::new(141, 322, 138, 136),
     right_display: DesignRect::new(360, 322, 138, 136),
     rotor_instrument_fill_height: true,
+    extend_aperture_to_frame_bottom: false,
     panel_extension: super::plan::PanelExtension::RepeatBottomRow,
 };
 

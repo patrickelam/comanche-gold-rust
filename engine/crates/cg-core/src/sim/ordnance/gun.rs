@@ -398,13 +398,24 @@ impl Sim {
         // refresh resolved a source, which in live-link mode is the same
         // valid-target predicate as `target_snapshot` (no source → no
         // gate → no draw, but the stale link still clears).
+        //
+        // Rest lanes: with no lock the oracle parks the gun on boresight.
+        // A mount whose azimuth window is shifted off the nose (a door
+        // gunner) cannot physically rest at boresight, so the rest lane
+        // is the azimuth window's center instead. For the stock symmetric
+        // window the center is zero and the lanes are bit-identical to
+        // the oracle's zeros.
+        let rest_azimuth = ((i64::from(self.player_vehicle.gun_azimuth_min)
+            + i64::from(self.player_vehicle.gun_azimuth_max))
+            / 2) as i32;
+        let rest_lanes = (rest_azimuth, 0, 0, 0);
         let desired = write_desired
             .then(|| {
                 if target_snapshot.is_some() && avionics <= 5 {
                     let draw = cg_mission::ai::advance_oracle_rng(&mut self.wind.rng);
                     if (draw & 63) == 0 || avionics <= 0 {
                         self.current_target = None;
-                        return Some((0, 0, 0, 0));
+                        return Some(rest_lanes);
                     }
                 }
                 Some(if let Some((target_x, target_z, target_alt, profile, target_vx, target_vz, target_vy)) = target_snapshot {
@@ -432,7 +443,7 @@ impl Sim {
                 // deterministic fixed-point refinements re-estimate range and
                 // time to the lead point. Rockets keep the oracle direct
                 // line-of-sight channel and never consume this correction.
-                if self.advanced_cannon && !rocket_class {
+                if self.enhanced_cannon && !rocket_class {
                     let relative_vx = target_vx - (player_vx >> 1);
                     let relative_vz = target_vz - (player_vz >> 1);
                     let relative_vy = target_vy - (player_vy >> 1);
@@ -507,7 +518,7 @@ impl Sim {
                 };
                 // Host aim-height enhancements. Enhanced rockets keep the
                 // fixed 75%-height aim point and every stock channel keeps
-                // the oracle centre. The advanced cannon instead probes the
+                // the oracle centre. The enhanced cannon instead probes the
                 // solved ballistic arc against the terrain heightfield and
                 // raises the aim point only as far as the lowest target
                 // height whose round clears the ground - the same lead idea
@@ -518,7 +529,7 @@ impl Sim {
                     } else {
                         profile.vertical_center()
                     }
-                } else if self.selected_weapon == WeaponSlot::Cannon && self.advanced_cannon {
+                } else if self.selected_weapon == WeaponSlot::Cannon && self.enhanced_cannon {
                     match self.flight.as_ref() {
                         Some(flight) => {
                             let terrain = &*flight.terrain_height;
@@ -591,22 +602,38 @@ impl Sim {
                 // LAB_004ab374 fall-through: an unresolved source releases
                 // a stale link (dead/unflagged target or dangling id).
                 self.current_target = None;
-                (0, 0, 0, 0)
+                rest_lanes
             })
             })
             .flatten();
 
         let trainable_cannon = self.player_vehicle.trainable_cannon;
+        let fixed_tilt = self.player_vehicle.cannon_fixed_tilt;
+        let fixed_arc = self.player_vehicle.cannon_fixed_arc;
         if let Some(player) = self.objects.get_mut(player_id) {
             let dynamics = &mut player.dynamics;
             if let Some((desired_azimuth, desired_elevation, desired_rocket_pitch, desired_rocket_yaw)) = desired {
                 // Fixed-gun airframes clamp both cannon servo commands to
-                // boresight: the positional chase then converges the gun to
-                // zero articulation and rounds leave on the nose attitude.
+                // the bore: the positional chase then converges the gun to
+                // zero azimuth articulation, with any configured fixed
+                // boresight tilt standing in for zero elevation, so rounds
+                // leave on the tilted bore. A nonzero fixed arc lets the
+                // fire-control solution steer the bore by a few degrees in
+                // every direction - the flexible-mount fine aim real
+                // mostly-fixed chin guns carry - with elevation centered
+                // on the tilt so the rest position stays the bore exactly.
                 // Rocket aim offsets are independent of gun articulation
                 // and stay live either way.
-                dynamics.desired_gun_azimuth = if trainable_cannon { desired_azimuth } else { 0 };
-                dynamics.desired_gun_elevation = if trainable_cannon { desired_elevation } else { 0 };
+                dynamics.desired_gun_azimuth = if trainable_cannon {
+                    desired_azimuth
+                } else {
+                    desired_azimuth.clamp(-fixed_arc, fixed_arc)
+                };
+                dynamics.desired_gun_elevation = if trainable_cannon {
+                    desired_elevation
+                } else {
+                    fixed_tilt + desired_elevation.clamp(-fixed_arc, fixed_arc)
+                };
                 dynamics.desired_rocket_pitch_offset = desired_rocket_pitch;
                 dynamics.desired_rocket_yaw_offset = desired_rocket_yaw;
             }

@@ -178,7 +178,7 @@ impl CollisionProfile {
     /// Raised aim point for the host gameplay enhancements: 75% of the way
     /// from `lower_extent` to `upper_extent` - a quarter-height above the
     /// oracle centre. Applied only to the player fire-control channels the
-    /// `advanced_cannon`/`enhanced_rockets` options consume; the advanced
+    /// `enhanced_cannon`/`enhanced_rockets` options consume; the advanced
     /// cannon resolves its own terrain-clearing aim height and does not
     /// use this fixed offset.
     pub fn vertical_aim_upper(self) -> i64 {
@@ -914,7 +914,7 @@ pub struct Sim {
     /// setup configuration every peer resolves identically before tick 0.
     pub enhanced_rockets: bool,
     /// Host gameplay enhancement installed once at mission setup
-    /// (`[enhancements] advanced_cannon` in the host config file, or the
+    /// (`[enhancements] enhanced_cannon` in the host config file, or the
     /// lobby START modifiers in multiplayer). When true the player cannon
     /// fire-control solution probes the solved ballistic arc against the
     /// terrain heightfield and raises its aim point only as far as the
@@ -923,7 +923,7 @@ pub struct Sim {
     /// velocity inherited by cannon rounds; when false every cannon code
     /// path is bit-identical to stock. Not part of the sim digest - it is
     /// setup configuration every peer resolves identically before tick 0.
-    pub advanced_cannon: bool,
+    pub enhanced_cannon: bool,
     /// Optional per-group gameplay tuning (health / targeting distance /
     /// finite ammo / weapon-category toggles) installed once before tick 0
     /// from the host `[tuning]` config section or the lobby START
@@ -1234,7 +1234,7 @@ impl Sim {
             efams: false,
             mission_efams: false,
             enhanced_rockets: false,
-            advanced_cannon: false,
+            enhanced_cannon: false,
             tuning: GameplayTuning::stock(),
             player_theater: Theater::Green,
             missile_states: std::collections::HashMap::new(),

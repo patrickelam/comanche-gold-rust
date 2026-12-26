@@ -44,6 +44,9 @@ pub struct RosterEntry {
     /// Server-mirrored per-player preflight stores; absent uses the
     /// mission-header default loadout.
     pub loadout: Option<cg_mission::LoadoutStores>,
+    /// Server-mirrored per-player aircraft selection (embedded shared
+    /// roster id); absent flies the oracle Comanche.
+    pub aircraft: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +68,9 @@ pub struct JoinAccept {
     /// pre-enhancement servers - default-deny.
     #[allow(dead_code)]
     pub allow_enhanced_render_distance: bool,
+    /// Lobby gameplay permission: players may select non-Comanche
+    /// aircraft. Defaults false on pre-selection servers - default-deny.
+    pub allow_aircraft_selection: bool,
     /// UDP data-channel port advertised by the server; `None` keeps the
     /// whole protocol on TCP (older servers).
     pub udp_port: Option<u16>,
@@ -125,6 +131,10 @@ pub struct StartInfo {
     /// when true.
     /// Defaults false on pre-enhancement servers - default-deny.
     pub allow_enhanced_render_distance: bool,
+    /// Lobby gameplay permission locked at START: non-Comanche roster
+    /// aircraft apply only when true. Defaults false on pre-selection
+    /// servers - default-deny.
+    pub allow_aircraft_selection: bool,
 }
 
 /// Lobby and lifecycle traffic surfaced to the caller between presented quanta.
@@ -445,6 +455,7 @@ fn test_client_pair() -> (NetClient, TcpStream) {
             min_players: 1,
             roster: Vec::new(),
             allow_enhanced_render_distance: false,
+            allow_aircraft_selection: false,
             udp_port: None,
             udp_token: None,
         },
@@ -482,6 +493,7 @@ fn test_start_info() -> StartInfo {
         modifiers: LobbyModifiers::default(),
         roster: Vec::new(),
         allow_enhanced_render_distance: false,
+        allow_aircraft_selection: false,
     }
 }
 

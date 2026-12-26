@@ -395,6 +395,15 @@ impl Sim {
         // for the Comanche's 1.0. Other airframes are louder; nothing in the
         // oracle is stealthier than the Comanche baseline geometry.
         let radius = ((radius as u64 * self.player_vehicle.detection_scale as u32 as u64) >> 16) as u32;
+        // Large unshaped airframes carry a detection floor: nap-of-earth
+        // flight compresses their signature but can never hide a flying
+        // barn completely. Stock zero leaves the oracle lane untouched;
+        // special-command suppression still hides the aircraft fully.
+        let radius = if self.signature_suppression_countdown != 0 {
+            radius
+        } else {
+            radius.max(self.player_vehicle.stealth_floor as u32)
+        };
         if let Some(state) = self.destruction.get_mut(&key) {
             state.detection_radius = radius;
         }

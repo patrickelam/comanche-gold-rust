@@ -123,3 +123,4 @@ fn active_waypoint_cursor_advances_only_on_active_capture_and_wraps() {
     }
     assert_eq!(sim.active_waypoint, 0, "final occupied ordinal links back to zero");
 }
+

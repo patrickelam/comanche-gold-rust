@@ -309,6 +309,12 @@ pub(crate) struct MissionSession {
     /// mission header.
     pub(crate) cockpit_adaptation: (u8, u8, [u8; 3]),
     pub(crate) cockpit_style: crate::cli_config::CockpitStyle,
+    /// Pilot seat lateral displacement in model-attachment units from the
+    /// flown airframe's vehicle profile. Drives the horizontal panel-art
+    /// displacement and the matching live-display rectangle shift so
+    /// side-by-side airframes present the panel off-center opposite the
+    /// pilot's seat.
+    pub(crate) seat_lateral_offset: i32,
     pub(crate) cockpit: Option<CockpitPanel>,
     pub(crate) cockpit_left: Option<CockpitPanel>,
     pub(crate) cockpit_right: Option<CockpitPanel>,
@@ -616,6 +622,7 @@ impl MissionSession {
             self.cockpit_style,
             width as i32,
             height as i32,
+            self.seat_lateral_offset,
         )
         .forward_world
         .h
@@ -634,6 +641,7 @@ impl MissionSession {
             height,
             self.cockpit_style,
             &self.hud_fonts,
+            self.seat_lateral_offset,
         );
         self.cockpit_left = crate::mission_setup::load_cockpit_pair_named(
             assets,
@@ -779,19 +787,45 @@ impl MissionSession {
             .clamp(i32::MIN as i64, i32::MAX as i64)) as i32
     }
 
+    /// Panel-slid aperture height without any chin-window extension. This is
+    /// the fan zero-anchor reference: the voxel ray fan centers on the
+    /// aperture vertical center, so the camera horizon must stay anchored
+    /// here even when transparent lower-panel openings extend the clipped
+    /// aperture to the frame bottom.
+    fn unextended_aperture_height(&self) -> i32 {
+        let panel_slide =
+            mfd::forward_panel_slide(self.panel_pitch_smoothed, self.frame.height as i32);
+        crate::cockpit_custom::viewport_rects_for_style(
+            self.cockpit_style,
+            self.frame.width as i32,
+            self.frame.height as i32,
+            self.seat_lateral_offset,
+        )
+        .forward_world
+        .h
+            + panel_slide
+    }
+
     /// Current world aperture in source-framebuffer pixels. Forward cockpit
     /// uses the byte-exact fixed-top/panel-slid-height aperture; every other
     /// viewport shape currently presents world through the whole frame.
+    /// Cockpit layouts with transparent chin/foot windows extend the clipped
+    /// aperture to the frame bottom: the ray seeds stay anchored to the
+    /// unextended viewport metrics, so the extension rows continue the
+    /// linear scanline fan geometrically unchanged.
     pub(crate) fn world_viewport_rect(&self) -> mfd::Rect {
         if self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT {
-            let panel_slide = mfd::forward_panel_slide(self.panel_pitch_smoothed, self.frame.height as i32);
             let mut rect = crate::cockpit_custom::viewport_rects_for_style(
                 self.cockpit_style,
                 self.frame.width as i32,
                 self.frame.height as i32,
+                self.seat_lateral_offset,
             )
             .forward_world;
-            rect.h += panel_slide;
+            rect.h = self.unextended_aperture_height();
+            if crate::cockpit_custom::aperture_extends_to_frame_bottom(self.cockpit_style) {
+                rect.h = self.frame.height as i32 - rect.y;
+            }
             rect
         } else {
             mfd::Rect {
@@ -1437,10 +1471,13 @@ impl FrameSource for MissionSession {
         let rotor_toggle = input::action_edge(input, &self.keybinds, "rotor_engine");
         let gear_toggle = input::action_edge(input, &self.keybinds, "landing_gear");
         let stores_toggle = input::action_edge(input, &self.keybinds, "bay_doors");
-        if gear_toggle {
+        // Fixed-gear airframes have no actuator at all: the sim drops the
+        // toggle pulse and the host must not play the mechanism sound.
+        // Bayless airframes likewise have no door mechanism.
+        if gear_toggle && self.sim.player_vehicle.retractable_gear {
             self.play_kda_detached("GEAR.KDA");
         }
-        if stores_toggle {
+        if stores_toggle && self.sim.player_vehicle.internal_bay {
             self.play_kda_detached("DOOR.KDA");
         }
 
@@ -2480,8 +2517,19 @@ impl FrameSource for MissionSession {
         // horizon is the zero-pitch level reference centered on the SLID
         // viewport height (004b5441 + camera_ray_setup); pitch is passed
         // separately so terrain can use CA in ray-height units instead of a
-        // polygon-focal pixel displacement.
-        let live_center = world_viewport.h / 2;
+        // polygon-focal pixel displacement. Chin-window cockpit layouts clip
+        // additional rows below the aperture, but the ray fan stays anchored
+        // to the UNEXTENDED aperture center: the fan zero-point is a property
+        // of the pilot eye, not of the clipped region, so extension rows
+        // continue the scanline fan without re-sloping the overlap.
+        let aperture_extended = self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT
+            && crate::cockpit_custom::aperture_extends_to_frame_bottom(self.cockpit_style);
+        let projection_center_h = if aperture_extended {
+            self.unextended_aperture_height()
+        } else {
+            world_viewport.h
+        };
+        let live_center = projection_center_h / 2;
         let render_cam = Camera {
             x: self.cam.x,
             z: self.cam.z,
@@ -2542,9 +2590,9 @@ impl FrameSource for MissionSession {
             ky: celestial_ky,
             center_x8: self.frame.width as i64 * 128,
             center_y8: world_viewport.y as i64 * 256
-                + world_viewport.h as i64 * 128
+                + projection_center_h as i64 * 128
                 + celestial_pitch8 as i64,
-            shear_pivot_y8: world_viewport.y as i64 * 256 + world_viewport.h as i64 * 128,
+            shear_pivot_y8: world_viewport.y as i64 * 256 + projection_center_h as i64 * 128,
             depth_scale: 0,
             pitch_roll_cos: 1 << 30,
             roll_shear_a: celestial_shear_a,
@@ -2643,14 +2691,16 @@ impl FrameSource for MissionSession {
             // before pitch is added. Keep odd-height half rows in 8.8 rather
             // than truncating through the integer terrain horizon first.
             center_y8: world_viewport.y as i64 * 256
-                + world_viewport.h as i64 * 128
+                + projection_center_h as i64 * 128
                 + object_pitch8 as i64,
             // DAT_00424478: the unpitched aperture-center row. Under roll it
             // is the horizontal-shear pivot shared with the terrain seed
             // chain; the full framebuffer center is 40+ rows lower in the
             // forward cockpit and visibly tears objects sideways from their
-            // terrain contact columns.
-            shear_pivot_y8: world_viewport.y as i64 * 256 + world_viewport.h as i64 * 128,
+            // terrain contact columns. Chin-window aperture extension clips
+            // additional rows below without moving this center: the shear
+            // pivot is a property of the pilot eye, not the clipped region.
+            shear_pivot_y8: world_viewport.y as i64 * 256 + projection_center_h as i64 * 128,
             depth_scale: cg_render::object_depth_scale_normalized(
                 frame_width_i64,
                 frame_height_i64,
@@ -3353,6 +3403,7 @@ impl FrameSource for MissionSession {
             self.cockpit_style,
             frame_width,
             frame_height,
+            self.seat_lateral_offset,
         );
         let mut left_rect = viewport_rects.left_panel;
         let mut right_rect = viewport_rects.right_panel;
@@ -3960,6 +4011,7 @@ impl FrameSource for MissionSession {
                 project_rotated: Some(&project_hud_rotated),
                 alt_rate_marker: self.hud_agl_marker,
                 radar: radar_input,
+                overspeed_threshold: self.mission_config.vehicle.overspeed_display_threshold(),
             };
             if view.hud && self.hud_detail != 0 && player.hull > 0 {
                 hud::render_oracle_hud(
@@ -4001,6 +4053,11 @@ impl FrameSource for MissionSession {
                         state: hud_weapon.index() as u8,
                         count: status_count,
                         stores_rail: mission_view.stores_rail,
+                        // Bayless airframes carry stores externally - the
+                        // count renders primary at any rail position. NPC
+                        // subjects never have the Comanche's internal bay.
+                        internal_bay: hud_subject_ai.is_none()
+                            && self.mission_config.vehicle.internal_bay,
                         // Oracle `004af4ba`: the count stays in the primary
                         // pen when the EFAMS config byte `DAT_0043621f` is
                         // set - externally-mounted Hellfires fire regardless

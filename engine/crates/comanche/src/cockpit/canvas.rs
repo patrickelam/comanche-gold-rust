@@ -64,23 +64,33 @@ pub(crate) struct Pens {
 }
 
 impl Pens {
+    /// Resolve theme RGBs into the mission master palette. The theme colors
+    /// first pass through the mission palette-adaptation filter - the same
+    /// brightness/saturation/color-cast transform the oracle applies to the
+    /// retail cockpit artwork palettes before nearest-color negotiation - so
+    /// procedural panels pick up the night/desert mission cast exactly like
+    /// the byte-decoded PCX panels do.
     pub(crate) fn resolve(
         palette: &[[u8; 3]; 256],
         theme: &CockpitTheme,
+        adaptation: (u8, u8, [u8; 3]),
     ) -> Self {
+        let (brightness, saturation, rgb) = adaptation;
+        let adapt =
+            |color: [u8; 3]| cg_render::adapt_color(color, brightness, saturation, rgb);
         let matcher = cg_render::PaletteMatcher::new(palette);
         Pens {
-            black: matcher.nearest(theme.black),
-            panel_dark: matcher.nearest(theme.panel_dark),
-            panel: matcher.nearest(theme.panel),
-            panel_light: matcher.nearest(theme.panel_light),
-            edge: matcher.nearest(theme.edge),
-            rubber: matcher.nearest(theme.rubber),
-            green: matcher.nearest(theme.green),
-            green_dim: matcher.nearest(theme.green_dim),
-            amber: matcher.nearest(theme.amber),
-            red: matcher.nearest(theme.red),
-            white: matcher.nearest(theme.white),
+            black: matcher.nearest(adapt(theme.black)),
+            panel_dark: matcher.nearest(adapt(theme.panel_dark)),
+            panel: matcher.nearest(adapt(theme.panel)),
+            panel_light: matcher.nearest(adapt(theme.panel_light)),
+            edge: matcher.nearest(adapt(theme.edge)),
+            rubber: matcher.nearest(adapt(theme.rubber)),
+            green: matcher.nearest(adapt(theme.green)),
+            green_dim: matcher.nearest(adapt(theme.green_dim)),
+            amber: matcher.nearest(adapt(theme.amber)),
+            red: matcher.nearest(adapt(theme.red)),
+            white: matcher.nearest(adapt(theme.white)),
         }
     }
 

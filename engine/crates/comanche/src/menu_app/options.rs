@@ -29,13 +29,14 @@ impl GameApp {
     const OPTION_INVERT_ROLL: usize = 13;
     const OPTION_INVERT_YAW: usize = 14;
     const OPTION_ENHANCED_ROCKETS: usize = 15;
-    const OPTION_ADVANCED_CANNON: usize = 16;
+    const OPTION_ENHANCED_CANNON: usize = 16;
     const OPTION_TERRAIN_DISTANCE: usize = 17;
     const OPTION_OBJECT_DISTANCE: usize = 18;
     const OPTION_SHOW_FPS: usize = 19;
     const OPTION_GPU_RENDERER: usize = 20;
     const OPTION_GPU_MSAA: usize = 21;
     const OPTION_GPU_FXAA: usize = 22;
+    const OPTION_AIRCRAFT_SELECTION: usize = 23;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -183,8 +184,12 @@ impl GameApp {
                     adjust(Self::OPTION_ENHANCED_ROCKETS),
                 ),
                 (
-                    "Advanced Cannon".to_string(),
-                    adjust(Self::OPTION_ADVANCED_CANNON),
+                    "Enhanced Cannon".to_string(),
+                    adjust(Self::OPTION_ENHANCED_CANNON),
+                ),
+                (
+                    "Aircraft Selection".to_string(),
+                    adjust(Self::OPTION_AIRCRAFT_SELECTION),
                 ),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
@@ -244,7 +249,10 @@ impl GameApp {
             Self::OPTION_INVERT_ROLL => on_off_label(self.keybinds.invert_roll).to_string(),
             Self::OPTION_INVERT_YAW => on_off_label(self.keybinds.invert_yaw).to_string(),
             Self::OPTION_ENHANCED_ROCKETS => on_off_label(self.enhancements.enhanced_rockets).to_string(),
-            Self::OPTION_ADVANCED_CANNON => on_off_label(self.enhancements.advanced_cannon).to_string(),
+            Self::OPTION_ENHANCED_CANNON => on_off_label(self.enhancements.enhanced_cannon).to_string(),
+            Self::OPTION_AIRCRAFT_SELECTION => {
+                on_off_label(self.enhancements.allow_aircraft_selection).to_string()
+            }
             Self::OPTION_TERRAIN_DISTANCE => {
                 render_distance_level_label(self.enhancements.terrain_distance_level).to_string()
             }
@@ -454,8 +462,13 @@ impl GameApp {
                 self.enhancements.enhanced_rockets = !self.enhancements.enhanced_rockets;
                 self.persist_enhancement_settings();
             }
-            Self::OPTION_ADVANCED_CANNON => {
-                self.enhancements.advanced_cannon = !self.enhancements.advanced_cannon;
+            Self::OPTION_ENHANCED_CANNON => {
+                self.enhancements.enhanced_cannon = !self.enhancements.enhanced_cannon;
+                self.persist_enhancement_settings();
+            }
+            Self::OPTION_AIRCRAFT_SELECTION => {
+                self.enhancements.allow_aircraft_selection =
+                    !self.enhancements.allow_aircraft_selection;
                 self.persist_enhancement_settings();
             }
             Self::OPTION_TERRAIN_DISTANCE => {

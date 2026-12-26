@@ -295,7 +295,19 @@ pub(crate) const ENHANCED_ROCKETS_KEY: &str = "enhanced_rockets";
 /// Player cannon target-leading preset: a non-oracle fire-control
 /// enhancement that affects deterministic weapon behavior and therefore
 /// follows the same replay/lobby authority rules as `enhanced_rockets`.
-pub(crate) const ADVANCED_CANNON_KEY: &str = "advanced_cannon";
+pub(crate) const ENHANCED_CANNON_KEY: &str = "enhanced_cannon";
+
+/// Effective `enhanced_cannon` toggle from a config file. Legacy migration:
+/// the cannon toggle was `advanced_cannon` before the enhanced-family
+/// naming consolidation; a config carrying only the old key still honors
+/// the player's choice.
+pub(crate) fn enhanced_cannon_from_config(config: &Config) -> bool {
+    if config.get("enhancements", ENHANCED_CANNON_KEY).is_some() {
+        config.bool_or("enhancements", ENHANCED_CANNON_KEY, false)
+    } else {
+        config.bool_or("enhancements", "advanced_cannon", false)
+    }
+}
 /// Legacy single-slider key. Read-only migration source: when a channel's
 /// new key is absent the legacy level seeds it, but `persist_enhancements`
 /// never rewrites this key - an existing user level survives untouched.
@@ -317,6 +329,12 @@ pub(crate) const GPU_ANTI_ALIASING_KEY: &str = "gpu_anti_aliasing";
 pub(crate) const GPU_MSAA_KEY: &str = "gpu_msaa";
 /// Hardware world-renderer FXAA post-process toggle.
 pub(crate) const GPU_FXAA_KEY: &str = "gpu_fxaa";
+/// Singleplayer roster-aircraft permission key. Unlike the other
+/// enhancement toggles this one defaults ON: the roster is the shipped
+/// singleplayer experience, and clearing it restores the stock
+/// always-a-Comanche campaign. Singleplayer only - multiplayer aircraft
+/// selection is the lobby's `allow_aircraft_selection` permission instead.
+pub(crate) const ALLOW_AIRCRAFT_SELECTION_KEY: &str = "allow_aircraft_selection";
 
 /// User-selectable MSAA mode for the hardware world renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,7 +417,7 @@ impl GpuMsaaMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnhancementSettings {
     pub enhanced_rockets: bool,
-    pub advanced_cannon: bool,
+    pub enhanced_cannon: bool,
     /// Terrain Distance preset level, 0 (stock) through
     /// `crate::mission_objects::RENDER_DISTANCE_LEVEL_COUNT - 1`.
     pub terrain_distance_level: u8,
@@ -411,19 +429,26 @@ pub(crate) struct EnhancementSettings {
     pub gpu_msaa: GpuMsaaMode,
     /// FXAA post-process in the hardware world renderer. Off by default.
     pub gpu_fxaa: bool,
+    /// Singleplayer permission: the preflight aircraft page offers the
+    /// roster's non-Comanche helicopters. On by default; off restores the
+    /// stock always-a-Comanche campaign exactly, ignoring any configured
+    /// selection.
+    pub allow_aircraft_selection: bool,
 }
 
 impl EnhancementSettings {
-    /// Stock defaults: every enhancement off.
+    /// Stock defaults: enhancements off except the roster aircraft
+    /// permission, which the host ships enabled.
     pub(crate) fn stock() -> Self {
         Self {
             enhanced_rockets: false,
-            advanced_cannon: false,
+            enhanced_cannon: false,
             terrain_distance_level: 0,
             object_distance_level: 0,
             gpu_renderer: false,
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
+            allow_aircraft_selection: true,
         }
     }
 
@@ -450,7 +475,7 @@ impl EnhancementSettings {
         };
         Self {
             enhanced_rockets: config.bool_or("enhancements", ENHANCED_ROCKETS_KEY, false),
-            advanced_cannon: config.bool_or("enhancements", ADVANCED_CANNON_KEY, false),
+            enhanced_cannon: enhanced_cannon_from_config(config),
             terrain_distance_level: channel(TERRAIN_DISTANCE_KEY),
             object_distance_level: channel(OBJECT_DISTANCE_KEY),
             gpu_renderer: config.bool_or("enhancements", GPU_RENDERER_KEY, false),
@@ -463,6 +488,11 @@ impl EnhancementSettings {
                     GpuMsaaMode::Off
                 }),
             gpu_fxaa: config.bool_or("enhancements", GPU_FXAA_KEY, false),
+            allow_aircraft_selection: config.bool_or(
+                "enhancements",
+                ALLOW_AIRCRAFT_SELECTION_KEY,
+                true,
+            ),
         }
     }
 }
@@ -496,8 +526,8 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
         ),
         (
             "enhancements".to_string(),
-            ADVANCED_CANNON_KEY.to_string(),
-            bool_text(settings.advanced_cannon),
+            ENHANCED_CANNON_KEY.to_string(),
+            bool_text(settings.enhanced_cannon),
         ),
         (
             "enhancements".to_string(),
@@ -523,6 +553,11 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
             "enhancements".to_string(),
             GPU_FXAA_KEY.to_string(),
             bool_text(settings.gpu_fxaa),
+        ),
+        (
+            "enhancements".to_string(),
+            ALLOW_AIRCRAFT_SELECTION_KEY.to_string(),
+            bool_text(settings.allow_aircraft_selection),
         ),
     ]
 }
@@ -1029,11 +1064,11 @@ mod tests {
             EnhancementSettings::stock()
         );
         let config = Config::parse(
-            "[enhancements]\nenhanced_rockets = true\nadvanced_cannon = true\ngpu_renderer = true\ngpu_anti_aliasing = true\n",
+            "[enhancements]\nenhanced_rockets = true\nenhanced_cannon = true\ngpu_renderer = true\ngpu_anti_aliasing = true\n",
         );
         let settings = EnhancementSettings::from_config(Some(&config));
         assert!(settings.enhanced_rockets);
-        assert!(settings.advanced_cannon);
+        assert!(settings.enhanced_cannon);
         assert!(settings.gpu_renderer);
         assert_eq!(settings.gpu_msaa, GpuMsaaMode::X4);
         assert!(!settings.gpu_fxaa);
@@ -1075,6 +1110,20 @@ mod tests {
         let aa_settings = EnhancementSettings::from_config(Some(&aa_config));
         assert_eq!(aa_settings.gpu_msaa, GpuMsaaMode::X2);
         assert!(aa_settings.gpu_fxaa);
+
+        // The roster-aircraft permission is the one defaulted-on
+        // enhancement: absent key means allowed, explicit false restores
+        // the stock single-aircraft campaign, and persistence round-trips.
+        assert!(settings.allow_aircraft_selection);
+        let aircraft_off = Config::parse("[enhancements]\nallow_aircraft_selection = false\n");
+        assert!(!EnhancementSettings::from_config(Some(&aircraft_off)).allow_aircraft_selection);
+        // Legacy migration: a config carrying only the pre-rename
+        // `advanced_cannon` key still honors the toggle; the new key wins
+        // when both are present.
+        let legacy_cannon = Config::parse("[enhancements]\nadvanced_cannon = true\n");
+        assert!(enhanced_cannon_from_config(&legacy_cannon));
+        let both = Config::parse("[enhancements]\nadvanced_cannon = true\nenhanced_cannon = false\n");
+        assert!(!enhanced_cannon_from_config(&both));
 
         let edits = enhancement_edits(&settings);
         let edit_refs: Vec<(&str, &str, &str)> = edits
@@ -1150,12 +1199,13 @@ mod tests {
         // and persistence never rewrites the legacy key itself.
         let settings = EnhancementSettings {
             enhanced_rockets: false,
-            advanced_cannon: false,
+            enhanced_cannon: false,
             terrain_distance_level: 0,
             object_distance_level: 4,
             gpu_renderer: false,
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
+            allow_aircraft_selection: true,
         };
         let edits = enhancement_edits(&settings);
         assert!(edits

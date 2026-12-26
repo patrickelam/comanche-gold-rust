@@ -7,10 +7,12 @@ use super::*;
 /// Airspeed readout, oracle `004afbb9`. The FONTMGR pen lands at
 /// (x=7/8 width, y=1/2 height); that input row is the glyph-cell top, so
 /// the boxed digits sit `baseline_offset` lower than a baseline reading of
-/// the same constant. Speeds above decimal 166 flash to the warning colour
-/// while the oracle frame bit 0x10 is set. The `SPEED` label hangs one
-/// cell + 2 above the box; the label byte-decode is unverified, so it is
-/// drawn unconditionally like the torque gauge's help-label tail.
+/// the same constant. Speeds above the airframe's overspeed threshold
+/// (oracle decimal 166 for the Comanche, scaled per-aircraft by flapback
+/// onset) flash to the warning colour while the oracle frame bit 0x10 is
+/// set. The `SPEED` label hangs one cell + 2 above the box; the label
+/// byte-decode is unverified, so it is drawn unconditionally like the
+/// torque gauge's help-label tail.
 pub(crate) fn draw_groundspeed(
     frame: &mut Frame,
     font: Option<&FntFont>,
@@ -19,7 +21,7 @@ pub(crate) fn draw_groundspeed(
 ) {
     let Some(font) = font else { return };
     let speed = oracle_groundspeed(input.player.vx, input.player.vz);
-    let flash = speed > 166 && input.tick & 16 != 0;
+    let flash = speed > input.overspeed_threshold && input.tick & 16 != 0;
     let pen = if flash {
         colors.warning
     } else {

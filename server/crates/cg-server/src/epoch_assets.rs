@@ -28,6 +28,11 @@ pub struct EpochAssetConfig {
     pub lane_slots: Vec<u8>,
     /// Per-lane preflight loadout selections (parallel to `lane_slots`).
     pub lane_loadouts: Vec<Option<LoadoutStores>>,
+    /// Per-lane airframe profiles resolved from roster aircraft selections
+    /// against the embedded shared roster (parallel to `lane_slots`).
+    /// Lanes without a selection — and every lane when the lobby forbids
+    /// aircraft selection — carry the oracle Comanche profile.
+    pub lane_vehicles: Vec<cg_core::VehicleProfile>,
     /// Deterministic construction options resolved from lobby modifiers.
     pub options: MissionBuildOptions,
     /// `ammo_multiplier` applied by `set_player_slot_loadout`.
@@ -101,7 +106,7 @@ pub(crate) fn build_epoch_vfs(config: &EpochAssetConfig) -> Result<(Vfs, String)
 /// tuning is pinned to oracle defaults: the server is the sole tuning
 /// authority and the client applies the same profile from the protocol
 /// contract rather than its local config. `enhanced_rockets` and
-/// `advanced_cannon` are the lobby's atomic settings. The authoritative
+/// `enhanced_cannon` are the lobby's atomic settings. The authoritative
 /// server always installs player lanes — even a one-player lobby steps
 /// through `step_multiplayer`.
 pub fn options_from_modifiers(
@@ -109,7 +114,7 @@ pub fn options_from_modifiers(
     gameplay_tuning: Option<cg_core::sim::GameplayTuning>,
     player_count: usize,
     enhanced_rockets: bool,
-    advanced_cannon: bool,
+    enhanced_cannon: bool,
 ) -> MissionBuildOptions {
     MissionBuildOptions {
         player_count,
@@ -125,11 +130,15 @@ pub fn options_from_modifiers(
         },
         ammo_multiplier: modifiers.ammo_multiplier,
         enhanced_rockets,
-        advanced_cannon,
+        enhanced_cannon,
         preflight_stores: None,
         collisions_enabled: true,
-        // Aircraft selection does not exist yet: every player flies the
-        // Comanche profile, which reproduces oracle behavior bit-exactly.
+        // Baseline airframe: the per-lane override vector `slot_vehicles`
+        // is installed from `EpochAssetConfig::lane_vehicles` once the
+        // options reach the epoch build; the construction default is the
+        // oracle Comanche profile, which reproduces oracle behavior
+        // bit-exactly.
         vehicle: cg_core::VehicleProfile::COMANCHE,
+        slot_vehicles: Vec::new(),
     }
 }

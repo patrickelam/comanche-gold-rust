@@ -1038,9 +1038,9 @@ struct GameApp {
     /// preflight is entered so iterative value edits apply on the next
     /// mission without restarting the shell.
     helicopters: Vec<crate::helicopters::HelicopterDefinition>,
-    /// Selected aircraft id (`[aircraft] selection` in comanche.cfg). The
-    /// preflight aircraft page edits this; launch resolves it against the
-    /// registry with a Comanche fallback.
+    /// Selected aircraft id. The preflight aircraft page edits this as part
+    /// of the loadout walk-through; launch resolves it against the registry
+    /// with a Comanche fallback. Session state only - never persisted.
     helicopter_selection: String,
     /// Oracle modal-loop cadence divider: `loadout_screen_run` 004bc380
     /// runs one redraw+dispatch iteration per ~33 ms - it spins until
@@ -1667,7 +1667,10 @@ impl GameApp {
             preflight_flow: None,
             preflight_mp_loadout: false,
             helicopters: crate::helicopters::load_helicopter_registry(),
-            helicopter_selection: crate::helicopters::configured_selection(config.as_ref()),
+            // Session-scoped selection: every preflight walk-through starts
+            // at the Comanche and the pilot picks the airframe in the
+            // loadout flow. Nothing of the choice persists to comanche.cfg.
+            helicopter_selection: crate::helicopters::COMANCHE_ID.to_string(),
             preflight_tick_phase: false,
             preflight_pending_events: Vec::new(),
             preflight_pending_mouse: cg_shell::MouseState::default(),

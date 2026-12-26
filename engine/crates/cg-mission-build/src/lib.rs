@@ -70,8 +70,8 @@ pub struct MissionBuildOptions {
     pub ammo_multiplier: f64,
     /// `modifiers.custom_flags["enhanced_rockets"]` resolved value.
     pub enhanced_rockets: bool,
-    /// `modifiers.custom_flags["advanced_cannon"]` resolved value.
-    pub advanced_cannon: bool,
+    /// `modifiers.custom_flags["enhanced_cannon"]` resolved value.
+    pub enhanced_cannon: bool,
     /// Mission-header stores are the defaults in multiplayer; this stays
     /// `None` exactly as mission launch passes it.
     pub preflight_stores: Option<cg_mission::LoadoutStores>,
@@ -83,6 +83,11 @@ pub struct MissionBuildOptions {
     /// reproduces oracle behavior bit-exactly; once aircraft selection
     /// exists this is a START-locked input identical on every peer.
     pub vehicle: cg_core::VehicleProfile,
+    /// Per-slot airframe profiles in roster order for multiplayer
+    /// aircraft selection. Empty means every slot flies `vehicle`,
+    /// reproducing the uniform-airframe construction exactly; short
+    /// slices fall back to `vehicle` past their end.
+    pub slot_vehicles: Vec<cg_core::VehicleProfile>,
 }
 
 impl Default for MissionBuildOptions {
@@ -96,10 +101,11 @@ impl Default for MissionBuildOptions {
             sim_modifiers: SimModifiers::default(),
             ammo_multiplier: 1.0,
             enhanced_rockets: false,
-            advanced_cannon: false,
+            enhanced_cannon: false,
             preflight_stores: None,
             collisions_enabled: true,
             vehicle: cg_core::VehicleProfile::COMANCHE,
+            slot_vehicles: Vec::new(),
         }
     }
 }
@@ -125,6 +131,13 @@ pub struct MissionBuild {
     pub player_collision: Option<CollisionProfile>,
     /// Parsed PLAYER.AI type for remote-player plot bindings.
     pub player_objtype: Option<Rc<cg_mission::ObjectType>>,
+    /// Per-slot airframe type records in roster order - multiplayer pilots
+    /// may fly different helicopters, so each remote player's render model
+    /// binds from its own slot's record rather than the shared PLAYER.AI.
+    pub player_slot_objtypes: Vec<Option<Rc<cg_mission::ObjectType>>>,
+    /// Per-slot collision profiles in roster order, parallel to
+    /// `player_slot_objtypes`.
+    pub player_slot_collisions: Vec<Option<CollisionProfile>>,
     /// Mission stem the world was built from.
     pub stem: String,
 }
@@ -154,7 +167,7 @@ pub fn build_mission(
         sim.collisions_enabled = false;
     }
     sim.enhanced_rockets = options.enhanced_rockets;
-    sim.advanced_cannon = options.advanced_cannon;
+    sim.enhanced_cannon = options.enhanced_cannon;
     // The player vehicle profile must be installed before player spawn:
     // the spawn path reads it for the hull override.
     sim.player_vehicle = options.vehicle;
@@ -301,6 +314,7 @@ pub fn build_mission(
         options.local_slot,
         options.install_player_lanes,
         scale,
+        &options.slot_vehicles,
     );
 
     let sampler_terrain = terrain.clone();
@@ -387,6 +401,8 @@ pub fn build_mission(
         player_object_ids: players.object_ids,
         player_collision: players.collision,
         player_objtype: players.objtype,
+        player_slot_objtypes: players.slot_objtypes,
+        player_slot_collisions: players.slot_collisions,
         stem: stem.to_string(),
     })
 }

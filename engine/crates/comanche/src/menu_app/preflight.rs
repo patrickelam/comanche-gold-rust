@@ -9,8 +9,18 @@ impl GameApp {
 
     /// Resolve the configured aircraft selection to its sim profile. The
     /// Comanche fallback inside `resolve_helicopter` keeps a stale or
-    /// hand-edited selection from breaking launch.
+    /// hand-edited selection from breaking launch. The singleplayer
+    /// `allow_aircraft_selection` enhancement gates the whole roster: with
+    /// it off the launch resolution is always the Comanche family profile
+    /// regardless of any persisted selection - the stock campaign exactly.
     pub(crate) fn selected_vehicle_profile(&self) -> cg_core::VehicleProfile {
+        if !self.enhancements.allow_aircraft_selection {
+            return crate::helicopters::resolve_helicopter(
+                &self.helicopters,
+                crate::helicopters::COMANCHE_ID,
+            )
+            .profile;
+        }
         crate::helicopters::resolve_helicopter(&self.helicopters, &self.helicopter_selection)
             .profile
     }
@@ -159,20 +169,40 @@ impl GameApp {
             .filter(|sprite| sprite.width == 640 && sprite.height == 480)
             .map(|sprite| sprite.pixels.clone());
         flow.free_pan = self.menu_map_free_pan;
-        // Aircraft page rows in registry order, the working selection
-        // initialized from the configured aircraft. A stale or unknown id
-        // lands on the Comanche exactly like the launch-time resolution.
+        // Aircraft page rows in registry order. The working selection
+        // defaults to the mission-authored player type record - PLAYBUFF
+        // and PLAYXTRM pin the mission's Comanche variant - falling back
+        // to the configured aircraft when the mission names nothing
+        // recognized. A stale or unknown id lands on the Comanche exactly
+        // like the launch-time resolution.
         flow.aircraft_rows = self
             .helicopters
             .iter()
             .map(|row| row.display_name.clone())
             .collect();
-        flow.aircraft_index = self
-            .helicopters
-            .iter()
-            .position(|row| row.id.eq_ignore_ascii_case(&self.helicopter_selection))
+        let mission_default = crate::mission_setup::load_mission(&mut self.assets, token)
+            .and_then(|mission| mission.ai_files.first().cloned())
+            .and_then(|record| {
+                crate::helicopters::mission_player_type_selection(&record).map(str::to_string)
+            });
+        flow.aircraft_index = mission_default
+            .as_deref()
+            .and_then(|id| {
+                self.helicopters
+                    .iter()
+                    .position(|row| row.id.eq_ignore_ascii_case(id))
+            })
+            .or_else(|| {
+                self.helicopters
+                    .iter()
+                    .position(|row| row.id.eq_ignore_ascii_case(&self.helicopter_selection))
+            })
             .unwrap_or(0);
-        flow.aircraft_enabled = true;
+        // The enhancement toggle gates the roster page in singleplayer:
+        // with aircraft selection disallowed the page leaves the
+        // walk-through entirely and launch resolves the Comanche family
+        // regardless of the persisted selection.
+        flow.aircraft_enabled = self.enhancements.allow_aircraft_selection;
         self.preflight_flow = Some(flow);
         self.preflight_tick_phase = false;
         self.preflight_pending_events.clear();
@@ -283,6 +313,8 @@ impl GameApp {
         // The band renders regardless of the current page because the
         // loadout screen consumes it even when the aircraft page never
         // opens (single-aircraft registry or a quick NEXT walk-through).
+        // The selection itself is session state only: it is part of the
+        // loadout flow and nothing of it persists to comanche.cfg.
         if let Some(flow) = self.preflight_flow.as_mut() {
             let index = flow
                 .aircraft_index
@@ -290,7 +322,6 @@ impl GameApp {
             if let Some(definition) = self.helicopters.get(index) {
                 if !self.helicopter_selection.eq_ignore_ascii_case(&definition.id) {
                     self.helicopter_selection = definition.id.clone();
-                    crate::helicopters::persist_selection(&definition.id);
                 }
                 // A load failure still caches - as a zero-width sentinel
                 // the renderer skips - so a missing model does not retry
@@ -301,7 +332,7 @@ impl GameApp {
                     pixels: Vec::new(),
                     plane: None,
                 };
-                let mut render_into = |width, height, attitude| {
+                let mut render_into = |width, height, attitude, zoom, raise| {
                     crate::aircraft_preview::render_aircraft_preview(
                         &mut self.assets,
                         definition.profile.model_asset,
@@ -310,6 +341,8 @@ impl GameApp {
                         height,
                         18,
                         attitude,
+                        zoom,
+                        raise,
                     )
                     .map(|rendered| MapArt {
                         width: rendered.width,
@@ -320,15 +353,34 @@ impl GameApp {
                 };
                 if flow.aircraft_preview.is_none() {
                     flow.aircraft_preview = Some(
-                        render_into(280, 210, crate::aircraft_preview::PreviewAttitude::THREE_QUARTER)
+                        render_into(280, 210, crate::aircraft_preview::PreviewAttitude::THREE_QUARTER, 100, 0)
                             .unwrap_or_else(&empty_art),
                     );
                 }
                 if flow.loadout_band.is_none() {
-                    flow.loadout_band = Some(
-                        render_into(369, 58, crate::aircraft_preview::PreviewAttitude::FRONT)
+                    // The loadout screen's large nose-on render replaces the
+                    // oracle's static armed-Comanche backdrop (COM3_LDN)
+                    // for every non-Comanche airframe: the static artwork
+                    // IS a Comanche, so keeping it behind another type
+                    // misrepresents the selection. Comanche-family rows
+                    // keep the oracle artwork - no render is generated
+                    // and the static path persists untouched.
+                    let comanche_family =
+                        matches!(definition.id.as_str(), "comanche" | "buff" | "xtrm");
+                    if comanche_family {
+                        flow.loadout_band = Some(empty_art());
+                    } else {
+                        flow.loadout_band = Some(
+                            render_into(
+                                476,
+                                403,
+                                crate::aircraft_preview::PreviewAttitude::FRONT,
+                                definition.preview_zoom,
+                                definition.preview_raise,
+                            )
                             .unwrap_or_else(&empty_art),
-                    );
+                        );
+                    }
                 }
                 // The loadout follows the airframe fit: switching to a
                 // fixed-geometry helicopter drops any external stores and
@@ -342,6 +394,19 @@ impl GameApp {
                         usize::from(definition.profile.base_hardpoints),
                         usize::from(definition.profile.efams_hardpoints),
                     );
+                    // Per-airframe store caps: the profile's i64 lanes clamp
+                    // into the preflight byte-lane width, with uncapped
+                    // classes pinned at the never-binding maximum.
+                    let cap_lane = |value: i64| value.clamp(0, i64::from(u16::MAX)) as u16;
+                    if let Some(caps) = definition.profile.store_caps {
+                        preflight.loadout.set_store_caps([
+                            cap_lane(caps.hellfires),
+                            cap_lane(caps.stingers),
+                            cap_lane(caps.rockets),
+                        ]);
+                    } else {
+                        preflight.loadout.set_store_caps([u16::MAX; 3]);
+                    }
                 }
             }
         }

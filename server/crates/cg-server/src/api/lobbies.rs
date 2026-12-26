@@ -48,16 +48,21 @@ pub(super) struct NewLobbyBody {
     #[serde(default)]
     enhanced_rockets: Option<bool>,
     /// Server-authoritative cannon fire-control enhancement locked into
-    /// START (`modifiers.custom_flags["advanced_cannon"]`). Joiners must
+    /// START (`modifiers.custom_flags["enhanced_cannon"]`). Joiners must
     /// advertise the matching capability. Omitted values inherit the
     /// persisted last-used lobby default.
     #[serde(default)]
-    advanced_cannon: Option<bool>,
+    enhanced_cannon: Option<bool>,
     /// Visual permission: clients may enable their local extended
     /// render-distance preset for this lobby. Omitted values inherit the
     /// persisted last-used lobby default.
     #[serde(default)]
     allow_enhanced_render_distance: Option<bool>,
+    /// Gameplay permission: players may select non-Comanche aircraft from
+    /// the shared roster. Omitted values inherit the persisted last-used
+    /// lobby default.
+    #[serde(default)]
+    allow_aircraft_selection: Option<bool>,
     /// Creation-time gameplay tuning profile in the `modifiers.tuning` wire
     /// shape. Omitted values inherit the persisted last-used profile; send
     /// null or an all-stock profile to override that inheritance for this
@@ -95,10 +100,13 @@ pub(super) async fn create_lobby(State(state): State<S>, Json(body): Json<NewLob
         mission_bytes,
         modifiers: body.modifiers.unwrap_or(defaults.modifiers),
         enhanced_rockets: body.enhanced_rockets.unwrap_or(defaults.enhanced_rockets),
-        advanced_cannon: body.advanced_cannon.unwrap_or(defaults.advanced_cannon),
+        enhanced_cannon: body.enhanced_cannon.unwrap_or(defaults.enhanced_cannon),
         allow_enhanced_render_distance: body
             .allow_enhanced_render_distance
             .unwrap_or(defaults.allow_enhanced_render_distance),
+        allow_aircraft_selection: body
+            .allow_aircraft_selection
+            .unwrap_or(defaults.allow_aircraft_selection),
         gameplay_tuning,
         sync_mode: body.sync_mode.unwrap_or(defaults.sync_mode),
     }) {
@@ -135,8 +143,9 @@ pub(super) struct UpdateLobbyBody {
     /// validated, and unique across live lobbies.
     name: Option<String>,
     enhanced_rockets: Option<bool>,
-    advanced_cannon: Option<bool>,
+    enhanced_cannon: Option<bool>,
     allow_enhanced_render_distance: Option<bool>,
+    allow_aircraft_selection: Option<bool>,
     /// Full gameplay tuning profile in the `modifiers.tuning` wire shape
     /// (`{player|allies|enemies: {health, range, ammo, weapons[]}}`).
     /// Validated server-side; a non-stock profile requires every joined
@@ -187,16 +196,18 @@ pub(super) async fn update_lobby(
         None => None,
     };
     let updates_gameplay_defaults = body.enhanced_rockets.is_some()
-        || body.advanced_cannon.is_some()
+        || body.enhanced_cannon.is_some()
         || body.allow_enhanced_render_distance.is_some()
+        || body.allow_aircraft_selection.is_some()
         || body.gameplay_tuning.is_some();
     let update = AdminLobbyUpdate {
         name: body.name,
         mission: mission_bundle,
         gameplay_tuning: tuning,
         enhanced_rockets: body.enhanced_rockets,
-        advanced_cannon: body.advanced_cannon,
+        enhanced_cannon: body.enhanced_cannon,
         allow_enhanced_render_distance: body.allow_enhanced_render_distance,
+        allow_aircraft_selection: body.allow_aircraft_selection,
     };
     match state.lobbies.update(lobby_id, update) {
         Ok(lobby) => {
@@ -214,11 +225,11 @@ pub(super) async fn update_lobby(
                 "lobby_update",
                 Some(lobby_id.to_string()),
                 format!(
-                    "name={:?} mission={} enhanced_rockets={} advanced_cannon={} allow_enhanced_render_distance={}",
+                    "name={:?} mission={} enhanced_rockets={} enhanced_cannon={} allow_enhanced_render_distance={}",
                     lobby.name(),
                     lobby.mission_ref(),
                     lobby.enhanced_rockets(),
-                    lobby.advanced_cannon(),
+                    lobby.enhanced_cannon(),
                     lobby.allow_enhanced_render_distance()
                 ),
             );

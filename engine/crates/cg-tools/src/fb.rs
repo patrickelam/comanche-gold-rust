@@ -224,6 +224,173 @@ pub fn capture_to_png_command(meta_path: &str, output_path: &str) -> Result<Stri
     .to_string())
 }
 
+/// Probe a capture's 256-entry palette against target RGB colors. For each
+/// target the report lists the palette entries the oracle matcher would
+/// consider closest, so cockpit theme colors can be tuned toward hues the
+/// mission palettes can actually represent instead of iterating blind
+/// through full capture renders.
+pub fn palette_probe_command(args: &[&str]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err(
+            "usage: cg-tools fb palette-probe <capture.json> <r,g,b>... [--count N]".to_string(),
+        );
+    }
+    let meta_path = PathBuf::from(args[0]);
+    let meta = load_capture_meta(&meta_path)?;
+    let palette_bytes = capture_file(&meta, &meta_path, "palette")?;
+    if palette_bytes.len() < 256 * 3 {
+        return Err(format!(
+            "{}: palette shorter than 768 bytes",
+            meta_path.display()
+        ));
+    }
+    let mut palette = [[0u8; 3]; 256];
+    for (index, entry) in palette.iter_mut().enumerate() {
+        entry.copy_from_slice(&palette_bytes[index * 3..index * 3 + 3]);
+    }
+    let mut targets = Vec::new();
+    let mut count = 6usize;
+    let mut index = 1usize;
+    while index < args.len() {
+        if args[index] == "--count" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "missing value for --count".to_string())?;
+            count = value
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --count: {value}"))?;
+            index += 2;
+            continue;
+        }
+        let channels: Result<Vec<u8>, _> = args[index].split(',').map(str::parse).collect();
+        let channels = channels.map_err(|_| format!("invalid target color: {}", args[index]))?;
+        let &[r, g, b] = channels.as_slice() else {
+            return Err(format!("invalid target color: {}", args[index]));
+        };
+        targets.push([r, g, b]);
+        index += 1;
+    }
+    // The same perceptual weighting the oracle matcher applies: red,
+    // green, and blue weights 30², 45², 25² over halved channels.
+    let distance = |a: [u8; 3], b: [u8; 3]| {
+        let dr = (a[0] as i64 / 2) - (b[0] as i64 / 2);
+        let dg = (a[1] as i64 / 2) - (b[1] as i64 / 2);
+        let db = (a[2] as i64 / 2) - (b[2] as i64 / 2);
+        30 * 30 * dr * dr + 45 * 45 * dg * dg + 25 * 25 * db * db
+    };
+    let results: Vec<Value> = targets
+        .iter()
+        .map(|target| {
+            let mut ranked: Vec<(usize, i64)> = palette
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, entry)| (index, distance(*target, *entry)))
+                .collect();
+            ranked.sort_by_key(|&(_, dist)| dist);
+            let nearest: Vec<Value> = ranked
+                .iter()
+                .take(count)
+                .map(|&(index, dist)| {
+                    json!({
+                        "index": index,
+                        "rgb": palette[index],
+                        "distance": dist,
+                    })
+                })
+                .collect();
+            json!({
+                "target": target,
+                "nearest": nearest,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "meta": meta_path.display().to_string(),
+        "probes": results,
+    })
+    .to_string())
+}
+
+/// Histogram the palette indices inside a capture region, reporting the
+/// top indices with their resolved RGBs. Cockpit iteration uses this to
+/// answer "what color did that surface actually render as" without guessing
+/// from the PNG, where noise dithering and scaling blur the answer.
+pub fn palette_histogram_command(args: &[&str]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(
+            "usage: cg-tools fb palette-histogram <capture.json> --region x0,x1,y0,y1 [--count N]"
+                .to_string(),
+        );
+    }
+    let meta_path = PathBuf::from(args[0]);
+    let mut region = None;
+    let mut count = 8usize;
+    let mut index = 1usize;
+    while index < args.len() {
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {}", args[index]))?;
+        match args[index] {
+            "--region" => region = Some((*value).to_string()),
+            "--count" => {
+                count = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --count: {value}"))?
+            }
+            other => return Err(format!("unknown fb palette-histogram argument: {other}")),
+        }
+        index += 2;
+    }
+    let region = region.ok_or_else(|| "missing required --region x0,x1,y0,y1".to_string())?;
+    let numbers: Result<Vec<usize>, _> = region.split(',').map(str::parse).collect();
+    let numbers = numbers.map_err(|_| format!("invalid --region: {region}"))?;
+    if numbers.len() != 4 {
+        return Err(format!("invalid --region: {region}"));
+    }
+    let (x0, x1, y0, y1) = (numbers[0], numbers[1], numbers[2], numbers[3]);
+    let meta = load_capture_meta(&meta_path)?;
+    let (width, height) = capture_geometry(&meta)?;
+    let framebuffer = capture_file(&meta, &meta_path, "framebuffer")?;
+    let palette_bytes = capture_file(&meta, &meta_path, "palette")?;
+    if x1 > width || y1 > height || x0 >= x1 || y0 >= y1 {
+        return Err(format!(
+            "region {x0},{x1},{y0},{y1} outside {width}x{height} capture"
+        ));
+    }
+    let mut histogram = [0u64; 256];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            histogram[usize::from(framebuffer[y * width + x])] += 1;
+        }
+    }
+    let mut ranked: Vec<(usize, u64)> = histogram
+        .iter()
+        .enumerate()
+        .map(|(index, &count)| (index, count))
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let entries: Vec<Value> = ranked
+        .iter()
+        .take(count)
+        .map(|&(index, count)| {
+            let at = index * 3;
+            json!({
+                "index": index,
+                "count": count,
+                "rgb": [palette_bytes[at], palette_bytes[at + 1], palette_bytes[at + 2]],
+            })
+        })
+        .collect();
+    Ok(json!({
+        "meta": meta_path.display().to_string(),
+        "region": {"x0": x0, "x1": x1, "y0": y0, "y1": y1},
+        "top": entries,
+    })
+    .to_string())
+}
+
 pub fn contact_measure_command(args: &[&str]) -> Result<String, String> {
     if args.is_empty() {
         return Err(

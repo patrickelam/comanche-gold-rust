@@ -548,7 +548,7 @@ verified mission bundle bytes the client uses:
   tick 0 in roster slot order, matching client launch order.
 - Lobby modifiers resolve identically to the client: `ammo_multiplier`,
   damage scales, `infinite_ammo`, `invulnerable_players`,
-  `gameplay_tuning`, and the `enhanced_rockets`/`advanced_cannon` flags
+  `gameplay_tuning`, and the `enhanced_rockets`/`enhanced_cannon` flags
   (`epoch_assets::options_from_modifiers`). `enhanced_render_distance` remains
   a client-local visual permission and never enters the simulation.
   `FlightTuning` is pinned to `FlightTuning::oracle()` because the server is

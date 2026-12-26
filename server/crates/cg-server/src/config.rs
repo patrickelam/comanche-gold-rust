@@ -88,8 +88,11 @@ pub struct LobbyDefaults {
     pub max_players: u8,
     pub modifiers: Modifiers,
     pub enhanced_rockets: bool,
-    pub advanced_cannon: bool,
+    #[serde(alias = "advanced_cannon")]
+    pub enhanced_cannon: bool,
     pub allow_enhanced_render_distance: bool,
+    /// Gameplay permission: players may select non-Comanche aircraft.
+    pub allow_aircraft_selection: bool,
     /// Non-stock gameplay tuning in the `modifiers.tuning` wire shape;
     /// `None` means stock.
     pub gameplay_tuning: Option<serde_json::Value>,
@@ -104,8 +107,9 @@ impl Default for LobbyDefaults {
             max_players: 10,
             modifiers: Modifiers::default(),
             enhanced_rockets: false,
-            advanced_cannon: false,
+            enhanced_cannon: false,
             allow_enhanced_render_distance: false,
+            allow_aircraft_selection: false,
             gameplay_tuning: None,
             sync_mode: "modern".into(),
         }

@@ -134,9 +134,13 @@ pub const INTERNAL_HARDPOINTS: usize = 6;
 pub const TOTAL_HARDPOINTS: usize = 14;
 /// Storage width of the occupants table: the largest hardpoint geometry any
 /// flyable airframe exposes. The oracle Comanche uses 14 of the slots; the
-/// Apache's four quad-rail pylons want 16. Slot order is allocation order,
-/// so the oracle sequence is preserved exactly for the first 14 entries.
-pub const MAX_HARDPOINTS: usize = 16;
+/// Apache's four quad-rail pylons want 16. The Soviet rocket-truck fits go
+/// much wider - the Mi-8's forty-eight stations realize the historical
+/// 192-round UB-32 volume at the 4-per-slot quantum. Slots past what the
+/// loadout artwork visualizes still allocate and fire; slot ORDER is the
+/// gameplay-relevant part and follows the oracle's inner-to-outer
+/// allocation.
+pub const MAX_HARDPOINTS: usize = 48;
 
 /// Final byte counts copied over the mission-header stores by mission load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +173,12 @@ pub struct LoadoutState {
     /// oracle Comanche geometry, keeping oracle allocation order identical.
     base_slots: usize,
     efams_slots: usize,
+    /// Host deviation: per-family store caps in rounds, indexed like the
+    /// count lanes (Hellfires, Stingers, Rockets). The oracle knows no
+    /// caps - u16::MAX never binds, so the stock path is bit-exact. A
+    /// capped family refuses increments past the cap even while hardpoint
+    /// slots remain free.
+    caps: [u16; 3],
 }
 
 impl LoadoutState {
@@ -191,6 +201,7 @@ impl LoadoutState {
             efams_capable: true,
             base_slots: INTERNAL_HARDPOINTS,
             efams_slots: TOTAL_HARDPOINTS - INTERNAL_HARDPOINTS,
+            caps: [u16::MAX; 3],
         };
         if header.fixed_loadout_suppression as u8 == 0 {
             state.reset_to_defaults();
@@ -230,7 +241,13 @@ impl LoadoutState {
         }
         for family in OrdnanceFamily::ALL {
             while self.count(family) != self.target(family) && self.increments_enabled {
-                self.increment(family);
+                // A false return means the family is blocked - slots full
+                // or a store cap below the target. Without the break a
+                // capped family would loop forever chasing an unreachable
+                // target byte.
+                if !self.increment(family) {
+                    break;
+                }
             }
         }
     }
@@ -333,6 +350,27 @@ impl LoadoutState {
         self.increments_enabled = self.occupants[..active].iter().any(Option::is_none);
     }
 
+    /// Host deviation: install per-family store caps in rounds (Hellfires,
+    /// Stingers, Rockets; u16::MAX uncapped). Counts past a new cap are
+    /// clipped down through the ordinary decrement path - freeing their
+    /// hardpoint slots in reverse order - so switching airframes never
+    /// leaves ordnance aboard that the new mount cannot carry.
+    pub fn set_store_caps(&mut self, caps: [u16; 3]) {
+        self.caps = caps;
+        for family in OrdnanceFamily::ALL {
+            while u16::from(self.count(family)) > caps[family.index()] {
+                if !self.decrement(family) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Per-family cap in rounds; u16::MAX is uncapped (oracle stock).
+    pub fn store_cap(&self, family: OrdnanceFamily) -> u16 {
+        self.caps[family.index()]
+    }
+
     fn active_slot_count(&self) -> usize {
         if self.show_efams {
             self.base_slots + self.efams_slots
@@ -350,9 +388,15 @@ impl LoadoutState {
     /// Positive ordnance control activation. One activation adds the family
     /// quantum with byte wrapping and consumes the first free active slot.
     /// When no active slot remains, all three family increment controls enter
-    /// the oracle's disabled high-bit state.
+    /// the oracle's disabled high-bit state. A family at its per-aircraft
+    /// store cap refuses the activation without disturbing the shared
+    /// control state - other families may still have headroom.
     pub fn increment(&mut self, family: OrdnanceFamily) -> bool {
         if !self.increments_enabled {
+            return false;
+        }
+        let cycle = &self.counts[family.index()];
+        if u16::from(cycle.current) + u16::from(family.cycle_step()) > self.caps[family.index()] {
             return false;
         }
         let Some(slot) = self.first_free_active_slot() else {
@@ -606,6 +650,32 @@ mod tests {
         assert!(!state.show_efams());
         state.toggle_efams();
         assert!(state.show_efams());
+    }
+
+    #[test]
+    fn store_caps_gate_increments_clip_on_install_and_never_bind_uncapped() {
+        // Cap below the target byte: initialization saturates at the cap
+        // instead of chasing the unreachable target forever.
+        let mut state = LoadoutState::from_mission_header(&header(4, 0, 56, true, 0));
+        state.set_store_caps([u16::MAX, u16::MAX, 24]);
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 24, "cap wins over the target");
+        assert!(state.increment_enabled(), "slots remain free past the cap");
+        // Manual activation cannot cross the cap even with free slots.
+        assert!(!state.increment(OrdnanceFamily::Rockets));
+        // Installing a tighter cap clips the load through the decrement
+        // path, freeing slots; other families are undisturbed.
+        state.set_store_caps([u16::MAX, u16::MAX, 8]);
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 8);
+        assert_eq!(state.count(OrdnanceFamily::Hellfires), 4);
+        // The uncapped oracle lane never binds: u16::MAX admits the full
+        // hardpoint-fill exactly like the pre-cap build - four hellfire
+        // slots plus ten rocket slots (40 rounds) exhaust the table before
+        // the 56-round target.
+        state.set_store_caps([u16::MAX; 3]);
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 40);
+        assert!(!state.increment_enabled());
     }
 
     #[test]

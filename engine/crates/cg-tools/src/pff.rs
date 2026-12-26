@@ -103,6 +103,34 @@ pub fn extract_entry_json(archive: &str, entry_name: &str, output: &str) -> Resu
     Ok(out)
 }
 
+/// Decode one mission header entry from an archive and report the fields
+/// driving presentation adaptation: gamma/brightness, saturation, and the
+/// RGB channel gains, plus the terrain trio for orientation. This exists so
+/// cockpit/palette tooling can measure the exact adaptation a mission
+/// applies instead of guessing from rendered output.
+pub fn mission_info_json(archive: &str, stem: &str) -> Result<String, String> {
+    let mut pff = open_pff(archive)?;
+    let entry = format!("{stem}.MIS");
+    let bytes = pff
+        .extract(&entry)
+        .map_err(|e| format!("{archive}: {e}"))?
+        .ok_or_else(|| format!("{archive}: entry not found: {entry}"))?;
+    let text = cg_mission::decode_oracle_text_bytes(&bytes);
+    let mission = cg_mission::parse(&text).map_err(|e| format!("{entry}: {e}"))?;
+    let header = &mission.header;
+    Ok(format!(
+        "{{\"stem\":{},\"gamma\":{},\"saturation\":{},\"rgb\":[{},{},{}],\"terrain_camo\":{},\"color_map\":{}}}",
+        crate::json::string(&stem.to_uppercase()),
+        header.gamma,
+        header.saturation,
+        header.rgb[0],
+        header.rgb[1],
+        header.rgb[2],
+        crate::json::string(&header.terrain_camo),
+        crate::json::string(&header.color_map),
+    ))
+}
+
 pub fn pff_check_json(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let byte_size = file.metadata().ok().map(|metadata| metadata.len());

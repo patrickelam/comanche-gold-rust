@@ -1090,7 +1090,7 @@ pub(crate) fn run_replay(options: &ReplayOptions) -> Result<(), String> {
     // recording; they are applied here, before tick 0, exactly where mission
     // setup installs the options interactively.
     session.sim.enhanced_rockets = options.enhanced_rockets;
-    session.sim.advanced_cannon = options.advanced_cannon;
+    session.sim.enhanced_cannon = options.enhanced_cannon;
     // Same oracle-comparison rule for the render presets: replay always
     // renders stock unless `--enhanced-render[=LEVEL]` (both channels) or a
     // per-channel `--terrain-render`/`--object-render` explicitly opts in.

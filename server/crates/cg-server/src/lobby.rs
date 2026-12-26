@@ -111,14 +111,19 @@ pub struct NewLobby {
     /// joined player to advertise the matching JOIN capability.
     pub enhanced_rockets: bool,
     /// Server-authoritative cannon fire-control enhancement, fixed into
-    /// START as `modifiers.custom_flags["advanced_cannon"]` under the same
+    /// START as `modifiers.custom_flags["enhanced_cannon"]` under the same
     /// capability and deterministic-resolution rules as `enhanced_rockets`.
-    pub advanced_cannon: bool,
+    pub enhanced_cannon: bool,
     /// Visual permission: a client may enable its local
     /// `enhanced_render_distance` preset only while this is set. Carried
     /// to peers as a START/JoinAccept/snapshot flag; it never enters the
     /// authoritative simulation.
     pub allow_enhanced_render_distance: bool,
+    /// Gameplay permission: players may select non-Comanche aircraft from
+    /// the embedded shared roster. When false, selections are rejected and
+    /// every lane spawns the oracle Comanche profile. START-locked through
+    /// the roster like loadouts.
+    pub allow_aircraft_selection: bool,
     /// Initial gameplay tuning profile. `None` is stock; non-stock profiles
     /// are fixed into START as `modifiers.tuning` under the same capability
     /// rules as a waiting-lobby admin edit.
@@ -151,6 +156,9 @@ struct Player {
     mission_sync_error: Option<String>,
     /// Player-selected preflight stores, locked into START roster entries.
     loadout: Option<proto::LoadoutSelection>,
+    /// Player-selected aircraft id (embedded shared roster section),
+    /// locked into START roster entries. `None` flies the Comanche.
+    aircraft: Option<String>,
     /// Per-join secret echoed back in the client's UDP `UDP_BIND`
     /// datagram; zero when the server has no UDP socket.
     udp_token: u64,
@@ -172,8 +180,9 @@ pub struct AdminLobbyUpdate {
     pub mission: Option<(String, Vec<u8>)>,
     pub gameplay_tuning: Option<GameplayTuning>,
     pub enhanced_rockets: Option<bool>,
-    pub advanced_cannon: Option<bool>,
+    pub enhanced_cannon: Option<bool>,
     pub allow_enhanced_render_distance: Option<bool>,
+    pub allow_aircraft_selection: Option<bool>,
 }
 
 pub struct Lobby {
@@ -202,8 +211,9 @@ pub struct Lobby {
     /// mutable only while the lobby is `waiting` — `update_enhancements`
     /// rejects once an epoch has started because START fixes them.
     enhanced_rockets: AtomicBool,
-    advanced_cannon: AtomicBool,
+    enhanced_cannon: AtomicBool,
     allow_enhanced_render_distance: AtomicBool,
+    allow_aircraft_selection: AtomicBool,
     /// Server-authoritative gameplay tuning profile, fixed into START as
     /// `modifiers.tuning`. `None` is stock. Mutable only while `waiting`;
     /// edits clear every player's ready flag so nobody launches under a
@@ -353,6 +363,7 @@ impl Lobby {
             mission_synced: !player.mission_sha256.is_empty() && player.mission_sha256 == current_mission_sha,
             mission_sync_error: player.mission_sync_error.clone(),
             loadout: player.loadout,
+            aircraft: player.aircraft.clone(),
         }
     }
 
@@ -360,12 +371,16 @@ impl Lobby {
         self.enhanced_rockets.load(Ordering::Relaxed)
     }
 
-    pub fn advanced_cannon(&self) -> bool {
-        self.advanced_cannon.load(Ordering::Relaxed)
+    pub fn enhanced_cannon(&self) -> bool {
+        self.enhanced_cannon.load(Ordering::Relaxed)
     }
 
     pub fn allow_enhanced_render_distance(&self) -> bool {
         self.allow_enhanced_render_distance.load(Ordering::Relaxed)
+    }
+
+    pub fn allow_aircraft_selection(&self) -> bool {
+        self.allow_aircraft_selection.load(Ordering::Relaxed)
     }
 
     /// The lobby's effective tuning profile (`None` = stock).
@@ -393,13 +408,13 @@ impl Lobby {
 
     /// Every seated player must understand the cannon fire-control
     /// enhancement for the same deterministic-construction reason as rockets.
-    fn all_players_support_advanced_cannon(&self) -> bool {
+    fn all_players_support_enhanced_cannon(&self) -> bool {
         self.players
             .lock()
             .unwrap()
             .iter()
             .flatten()
-            .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ADVANCED_CANNON))
+            .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_CANNON))
     }
 
     /// Every seated player must understand gameplay tuning profiles —
@@ -463,6 +478,33 @@ impl Lobby {
             .any(|player| player.loadout.is_some())
     }
 
+    /// Every seated player must understand per-player aircraft roster
+    /// fields before any selection may be locked into START — same rule
+    /// as loadouts: a client that cannot apply the airframe roster would
+    /// render and predict the wrong airframes.
+    fn all_players_support_aircraft_selection(&self) -> bool {
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|player| {
+                player
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == proto::CAPABILITY_AIRCRAFT_SELECTION)
+            })
+    }
+
+    fn any_aircraft_selected(&self) -> bool {
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|player| player.aircraft.is_some())
+    }
+
     /// Apply one administrator edit batch while `waiting`. Validation and
     /// capability checks all complete before the first mutation; after
     /// that point the remaining operations are infallible assignments.
@@ -506,14 +548,14 @@ impl Lobby {
                 "cannot enable enhanced_rockets: a joined player lacks the capability".into(),
             );
         }
-        if update.advanced_cannon == Some(true)
+        if update.enhanced_cannon == Some(true)
             && !players
                 .iter()
                 .flatten()
-                .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ADVANCED_CANNON))
+                .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_CANNON))
         {
             return Err(
-                "cannot enable advanced_cannon: a joined player lacks the capability".into(),
+                "cannot enable enhanced_cannon: a joined player lacks the capability".into(),
             );
         }
         if tuning_update.as_ref().is_some_and(|tuning| tuning.is_some())
@@ -525,6 +567,20 @@ impl Lobby {
             return Err(
                 "cannot set gameplay tuning: a joined player lacks the gameplay_tuning capability"
                     .into(),
+            );
+        }
+        if update.allow_aircraft_selection == Some(true)
+            && players
+                .iter()
+                .flatten()
+                .any(|player| player.aircraft.is_some())
+            && !players
+                .iter()
+                .flatten()
+                .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_AIRCRAFT_SELECTION))
+        {
+            return Err(
+                "cannot enable aircraft selection: a joined player lacks the capability".into(),
             );
         }
 
@@ -559,11 +615,22 @@ impl Lobby {
         if let Some(enabled) = update.enhanced_rockets {
             self.enhanced_rockets.store(enabled, Ordering::Relaxed);
         }
-        if let Some(enabled) = update.advanced_cannon {
-            self.advanced_cannon.store(enabled, Ordering::Relaxed);
+        if let Some(enabled) = update.enhanced_cannon {
+            self.enhanced_cannon.store(enabled, Ordering::Relaxed);
         }
         if let Some(enabled) = update.allow_enhanced_render_distance {
             self.allow_enhanced_render_distance.store(enabled, Ordering::Relaxed);
+        }
+        if let Some(enabled) = update.allow_aircraft_selection {
+            self.allow_aircraft_selection.store(enabled, Ordering::Relaxed);
+            if !enabled {
+                // Revoking the permission invalidates every pending
+                // selection: START must never lock airframes the lobby no
+                // longer allows.
+                for player in players.iter_mut().flatten() {
+                    player.aircraft = None;
+                }
+            }
         }
         drop(players);
         drop(running);
@@ -586,13 +653,15 @@ impl Lobby {
     pub fn update_enhancements(
         &self,
         enhanced_rockets: Option<bool>,
-        advanced_cannon: Option<bool>,
+        enhanced_cannon: Option<bool>,
         allow_enhanced_render_distance: Option<bool>,
+        allow_aircraft_selection: Option<bool>,
     ) -> Result<(), String> {
         self.apply_admin_update(AdminLobbyUpdate {
             enhanced_rockets,
-            advanced_cannon,
+            enhanced_cannon,
             allow_enhanced_render_distance,
+            allow_aircraft_selection,
             ..Default::default()
         })
     }
@@ -863,8 +932,9 @@ impl Lobby {
                 .clone()
                 .map(|stats| serde_json::to_value(stats).unwrap_or_default()),
             "enhanced_rockets": self.enhanced_rockets(),
-            "advanced_cannon": self.advanced_cannon(),
+            "enhanced_cannon": self.enhanced_cannon(),
             "allow_enhanced_render_distance": self.allow_enhanced_render_distance(),
+            "allow_aircraft_selection": self.allow_aircraft_selection(),
             "gameplay_tuning": self
                 .gameplay_tuning()
                 .map(|tuning| gameplay_tuning_to_json(&tuning)),
@@ -929,15 +999,15 @@ impl Lobby {
         }
         // Same capability gate for the deterministic cannon fire-control
         // enhancement.
-        if self.advanced_cannon()
+        if self.enhanced_cannon()
             && !req
                 .capabilities
                 .iter()
-                .any(|cap| cap == proto::CAPABILITY_ADVANCED_CANNON)
+                .any(|cap| cap == proto::CAPABILITY_ENHANCED_CANNON)
         {
             return Err(format!(
                 "lobby requires the {} capability",
-                proto::CAPABILITY_ADVANCED_CANNON
+                proto::CAPABILITY_ENHANCED_CANNON
             ));
         }
         // Same gate for a non-stock tuning profile: START locks
@@ -966,6 +1036,19 @@ impl Lobby {
             return Err(format!(
                 "lobby requires the {} capability",
                 proto::CAPABILITY_LOADOUT_SELECTION
+            ));
+        }
+        // Same gate for aircraft selections already seated in the roster:
+        // the joiner must render and predict the locked airframes.
+        if self.any_aircraft_selected()
+            && !req
+                .capabilities
+                .iter()
+                .any(|cap| cap == proto::CAPABILITY_AIRCRAFT_SELECTION)
+        {
+            return Err(format!(
+                "lobby requires the {} capability",
+                proto::CAPABILITY_AIRCRAFT_SELECTION
             ));
         }
         // Mission synchronization is not optional in either stock or
@@ -1041,6 +1124,7 @@ impl Lobby {
             mission_sha256: if offered_mission_sha == current_mission_sha { offered_mission_sha } else { String::new() },
             mission_sync_error: None,
             loadout: None,
+            aircraft: None,
             udp_token,
             peer_ip,
             chat_times: VecDeque::new(),
@@ -1081,8 +1165,9 @@ impl Lobby {
             modifiers: self.modifiers_value(),
             roster,
             enhanced_rockets: self.enhanced_rockets(),
-            advanced_cannon: self.advanced_cannon(),
+            enhanced_cannon: self.enhanced_cannon(),
             allow_enhanced_render_distance: self.allow_enhanced_render_distance(),
+            allow_aircraft_selection: self.allow_aircraft_selection(),
             udp_port: self
                 .udp_socket
                 .read()
@@ -1101,7 +1186,7 @@ impl Lobby {
 
     /// The lobby's modifier set as it appears on the wire (JOIN_ACCEPT and
     /// START): the stored `Modifiers` plus the enhancement keys injected
-    /// into `custom_flags`. `enhanced_rockets` and `advanced_cannon` are
+    /// into `custom_flags`. `enhanced_rockets` and `enhanced_cannon` are
     /// the carriers every peer resolves identically before tick 0 — the
     /// lobby settings are authoritative and overwrite any conflicting values
     /// an admin left in `modifiers.custom_flags` at creation.
@@ -1120,8 +1205,8 @@ impl Lobby {
                 serde_json::json!(self.enhanced_rockets()),
             );
             flags.insert(
-                "advanced_cannon".to_string(),
-                serde_json::json!(self.advanced_cannon()),
+                "enhanced_cannon".to_string(),
+                serde_json::json!(self.enhanced_cannon()),
             );
         }
         // The gameplay tuning profile rides at the top level of the
@@ -1154,8 +1239,9 @@ impl Lobby {
             mission_size,
             roster,
             enhanced_rockets: self.enhanced_rockets(),
-            advanced_cannon: self.advanced_cannon(),
+            enhanced_cannon: self.enhanced_cannon(),
             allow_enhanced_render_distance: self.allow_enhanced_render_distance(),
+            allow_aircraft_selection: self.allow_aircraft_selection(),
             gameplay_tuning,
             sync_mode: self.sync_mode.clone(),
         };
@@ -1269,9 +1355,9 @@ impl Lobby {
                     "cannot start: a joined player lacks the enhanced_rockets capability".into(),
                 );
             }
-            if self.advanced_cannon() && !self.all_players_support_advanced_cannon() {
+            if self.enhanced_cannon() && !self.all_players_support_enhanced_cannon() {
                 return Err(
-                    "cannot start: a joined player lacks the advanced_cannon capability".into(),
+                    "cannot start: a joined player lacks the enhanced_cannon capability".into(),
                 );
             }
             if self.gameplay_tuning_nonstock() && !self.all_players_support_gameplay_tuning() {
@@ -1282,6 +1368,11 @@ impl Lobby {
             if self.any_loadout_selected() && !self.all_players_support_loadout_selection() {
                 return Err(
                     "cannot start: a joined player lacks the loadout_selection capability".into(),
+                );
+            }
+            if self.any_aircraft_selected() && !self.all_players_support_aircraft_selection() {
+                return Err(
+                    "cannot start: a joined player lacks the aircraft_selection capability".into(),
                 );
             }
             if !self.all_players_support_multiplayer() {
@@ -1324,6 +1415,7 @@ impl Lobby {
                 "modifiers": self.modifiers_value(),
                 "roster": start_roster,
                 "allow_enhanced_render_distance": self.allow_enhanced_render_distance(),
+                "allow_aircraft_selection": self.allow_aircraft_selection(),
                 "sync_mode": self.sync_mode,
             }),
         );
@@ -1390,6 +1482,7 @@ impl Lobby {
                 "modifiers": self.modifiers_value(),
                 "roster": roster,
                 "allow_enhanced_render_distance": self.allow_enhanced_render_distance(),
+                "allow_aircraft_selection": self.allow_aircraft_selection(),
                 "sync_mode": self.sync_mode,
                 "rejoin": true,
             }),
@@ -1444,6 +1537,29 @@ impl Lobby {
                 })
             })
             .collect();
+        // Per-lane airframes resolved against the embedded shared roster.
+        // The permission flag gates whether selections apply at all; an
+        // unresolvable id falls back to the Comanche (selection-time
+        // validation already rejects unknown ids, so this is defense in
+        // depth for a roster that changed under a locked selection).
+        let allow_aircraft = self.allow_aircraft_selection();
+        let lane_vehicles: Vec<cg_core::VehicleProfile> = self
+            .players
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|player| {
+                if !allow_aircraft {
+                    return cg_core::VehicleProfile::COMANCHE;
+                }
+                player
+                    .aircraft
+                    .as_deref()
+                    .and_then(cg_core::helicopter_roster::resolve_multiplayer_profile)
+                    .unwrap_or(cg_core::VehicleProfile::COMANCHE)
+            })
+            .collect();
         let modifiers: Modifiers = serde_json::from_value(self.modifiers_value())
             .unwrap_or_else(|_| self.modifiers.clone());
         let player_count = lane_slots.len();
@@ -1452,7 +1568,7 @@ impl Lobby {
             self.gameplay_tuning(),
             player_count,
             self.enhanced_rockets(),
-            self.advanced_cannon(),
+            self.enhanced_cannon(),
         );
         let config = EpochAssetConfig {
             asset_dir: self.asset_dir.read().unwrap().clone(),
@@ -1461,6 +1577,7 @@ impl Lobby {
             epoch,
             lane_slots: lane_slots.clone(),
             lane_loadouts,
+            lane_vehicles,
             options,
             ammo_multiplier: modifiers.ammo_multiplier,
             death_policy: modifiers.death_policy.clone(),
@@ -1964,6 +2081,65 @@ impl Lobby {
         Ok(())
     }
 
+    /// Record one player's aircraft selection while waiting. Mirrors
+    /// `set_loadout`: the lobby must permit aircraft selection, every
+    /// seated player must understand the roster extension, the id must
+    /// resolve against the embedded shared roster, and the change clears
+    /// every ready flag because it is locked into the next START roster.
+    pub fn set_aircraft(&self, slot: u8, aircraft: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err("aircraft is fixed once the mission starts".into());
+        }
+        if !self.allow_aircraft_selection() {
+            return Err("this lobby does not allow aircraft selection".into());
+        }
+        if !self.all_players_support_aircraft_selection() {
+            return Err(format!(
+                "a joined player lacks the {} capability",
+                proto::CAPABILITY_AIRCRAFT_SELECTION
+            ));
+        }
+        let normalized = aircraft.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized.len() > 64 {
+            return Err("invalid aircraft id".into());
+        }
+        if cg_core::helicopter_roster::resolve_multiplayer_profile(&normalized).is_none() {
+            return Err(format!("unknown aircraft id {normalized:?}"));
+        }
+        {
+            let mut players = self.players.lock().unwrap();
+            let Some(Some(seated)) = players.get_mut(slot as usize) else {
+                return Err("player slot is not seated".into());
+            };
+            if !seated
+                .capabilities
+                .iter()
+                .any(|cap| cap == proto::CAPABILITY_AIRCRAFT_SELECTION)
+            {
+                return Err(format!(
+                    "player lacks the {} capability",
+                    proto::CAPABILITY_AIRCRAFT_SELECTION
+                ));
+            }
+            if normalized == cg_core::helicopter_roster::COMANCHE_ID {
+                seated.aircraft = None;
+            } else {
+                seated.aircraft = Some(normalized.clone());
+            }
+            for player in players.iter_mut().flatten() {
+                player.ready = false;
+            }
+        }
+        crate::logging::log(&format!(
+            "lobby {:?} (#{}): slot {slot} selected aircraft {normalized:?}",
+            self.name(),
+            self.id
+        ));
+        self.broadcast_state();
+        self.emit();
+        Ok(())
+    }
+
     /// Record a client's mission-bundle verification acknowledgement or
     /// failure. Only an exact match against the lobby's current hash is a
     /// success; stale acknowledgements remain visibly unsynced instead of
@@ -2164,8 +2340,9 @@ impl LobbyManager {
             mission_bytes: Mutex::new(spec.mission_bytes),
             modifiers: spec.modifiers,
             enhanced_rockets: AtomicBool::new(spec.enhanced_rockets),
-            advanced_cannon: AtomicBool::new(spec.advanced_cannon),
+            enhanced_cannon: AtomicBool::new(spec.enhanced_cannon),
             allow_enhanced_render_distance: AtomicBool::new(spec.allow_enhanced_render_distance),
+            allow_aircraft_selection: AtomicBool::new(spec.allow_aircraft_selection),
             gameplay_tuning: Mutex::new(gameplay_tuning),
             running: Mutex::new(false),
             join_password_throttle: LoginThrottle::default(),
@@ -2279,8 +2456,9 @@ mod tests {
                 mission_bytes: Vec::new(),
                 modifiers: Modifiers::default(),
                 enhanced_rockets: false,
-                advanced_cannon: false,
+                enhanced_cannon: false,
                 allow_enhanced_render_distance: false,
+                allow_aircraft_selection: false,
                 gameplay_tuning: None,
                 sync_mode: "modern".into(),
             })

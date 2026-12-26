@@ -306,11 +306,15 @@ export interface LobbyState {
    *  ["enhanced_rockets"]`); joiners need the matching client capability. */
   enhanced_rockets?: boolean;
   /** Gameplay cannon fire-control enhancement locked into START
-   *  (`modifiers.custom_flags["advanced_cannon"]`); joiners need the
+   *  (`modifiers.custom_flags["enhanced_cannon"]`); joiners need the
    *  matching client capability. */
-  advanced_cannon?: boolean;
+  enhanced_cannon?: boolean;
   /** Visual permission: clients may enable local extended render distance. */
   allow_enhanced_render_distance?: boolean;
+  /** Gameplay permission: players may select non-Comanche aircraft in the
+   *  loadout flow. When false, selections are rejected and every player
+   *  flies the Comanche. */
+  allow_aircraft_selection?: boolean;
   /** Effective gameplay tuning profile (`modifiers.tuning` wire shape),
    *  present only while non-stock. Editable by admins while Waiting. */
   gameplay_tuning?: GameplayTuning | null;
@@ -332,8 +336,9 @@ export interface LobbyDefaults {
   max_players: number;
   modifiers?: Record<string, unknown>;
   enhanced_rockets: boolean;
-  advanced_cannon: boolean;
+  enhanced_cannon: boolean;
   allow_enhanced_render_distance: boolean;
+  allow_aircraft_selection: boolean;
   gameplay_tuning?: GameplayTuning | null;
   sync_mode: string;
 }

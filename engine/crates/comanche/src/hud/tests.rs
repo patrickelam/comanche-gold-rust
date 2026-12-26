@@ -425,6 +425,7 @@ fn stores_rail_threshold_is_unsigned_40000000() {
         state: 1,
         count: 38,
         stores_rail: 0x4000_0000,
+        internal_bay: true,
         hellfire_count_no_dim: false,
         target_priority: false,
         target_hold: false,
@@ -432,6 +433,22 @@ fn stores_rail_threshold_is_unsigned_40000000() {
         link_state: TeamLinkState::LinkReady,
     };
     assert!(weapon_count_uses_primary(&base));
+    // A bayless airframe's external stores are always in firing position:
+    // primary at any rail position, including the never-animated zero.
+    let bayless = WeaponStatusInput {
+        internal_bay: false,
+        stores_rail: 0,
+        ..base
+    };
+    assert!(weapon_count_uses_primary(&bayless));
+    let bayless_hellfire = WeaponStatusInput {
+        state: 3,
+        internal_bay: false,
+        stores_rail: 0,
+        hellfire_count_no_dim: false,
+        ..base
+    };
+    assert!(weapon_count_uses_primary(&bayless_hellfire));
     let low = WeaponStatusInput {
         stores_rail: 0x3fff_ffff,
         ..base
@@ -654,6 +671,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
+        overspeed_threshold: 166,
     };
     let mut frame = Frame::new(320, 200);
     render_oracle_hud(&mut frame, &fonts, colors, &input);
@@ -704,6 +722,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
+        overspeed_threshold: 166,
     };
     let mut frame = Frame::new(320, 200);
     draw_velocity_vector(&mut frame, colors, &input);
@@ -880,6 +899,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
+        overspeed_threshold: 166,
     };
     draw_weapon_sight(&mut frame, colors, &input, None);
     let input = HudInput {
@@ -1005,6 +1025,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
+        overspeed_threshold: 166,
     };
     let mut frame = Frame::new(320, 200);
     render_oracle_hud(&mut frame, &fonts, colors, &input);

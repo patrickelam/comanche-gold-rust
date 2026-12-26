@@ -79,8 +79,9 @@ function createFormState(defaults: LobbyDefaults | null) {
     invulnerable_players: modifiers.invulnerable_players === true,
     death_policy: deathPolicy,
     enhanced_rockets: defaults?.enhanced_rockets === true,
-    advanced_cannon: defaults?.advanced_cannon === true,
+    enhanced_cannon: defaults?.enhanced_cannon === true,
     allow_enhanced_render_distance: defaults?.allow_enhanced_render_distance === true,
+    allow_aircraft_selection: defaults?.allow_aircraft_selection === true,
   };
 }
 
@@ -426,8 +427,9 @@ export default function Lobbies({ retail, custom, onError }: Props) {
           ? ((useSavedTuning ? lobbyDefaults.gameplay_tuning : stockTuning()) as unknown as Record<string, unknown>)
           : undefined,
         enhanced_rockets: createForm.enhanced_rockets,
-        advanced_cannon: createForm.advanced_cannon,
+        enhanced_cannon: createForm.enhanced_cannon,
         allow_enhanced_render_distance: createForm.allow_enhanced_render_distance,
+        allow_aircraft_selection: createForm.allow_aircraft_selection,
       });
       setShowCreate(false);
       setSelected(created.id);
@@ -658,15 +660,15 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                   <label className="flex items-center gap-1">
                     <input
                       type="checkbox"
-                      checked={detail.advanced_cannon ?? false}
+                      checked={detail.enhanced_cannon ?? false}
                       onChange={(event) =>
                         void api
-                          .updateLobby(detail.lobby_id, { advanced_cannon: event.target.checked })
+                          .updateLobby(detail.lobby_id, { enhanced_cannon: event.target.checked })
                           .then(refresh)
                           .catch((error) => onError(String(error.message ?? error)))
                       }
                     />
-                    advanced cannon
+                    enhanced cannon
                   </label>
                   <label className="flex items-center gap-1">
                     <input
@@ -683,16 +685,35 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                     />
                     allow enhanced render distance
                   </label>
+                  <label className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={detail.allow_aircraft_selection ?? false}
+                      onChange={(event) =>
+                        void api
+                          .updateLobby(detail.lobby_id, {
+                            allow_aircraft_selection: event.target.checked,
+                          })
+                          .then(refresh)
+                          .catch((error) => onError(String(error.message ?? error)))
+                      }
+                    />
+                    allow aircraft selection
+                  </label>
                 </>
               ) : (
                 <span className="text-neutral-400">
                   {(detail.enhanced_rockets ?? false) ? "enhanced rockets" : "stock rockets"}
                   {" · "}
-                  {(detail.advanced_cannon ?? false) ? "advanced cannon" : "stock cannon"}
+                  {(detail.enhanced_cannon ?? false) ? "enhanced cannon" : "stock cannon"}
                   {" · "}
                   {(detail.allow_enhanced_render_distance ?? false)
                     ? "render distance permitted"
                     : "render distance stock"}
+                  {" · "}
+                  {(detail.allow_aircraft_selection ?? false)
+                    ? "aircraft selection"
+                    : "comanche only"}
                 </span>
               )}
             </div>
@@ -837,10 +858,10 @@ export default function Lobbies({ retail, custom, onError }: Props) {
               <label className="flex items-center gap-1">
                 <input
                   type="checkbox"
-                  checked={createForm.advanced_cannon}
-                  onChange={(event) => setCreateForm({ ...createForm, advanced_cannon: event.target.checked })}
+                  checked={createForm.enhanced_cannon}
+                  onChange={(event) => setCreateForm({ ...createForm, enhanced_cannon: event.target.checked })}
                 />
-                advanced cannon
+                enhanced cannon
                 <span className="text-neutral-500">(gameplay — all players need a capable client)</span>
               </label>
               <label className="flex items-center gap-1">
@@ -851,6 +872,15 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                 />
                 allow enhanced render distance
                 <span className="text-neutral-500">(visual permission — each client still opts in locally)</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={createForm.allow_aircraft_selection}
+                  onChange={(event) => setCreateForm({ ...createForm, allow_aircraft_selection: event.target.checked })}
+                />
+                allow aircraft selection
+                <span className="text-neutral-500">(gameplay — off means everyone flies the Comanche)</span>
               </label>
             </div>
             {lobbyDefaults?.gameplay_tuning && (

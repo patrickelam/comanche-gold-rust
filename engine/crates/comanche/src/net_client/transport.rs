@@ -132,6 +132,8 @@ pub mod ty {
     /// shell. When every seated player has exited, the server resets the
     /// running lobby to waiting rather than simulating an empty world.
     pub const MISSION_EXIT: u8 = 35;
+    /// C→S JSON `{aircraft}` aircraft selection in the waiting lobby.
+    pub const AIRCRAFT: u8 = 36;
     pub const CLOSE: u8 = 127;
     /// C→S over UDP only - `u32 lobby_id | u8 slot | u64 token`, the
     /// first datagram binding this address to the joined slot.

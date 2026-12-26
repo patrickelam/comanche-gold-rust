@@ -262,8 +262,9 @@ impl AppState {
             max_players: lobby.max_players,
             modifiers: lobby.modifiers.clone(),
             enhanced_rockets: lobby.enhanced_rockets(),
-            advanced_cannon: lobby.advanced_cannon(),
+            enhanced_cannon: lobby.enhanced_cannon(),
             allow_enhanced_render_distance: lobby.allow_enhanced_render_distance(),
+            allow_aircraft_selection: lobby.allow_aircraft_selection(),
             gameplay_tuning: lobby
                 .gameplay_tuning()
                 .map(|tuning| gameplay_tuning_to_json(&tuning)),

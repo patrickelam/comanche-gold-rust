@@ -396,8 +396,17 @@ impl Sim {
             // `0042f204` (index 0x10). Multiplayer would take the
             // `00437eac` respawn initializer instead; single-player replay
             // convergence covers only the `DAT_0040eb48 < 2` branch.
+            // The wreck record comes from the bound dead registration -
+            // 0x10 deadcoma for the Comanche hull the oracle knows, 0x0e
+            // deadcopt for every other airframe (the same generic wreck
+            // NPC helicopters morph onto) - with the oracle's 0x10 as the
+            // fallback when no registration bound.
             Self::retemplate_dead_visual(&mut object, &mut state);
-            state.current_type_index = 16;
+            state.current_type_index = state
+                .registration
+                .dead
+                .as_ref()
+                .map_or(16, |dead| dead.type_index);
             state.current_family = MoveFamily::Fall;
             object.behavior = crate::object::Behavior::FixedWing;
             object.flags = (object.flags & !object_flags::FLAGS_BYTE) | object_flags::VALID;

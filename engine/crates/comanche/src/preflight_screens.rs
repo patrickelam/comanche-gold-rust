@@ -3033,17 +3033,20 @@ impl PreflightFlow {
         }
         let initialized = loadout.is_some_and(|state| state.controls_initialized());
         let show_efams = loadout.is_some_and(|state| state.show_efams());
-        // Host deviation: the front-on render of the selected airframe
-        // replaces the oracle's static armed-Comanche artwork so the band
-        // follows the aircraft choice. The oracle band is EFAMS-gated; the
-        // render shows the clean airframe regardless of stores fit. The
-        // static artwork stays as the fallback when no render is available.
+        // Host deviation: a plan-view render of the selected airframe
+        // replaces the oracle's static armed-Comanche backdrop for
+        // non-Comanche types - the static artwork depicts a Comanche, so
+        // it cannot back any other selection. The render is opaque and
+        // sized to the artwork rectangle (80,49,476,403), so it overpaints
+        // the backdrop completely. Comanche-family rows generate no
+        // render: the zero-width sentinel falls through to the authentic
+        // oracle artwork already blitted above, and the EFAMS-gated
+        // BUTTNS band keeps its oracle fallback role there.
         if let Some(band) = self
             .loadout_band
             .as_ref()
             .filter(|band| band.width > 0 && band.height > 0)
         {
-            let (bx, by, _, _) = LOADOUT_BAND;
             blit_sheet_plain(
                 out,
                 640,
@@ -3051,8 +3054,8 @@ impl PreflightFlow {
                 band,
                 0,
                 0,
-                bx,
-                by,
+                80,
+                49,
                 band.width as i32,
                 band.height as i32,
             );

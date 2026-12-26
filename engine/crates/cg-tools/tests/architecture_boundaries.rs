@@ -40,6 +40,33 @@ fn display_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).display().to_string()
 }
 
+/// True when the source references the crate as Rust code — a qualified
+/// path (`name::`) or a use/extern-crate declaration — rather than merely
+/// mentioning the bare word in a string literal or comment. The oracle
+/// airframe's lowercase roster id, for example, is a data string and not
+/// a crate reference.
+fn references_crate(text: &str, crate_name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for (pos, _) in text.match_indices(crate_name) {
+        let end = pos + crate_name.len();
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            continue;
+        }
+        if end < bytes.len() && is_ident(bytes[end]) {
+            continue;
+        }
+        if text[end..].starts_with("::") {
+            return true;
+        }
+        let before = &text[..pos];
+        if before.ends_with("use ") || before.ends_with("extern crate ") {
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn architecture_boundaries_hold() {
     let engine = engine_root();
@@ -75,7 +102,7 @@ fn architecture_boundaries_hold() {
         let text = read(&path);
         let rel = display_path(root, &path);
         for crate_name in ["cg_render", "cg_shell", "comanche"] {
-            if text.contains(crate_name) {
+            if references_crate(&text, crate_name) {
                 failures.push(format!("{rel}: cg-core references presentation/host crate `{crate_name}`"));
             }
         }
@@ -124,7 +151,7 @@ fn architecture_boundaries_hold() {
             let text = read(&path);
             let rel = display_path(root, &path);
             for crate_name in &forbidden {
-                if text.contains(crate_name) {
+                if references_crate(&text, crate_name) {
                     failures.push(format!("{rel}: {crate_label} references upstream crate `{crate_name}`"));
                 }
             }

@@ -104,6 +104,9 @@ fn slot_state_from_wire(lane: &LaneState) -> PlayerSlotState {
         pending_hardpoint: (lane.pending_hardpoint != 255)
             .then(|| weapon_from_wire(lane.pending_hardpoint)),
         hardpoint_counter: u32::from(lane.hardpoint_counter),
+        // Wire lane state does not carry the airframe profile yet; the
+        // Comanche placeholder is presentation-only here.
+        vehicle: cg_core::VehicleProfile::COMANCHE,
     }
 }
 
@@ -445,6 +448,7 @@ pub(crate) fn mission_view_from_replica(
                 rail_reversing: false,
                 pending_hardpoint: None,
                 hardpoint_counter: 0,
+                vehicle: cg_core::VehicleProfile::COMANCHE,
             });
         }
     }

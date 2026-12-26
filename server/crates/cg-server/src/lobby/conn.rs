@@ -566,6 +566,18 @@ fn handle_client_frame(lobby: &Arc<Lobby>, slot: u8, frame: &Frame) -> bool {
             }
             true
         }
+        ty::AIRCRAFT => {
+            if let Ok(selection) = serde_json::from_slice::<proto::AircraftSelection>(&frame.payload) {
+                if let Err(error) = lobby.set_aircraft(slot, &selection.aircraft) {
+                    crate::logging::log(&format!(
+                        "lobby {:?} (#{}): slot {slot} aircraft rejected: {error}",
+                        lobby.name(),
+                        lobby.id
+                    ));
+                }
+            }
+            true
+        }
         ty::RENAME => {
             if let Ok(rename) = serde_json::from_slice::<proto::PlayerRename>(&frame.payload) {
                 if let Err(error) = lobby.rename_player(slot, &rename.name) {

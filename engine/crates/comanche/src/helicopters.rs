@@ -33,6 +33,19 @@ pub(crate) struct HelicopterDefinition {
     pub(crate) id: String,
     /// Menu display label (`name` key; falls back to the id).
     pub(crate) display_name: String,
+    /// Optional menu-ordering key (`sort_order`). Rows carrying it sort
+    /// ahead of unkeyed rows in ascending order; ties and unkeyed rows
+    /// fall back to alphabetical section order. The Comanche is always
+    /// row zero regardless.
+    pub(crate) sort_order: Option<i32>,
+    /// Loadout-render camera distance as a percent of the exact fit
+    /// (`preview_zoom`; 100 frames the airframe edge-to-edge, larger
+    /// backs off). Fuselage proportions vary enough across the roster
+    /// that one margin never fits all.
+    pub(crate) preview_zoom: i64,
+    /// Loadout-render vertical framing shift as a percent of the fitted
+    /// radius (`preview_raise`); positive lifts the airframe in frame.
+    pub(crate) preview_raise: i64,
     /// Sim behavior plus aircraft identity (model asset, cannon sound) -
     /// the value threaded into mission construction.
     pub(crate) profile: VehicleProfile,
@@ -67,14 +80,25 @@ fn helicopters_path() -> Option<PathBuf> {
 }
 
 fn load_helicopters_config() -> Option<Config> {
-    let path = helicopters_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(Config::parse(&text))
+    // The on-disk file is the live tuning surface and wins when present;
+    // the compile-time embedded copy (the same document cg-core and the
+    // server build from) is the floor so a distributed binary without the
+    // external file still ships the full roster instead of silently
+    // collapsing to the Comanche alone.
+    if let Some(path) = helicopters_path() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return Some(Config::parse(&text));
+        }
+    }
+    Some(Config::parse(cg_core::helicopter_roster::EMBEDDED_HELICOPTERS_CFG))
 }
 
 fn definition_for(config: Option<&Config>, id: &str) -> HelicopterDefinition {
     let mut profile = VehicleProfile::COMANCHE;
     let mut display_name = None;
+    let mut sort_order = None;
+    let mut preview_zoom = 100;
+    let mut preview_raise = 0;
     if let Some(config) = config {
         profile = profile.apply_config(config, id);
         display_name = config
@@ -82,29 +106,65 @@ fn definition_for(config: Option<&Config>, id: &str) -> HelicopterDefinition {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_string);
+        sort_order = config
+            .get(id, "sort_order")
+            .and_then(|raw| raw.trim().parse::<i32>().ok());
+        preview_zoom = config
+            .get(id, "preview_zoom")
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(100);
+        preview_raise = config
+            .get(id, "preview_raise")
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(0);
     }
     HelicopterDefinition {
         id: id.to_string(),
         display_name: display_name.unwrap_or_else(|| id.to_string()),
+        sort_order,
+        preview_zoom,
+        preview_raise,
         profile,
     }
 }
 
 /// Load the aircraft registry. The Comanche is always row zero; additional
-/// sections follow in sorted order. A `[comanche]` section may carry
-/// overrides like any other, though the stock baseline already matches it.
+/// sections follow in `sort_order`-then-alphabetical order (keyed rows
+/// first, ascending). A `[comanche]` section may carry overrides like any
+/// other, though the stock baseline already matches it.
 pub(crate) fn load_helicopter_registry() -> Vec<HelicopterDefinition> {
     let config = load_helicopters_config();
     let mut rows = vec![definition_for(config.as_ref(), COMANCHE_ID)];
     if let Some(config) = config.as_ref() {
-        for section in config.section_names() {
-            if section.eq_ignore_ascii_case(COMANCHE_ID) {
-                continue;
-            }
-            rows.push(definition_for(Some(config), section));
-        }
+        let mut rest: Vec<HelicopterDefinition> = config
+            .section_names()
+            .into_iter()
+            .filter(|section| !section.eq_ignore_ascii_case(COMANCHE_ID))
+            .map(|section| definition_for(Some(config), section))
+            .collect();
+        rest.sort_by(|a, b| {
+            (a.sort_order.unwrap_or(i32::MAX), a.id.to_ascii_lowercase())
+                .cmp(&(b.sort_order.unwrap_or(i32::MAX), b.id.to_ascii_lowercase()))
+        });
+        rows.extend(rest);
     }
     rows
+}
+
+/// Map a mission type-list slot-0 record name to its registry id. The
+/// oracle authors the player type as `PLAYER`, `PLAYBUFF`, or `PLAYXTRM`;
+/// stripping the `PLAY` prefix yields the variant id, with the bare
+/// record meaning the stock airframe. Anything else is not a recognized
+/// player variant and yields no default.
+pub(crate) fn mission_player_type_selection(type_record: &str) -> Option<&'static str> {
+    let upper = type_record.trim().to_ascii_uppercase();
+    let stripped = upper.strip_prefix("PLAY")?;
+    match stripped {
+        "ER" => Some(COMANCHE_ID),
+        "BUFF" => Some("buff"),
+        "XTRM" => Some("xtrm"),
+        _ => None,
+    }
 }
 
 /// Resolve a selection id against the registry, falling back to the
@@ -120,23 +180,26 @@ pub(crate) fn resolve_helicopter<'a>(
         .unwrap_or(&registry[0])
 }
 
-/// The configured single-player selection: `[aircraft] selection` in
-/// comanche.cfg, defaulting to the Comanche.
-pub(crate) fn configured_selection(config: Option<&Config>) -> String {
-    config
-        .and_then(|config| config.get("aircraft", "selection"))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(COMANCHE_ID)
-        .to_string()
-}
-
-/// Persist the selection key through the ordinary read-modify-write config
-/// path, alongside the other menu-driven settings.
-pub(crate) fn persist_selection(id: &str) {
-    if let Err(error) = crate::config_store::write_config_edits(&[("aircraft", "selection", id)]) {
-        eprintln!("warning: could not write comanche.cfg aircraft selection: {error}");
-    }
+/// The multiplayer aircraft registry: parsed from the embedded shared
+/// roster (`cg_core::helicopter_roster`) rather than the user-editable
+/// file, so the lobby selection page offers exactly the ids the server
+/// resolves - no local modded section can be selected into a rejection,
+/// and every peer presents the same rows.
+pub(crate) fn embedded_multiplayer_registry() -> Vec<HelicopterDefinition> {
+    let config = Config::parse(cg_core::helicopter_roster::EMBEDDED_HELICOPTERS_CFG);
+    let mut rows = vec![definition_for(Some(&config), COMANCHE_ID)];
+    let mut rest: Vec<HelicopterDefinition> = config
+        .section_names()
+        .into_iter()
+        .filter(|section| !section.eq_ignore_ascii_case(COMANCHE_ID))
+        .map(|section| definition_for(Some(&config), section))
+        .collect();
+    rest.sort_by(|a, b| {
+        (a.sort_order.unwrap_or(i32::MAX), a.id.to_ascii_lowercase())
+            .cmp(&(b.sort_order.unwrap_or(i32::MAX), b.id.to_ascii_lowercase()))
+    });
+    rows.extend(rest);
+    rows
 }
 
 #[cfg(test)]
@@ -158,6 +221,16 @@ mod tests {
         let registry = load_helicopter_registry();
         let row = resolve_helicopter(&registry, "no-such-aircraft");
         assert_eq!(row.id, COMANCHE_ID);
+    }
+
+    #[test]
+    fn mission_player_type_maps_oracle_variant_records() {
+        assert_eq!(mission_player_type_selection("PLAYER"), Some(COMANCHE_ID));
+        assert_eq!(mission_player_type_selection("player"), Some(COMANCHE_ID));
+        assert_eq!(mission_player_type_selection("PLAYBUFF"), Some("buff"));
+        assert_eq!(mission_player_type_selection("PLAYXTRM"), Some("xtrm"));
+        assert_eq!(mission_player_type_selection("APACHE"), None);
+        assert_eq!(mission_player_type_selection("PLAY"), None);
     }
 
     #[test]
@@ -216,5 +289,21 @@ mod tests {
         assert!(blackhawk.profile.gun_azimuth_max < 0, "right-side window is negative");
         assert_eq!(blackhawk.profile.cannon_rounds_per_shot, 1);
         assert!(blackhawk.profile.cannon_rof_scale > cg_core::vehicle::FIXED_ONE);
+        // Per-aircraft gear contact: the mined depths deviate every attack
+        // airframe from the Comanche's oracle 9-foot fuselage constant,
+        // while the Comanche itself keeps stock exactly.
+        assert_eq!(
+            rows_gear_underside(&config, "comanche"),
+            cg_core::VehicleProfile::COMANCHE.gear_underside,
+        );
+        assert!(
+            rows_gear_underside(&config, "scobra") > rows_gear_underside(&config, "gazelle"),
+            "the deep-bellied Cobra sits farther off the ground than the Gazelle"
+        );
     }
+}
+
+#[cfg(test)]
+fn rows_gear_underside(config: &Config, section: &str) -> i32 {
+    definition_for(Some(config), section).profile.gear_underside
 }

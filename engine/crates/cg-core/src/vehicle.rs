@@ -121,6 +121,14 @@ pub struct VehicleProfile {
     /// turbulence noise term.
     pub turbulence_scale: i32,
 
+    /// Fuselage-underside constant of the ground-contact plane (oracle
+    /// 9 feet). The deployed contact depth is this plus the gear-strut
+    /// rail term (`rail × 0x77ffd` high product). Per-aircraft tuning
+    /// sets the total depth through the `gear_contact_depth` cfg key,
+    /// which converts through the stock strut constant - the rail-transit
+    /// shape stays the Comanche's, which fixed-gear aircraft never see
+    /// because their rail is always fully deployed.
+    pub gear_underside: i32,
     // ---- damage ----
     /// Impact-velocity allowance with gear deployed before hull damage
     /// (oracle 7ft/12). Fixed-gear aircraft with energy-absorbing gear
@@ -146,6 +154,11 @@ pub struct VehicleProfile {
     /// invented observer-side term, applied where the scan and LOS
     /// engagement-validity gates share `observer_scan_radius`.
     pub sensor_range_scale: i32,
+    /// Detection floor in position units: the dynamically-computed player
+    /// detection radius never drops below this value, no matter how low
+    /// the aircraft flies. Large unshaped airframes cannot mask completely;
+    /// zero (stock) means nap-of-earth flight can hide the aircraft fully.
+    pub stealth_floor: i32,
 
     // ---- equipment ----
     /// Whether the landing gear retracts in flight. Fixed-gear aircraft
@@ -174,6 +187,22 @@ pub struct VehicleProfile {
     pub gun_elevation_min: i32,
     /// Cannon elevation upper limit (oracle +22 degrees).
     pub gun_elevation_max: i32,
+    /// Fixed-cannon boresight tilt in oracle angle units, negative
+    /// depressing the bore below the nose attitude. Trainable mounts
+    /// ignore it: their servo articulates the gun freely. Fixed mounts
+    /// clamp their servo command to this constant instead of zero, so
+    /// rounds leave on the tilted bore - the level-flight strafing
+    /// depression real fixed-gun fits carry. Stock zero: the Comanche's
+    /// trainable gun never reads it.
+    pub cannon_fixed_tilt: i32,
+    /// Fixed-cannon articulation arc in oracle angle units: how far the
+    /// fire-control solution may steer the bore in every direction
+    /// despite the mount being classed fixed. Real mostly-fixed chin
+    /// mounts (the Hip's flexible nose gun) keep a few degrees of fine
+    /// aim; zero is a rigid bolt-on. The arc applies symmetrically to
+    /// azimuth and to elevation around the tilted bore. Trainable mounts
+    /// ignore it - they articulate to the min/max limits instead.
+    pub cannon_fixed_arc: i32,
     /// Cannon fire-report asset name. Presentation metadata only - the
     /// deterministic sim never reads it; the host audio pass stages this
     /// asset for the ownship fire voice instead of the stock `CANNON.WAV`.
@@ -242,9 +271,26 @@ pub struct VehicleProfile {
     /// behavior). Caps clamp both the runtime stores and the FARP
     /// rearm capacities at loadout construction.
     pub store_caps: Option<crate::weapons::WeaponStores>,
+    /// Pilot seat lateral displacement in model-attachment units, same
+    /// encoding as the ordnance attachment triples' x component (positive
+    /// toward the airframe's right side). Zero is the centerline seat of
+    /// tandem/single-seat aircraft; side-by-side airframes carry the
+    /// pilot-in-command seat offset here (right seat positive, left seat
+    /// negative). Presentation-only: consumed by the cockpit camera pose,
+    /// never by the simulation.
+    pub seat_lateral_offset: i32,
 }
 
 impl VehicleProfile {
+    /// Display-speed overspeed warning threshold. The oracle flashes the
+    /// airspeed readout above 166 for the Comanche; the flapback onset is
+    /// the profile's top-speed knob, so the warning scales with it -
+    /// faster airframes warn later, slower ones earlier. Stock reproduces
+    /// the oracle 166 exactly.
+    pub fn overspeed_display_threshold(&self) -> i32 {
+        (166_i64 * i64::from(self.flapback_onset) / 218_584) as i32
+    }
+
     /// The RAH-66 Comanche: the oracle's own values verbatim. Every
     /// multiplier is exactly 1.0 and every constant matches the hardcoded
     /// value the caseD integrator used before parameterization, so this
@@ -279,12 +325,14 @@ impl VehicleProfile {
         wind_scale: FIXED_ONE,
         turbulence_scale: FIXED_ONE,
 
+        gear_underside: feet(9) as i32,
         landing_allowance_gear_down: (feet(7) / 12) as i32,
         landing_allowance_gear_up: (feet(3) / 20) as i32,
         hull_override: None,
 
         detection_scale: FIXED_ONE,
         sensor_range_scale: FIXED_ONE,
+        stealth_floor: 0,
 
         retractable_gear: true,
         internal_bay: true,
@@ -294,6 +342,8 @@ impl VehicleProfile {
         gun_azimuth_max: degrees(60),
         gun_elevation_min: -degrees(50),
         gun_elevation_max: degrees(22),
+        cannon_fixed_tilt: 0,
+        cannon_fixed_arc: 0,
         cannon_sound: "CANNON.WAV",
         model_asset: "PLAYER.AI",
         cannon_payload: 3,
@@ -315,6 +365,7 @@ impl VehicleProfile {
         ],
         disabled_weapons: 0,
         store_caps: None,
+        seat_lateral_offset: 0,
     };
 
 
@@ -418,6 +469,17 @@ impl VehicleProfile {
             int("landing_allowance_gear_down", self.landing_allowance_gear_down);
         self.landing_allowance_gear_up =
             int("landing_allowance_gear_up", self.landing_allowance_gear_up);
+        // Total deployed underside depth in position units, converted into
+        // the fuselage constant through the stock strut term at full rail
+        // deployment (0x50000000). Round-trips exactly: the Comanche's
+        // total depth maps back onto feet(9).
+        if let Some(raw) = config.get(section, "gear_contact_depth") {
+            if let Ok(depth) = raw.trim().parse::<i32>() {
+                let full_strut =
+                    cg_mission::unsigned_high_product(5 << 28, 491_517);
+                self.gear_underside = depth - full_strut;
+            }
+        }
         if let Some(raw) = config.get(section, "hull") {
             if let Ok(hull) = raw.parse::<i32>() {
                 self.hull_override = Some(hull);
@@ -426,6 +488,13 @@ impl VehicleProfile {
 
         self.detection_scale = scale("detection_scale", self.detection_scale);
         self.sensor_range_scale = scale("sensor_range_scale", self.sensor_range_scale);
+        // Detection floor is authored in feet (fractional allowed) and
+        // converted to position units; zero keeps the stock no-floor lane.
+        if let Some(raw) = config.get(section, "stealth_floor") {
+            if let Ok(value) = raw.trim().parse::<f64>() {
+                self.stealth_floor = (value * feet(1) as f64).round() as i32;
+            }
+        }
 
         self.retractable_gear = config.bool_or(section, "retractable_gear", self.retractable_gear);
         self.internal_bay = config.bool_or(section, "internal_bay", self.internal_bay);
@@ -445,6 +514,8 @@ impl VehicleProfile {
         self.gun_azimuth_max = degrees("gun_azimuth_max", self.gun_azimuth_max);
         self.gun_elevation_min = degrees("gun_elevation_min", self.gun_elevation_min);
         self.gun_elevation_max = degrees("gun_elevation_max", self.gun_elevation_max);
+        self.cannon_fixed_tilt = degrees("cannon_fixed_tilt", self.cannon_fixed_tilt);
+        self.cannon_fixed_arc = degrees("cannon_fixed_arc", self.cannon_fixed_arc);
         if let Some(name) = config.get(section, "cannon_sound") {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -469,6 +540,7 @@ impl VehicleProfile {
         self.hardpoint_count = int("hardpoint_count", i32::from(self.hardpoint_count)) as u8;
         self.base_hardpoints = int("base_hardpoints", i32::from(self.base_hardpoints)) as u8;
         self.efams_hardpoints = int("efams_hardpoints", i32::from(self.efams_hardpoints)) as u8;
+        self.seat_lateral_offset = int("seat_lateral_offset", self.seat_lateral_offset);
         // Attachment geometry: comma-separated components, semicolon-
         // separated stations. `gun_mount = x,y,z` is one triple;
         // `ordnance_attachments = x,y,z;x,y,z;...` and the efams variant

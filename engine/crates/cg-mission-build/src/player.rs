@@ -31,6 +31,115 @@ pub struct PlayerSpawnOutput {
     /// Parsed PLAYER.AI object type, retained so presentation hosts do not
     /// re-parse the file for remote-player plot bindings.
     pub objtype: Option<Rc<cg_mission::ObjectType>>,
+    /// Per-slot airframe type records in roster order - multiplayer pilots
+    /// may fly different helicopters, so presentation binds each remote
+    /// player's render model from its own slot's type record.
+    pub slot_objtypes: Vec<Option<Rc<cg_mission::ObjectType>>>,
+    /// Per-slot collision profiles in roster order - parallel to
+    /// `slot_objtypes`; presentation derives each remote binding's cull
+    /// radius and vertical extents from its own airframe.
+    pub slot_collisions: Vec<Option<CollisionProfile>>,
+}
+
+/// Spawn-time facts derived from one airframe profile: hull, object flags,
+/// collision profile, parsed type record, and the deployed-gear contact
+/// offset. Every multiplayer slot computes its own because pilots may fly
+/// different helicopters.
+struct SpawnFacts {
+    hit_points: i32,
+    flags: u32,
+    collision: Option<CollisionProfile>,
+    objtype: Option<Rc<cg_mission::ObjectType>>,
+    gear_contact_offset: i64,
+}
+
+/// Resolve one airframe profile's spawn facts.
+fn profile_spawn_facts(
+    assets: &mut dyn AssetSource,
+    mission: Option<&cg_mission::Mission>,
+    theater: cg_mission::Theater,
+    profile: &cg_core::VehicleProfile,
+) -> SpawnFacts {
+    // Mission type-list slot 0 is the player type record (`playxtrm`,
+    // `playbuff`, `player`, ...): its .AI hit-points line is the oracle
+    // player object's hull. PLAYER.AI supplies only the render/collision
+    // model, not the simulated type stats. A non-Comanche vehicle profile
+    // overrides the hull with its own airframe value; the Comanche profile
+    // carries `None` because the oracle varies hull by mission.
+    let hit_points = profile.hull_override.unwrap_or_else(|| {
+        mission
+            .and_then(|mission| mission.ai_files.first())
+            .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
+            .and_then(|ai_bytes| {
+                cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()
+            })
+            .map(|object_type| object_type.hit_points)
+            .unwrap_or(500)
+    });
+    // `load_player_model`'s sim-relevant contract: the player airframe .AI
+    // must parse, expose the parts its plot verb requires, and every part's
+    // 3DO model must load — otherwise the client gets `player_model ==
+    // None`, which forces the 0xb3 flag mask and skips the player type
+    // registration entirely. Texture resolution cannot fail the load, so
+    // the raw-parse check is exact. `PlayerModel.object_flags` is
+    // `1 | object_type_flags`. The oracle airframe is PLAYER.AI with the
+    // 24-part COMA layout; other profiles load their own model - the COMA
+    // part-count gate applies only to the COMA verb, generic assemblies
+    // need their parts present for collision (part 0 drives the profile).
+    let objtype = assets
+        .extract(profile.model_asset)
+        .ok()
+        .flatten()
+        .and_then(|ai_bytes| {
+            cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()
+        })
+        .map(Rc::new);
+    let is_coma_layout = objtype
+        .as_ref()
+        .and_then(|object_type| object_type.plot.first())
+        .map(|plot| plot.verb.eq_ignore_ascii_case("COMA"))
+        .unwrap_or(false);
+    let required_parts = if is_coma_layout { 24 } else { 1 };
+    let mut model_cache = HashMap::new();
+    let model_parts: Vec<Rc<cg_asset::three_do::Model>> = match objtype.as_ref() {
+        Some(object_type) if object_type.parts.len() >= required_parts => object_type
+            .parts
+            .iter()
+            .map(|part_name| load_raw_model(assets, &mut model_cache, part_name))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let model_ok = objtype.is_some() && model_parts.len() >= required_parts;
+    let flags = if model_ok {
+        // The oracle derives player flags straight from PLAYER.AI, which is
+        // authored good-team. Airframes borrowed from the enemy roster
+        // (APACHE.AI and friends) carry bad-team authorship instead - the
+        // team bits are a roster assignment, not airframe geometry, so the
+        // player object always forces good-team/clear bad-team regardless
+        // of the source type record. Without this a bad-team player is
+        // invisible to every enemy scanner. For the Comanche-authored
+        // PLAYER.AI the force is a no-op.
+        (1 | cg_mission::object_type_flags(objtype.as_ref().unwrap()) | 0x80) & !0x40
+    } else {
+        PLAYER_FALLBACK_FLAGS
+    };
+    let collision = model_parts
+        .first()
+        .map(|model| type_collision_profile(model));
+    // Deployed-gear contact offset: full-rail strut term plus the
+    // airframe's fuselage underside constant - identical to the oracle
+    // 0xe57fc for the Comanche's stock geometry, deeper for tall-gear
+    // airframes so their wheels touch the pad instead of the belly.
+    let full_strut = cg_mission::unsigned_high_product(5 << 28, 491_517);
+    let gear_contact_offset = i64::from(full_strut) + i64::from(profile.gear_underside);
+    SpawnFacts {
+        hit_points,
+        flags,
+        collision,
+        objtype,
+        gear_contact_offset,
+    }
 }
 
 /// Construct the player helicopter fleet. `player_count` is the resolved
@@ -51,78 +160,26 @@ pub(crate) fn spawn_player_objects(
     local_slot: usize,
     install_lanes: bool,
     scale: i64,
+    slot_vehicles: &[cg_core::VehicleProfile],
 ) -> PlayerSpawnOutput {
-    // Mission type-list slot 0 is the player type record (`playxtrm`,
-    // `playbuff`, `player`, ...): its .AI hit-points line is the oracle
-    // player object's hull. PLAYER.AI supplies only the render/collision
-    // model, not the simulated type stats. A non-Comanche vehicle profile
-    // overrides the hull with its own airframe value; the Comanche profile
-    // carries `None` because the oracle varies hull by mission.
-    let player_hit_points = sim.player_vehicle.hull_override.unwrap_or_else(|| {
-        mission
-            .and_then(|mission| mission.ai_files.first())
-            .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
-            .and_then(|ai_bytes| {
-                cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), sim.player_theater).ok()
-            })
-            .map(|object_type| object_type.hit_points)
-            .unwrap_or(500)
-    });
-    // `load_player_model`'s sim-relevant contract: the player airframe .AI
-    // must parse, expose the parts its plot verb requires, and every part's
-    // 3DO model must load — otherwise the client gets `player_model ==
-    // None`, which forces the 0xb3 flag mask and skips the player type
-    // registration entirely. Texture resolution cannot fail the load, so
-    // the raw-parse check is exact. `PlayerModel.object_flags` is
-    // `1 | object_type_flags`. The oracle airframe is PLAYER.AI with the
-    // 24-part COMA layout; other profiles load their own model - the COMA
-    // part-count gate applies only to the COMA verb, generic assemblies
-    // need their parts present for collision (part 0 drives the profile).
+    // Per-slot airframe resolution: `slot_vehicles` carries each roster
+    // slot's profile in order; short or empty slices fall back to the
+    // workspace profile, reproducing the uniform-airframe construction.
+    let fallback_vehicle = sim.player_vehicle;
+    let slot_profile = |index: usize| -> cg_core::VehicleProfile {
+        slot_vehicles
+            .get(index)
+            .copied()
+            .unwrap_or(fallback_vehicle)
+    };
     let theater = mission
         .and_then(|mission| cg_mission::Theater::from_camo(&mission.header.terrain_camo))
         .unwrap_or(cg_mission::Theater::Green);
-    let model_asset = sim.player_vehicle.model_asset;
-    let player_ai = assets
-        .extract(model_asset)
-        .ok()
-        .flatten()
-        .and_then(|ai_bytes| {
-            cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()
-        })
-        .map(Rc::new);
-    let is_coma_layout = player_ai
-        .as_ref()
-        .and_then(|objtype| objtype.plot.first())
-        .map(|plot| plot.verb.eq_ignore_ascii_case("COMA"))
-        .unwrap_or(false);
-    let required_parts = if is_coma_layout { 24 } else { 1 };
-    let mut player_model_cache = HashMap::new();
-    let player_model_parts: Vec<Rc<cg_asset::three_do::Model>> = match player_ai.as_ref() {
-        Some(objtype) if objtype.parts.len() >= required_parts => objtype
-            .parts
-            .iter()
-            .map(|part_name| load_raw_model(assets, &mut player_model_cache, part_name))
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    let player_model_ok = player_ai.is_some() && player_model_parts.len() >= required_parts;
-    let player_flags = if player_model_ok {
-        // The oracle derives player flags straight from PLAYER.AI, which is
-        // authored good-team. Airframes borrowed from the enemy roster
-        // (APACHE.AI and friends) carry bad-team authorship instead - the
-        // team bits are a roster assignment, not airframe geometry, so the
-        // player object always forces good-team/clear bad-team regardless
-        // of the source type record. Without this a bad-team player is
-        // invisible to every enemy scanner. For the Comanche-authored
-        // PLAYER.AI the force is a no-op.
-        (1 | cg_mission::object_type_flags(player_ai.as_ref().unwrap()) | 0x80) & !0x40
-    } else {
-        PLAYER_FALLBACK_FLAGS
-    };
-    let player_collision = player_model_parts
-        .first()
-        .map(|model| type_collision_profile(model));
+    let facts0 = profile_spawn_facts(assets, mission, theater, &slot_profile(0));
+    let player_hit_points = facts0.hit_points;
+    let player_flags = facts0.flags;
+    let player_collision = facts0.collision;
+    let player_ai = facts0.objtype.clone();
 
     let (player_x, player_z, _startpos_alt, player_yaw) =
         if let Some((x, z, altitude, yaw)) = startpos.first() {
@@ -155,8 +212,9 @@ pub(crate) fn spawn_player_objects(
         x: player_x,
         z: player_z,
         // Oracle player placement uses the deployed-gear contact plane:
-        // y = terrain - aa348, and initial aa348 is -0xe57fc.
-        alt: player_altitude + PLAYER_GEAR_CONTACT_OFFSET,
+        // y = terrain - aa348, and initial aa348 is -0xe57fc for the
+        // Comanche's stock gear - per-airframe undersides shift the plane.
+        alt: player_altitude + facts0.gear_contact_offset,
         flags: player_flags,
         damage: 0,
         // Mission slot-0 .AI hit points - the oracle player type record's
@@ -197,11 +255,24 @@ pub(crate) fn spawn_player_objects(
     let (route, control) = sim.objects.route_control(player_id).unwrap_or((0, 0));
     sim.objects
         .write_route_control(player_id, route, control | 1);
-    // Single-player caseD morphs a killed airborne player onto fixed type
-    // record 0x10 rather than an adjacent dead pair; the registration's dead
-    // slot binds that record's facts (notably its collision extents) so the
-    // FALL verb's contact seating matches the oracle's `type+0x98` reads.
-    let player_dead = mission.and_then(|mission| fixed_fall_dead_registration(assets, mission));
+    // Single-player caseD morphs a killed airborne player onto a fixed
+    // wreck record rather than an adjacent dead pair; the registration's
+    // dead slot binds that record's facts (notably its collision extents)
+    // so the FALL verb's contact seating matches the oracle's `type+0x98`
+    // reads. Comanche-family hulls bind the oracle's 0x10 (`deadcoma`);
+    // any other airframe binds 0x0e (`deadcopt`), the generic wreck every
+    // NPC helicopter morphs onto, so a downed Hind no longer morphs into
+    // a dead Comanche.
+    let dead_index_for = |profile: &cg_core::VehicleProfile| -> usize {
+        if profile.model_asset.to_ascii_uppercase().starts_with("PLAY") {
+            16
+        } else {
+            14
+        }
+    };
+    let slot0_dead = mission.and_then(|mission| {
+        fixed_fall_dead_registration(assets, mission, dead_index_for(&slot_profile(0)))
+    });
     if let Some(collision) = player_collision {
         // Player aircraft register under the player tuning side explicitly:
         // `init_player_slots` has not run yet, so flag-based classification
@@ -215,7 +286,7 @@ pub(crate) fn spawn_player_objects(
                 flags: player_flags,
                 hit_points: i64::from(player_hit_points),
                 object_class: 3,
-                dead: player_dead.clone(),
+                dead: slot0_dead.clone(),
                 upper_extent: collision.upper_extent,
                 collision,
                 body_attachments: Vec::new(),
@@ -232,8 +303,14 @@ pub(crate) fn spawn_player_objects(
     // airframes never overlap) and receives the same object shape, common-init
     // RNG consumption, and type registration.
     let mut player_objects = vec![player_id];
+    let mut slot_objtypes = vec![facts0.objtype.clone()];
+    let mut slot_collisions = vec![facts0.collision];
     let extra_players = (player_count - 1).min(9);
     for slot_index in 1..=extra_players {
+        // Every slot resolves its own airframe facts: hull, flags,
+        // collision profile, and gear contact depth follow the slot's
+        // vehicle profile, not a fleet-wide uniform.
+        let slot_facts = profile_spawn_facts(assets, mission, theater, &slot_profile(slot_index));
         let slot = startpos.slots.get(slot_index).copied().or_else(|| {
             startpos
                 .slots
@@ -267,14 +344,14 @@ pub(crate) fn spawn_player_objects(
         // flight terrain probe is not installed yet, so candidate
         // altitudes keep the marker height and the contact altitude is
         // re-derived from the terrain sampler below.
-        if let Some(collision) = player_collision {
+        if let Some(collision) = slot_facts.collision {
             let pose = sim.mp_spawn_pose(
                 collision,
                 u32::MAX,
                 cg_core::sim::MpRespawnPoint {
                     x: slot_x,
                     z: slot_z,
-                    alt: slot_altitude + PLAYER_GEAR_CONTACT_OFFSET,
+                    alt: slot_altitude + slot_facts.gear_contact_offset,
                     yaw: slot_yaw,
                     pitch: slot_pitch,
                     roll: slot_roll,
@@ -298,10 +375,10 @@ pub(crate) fn spawn_player_objects(
             unit: Some(cg_mission::UnitRef(15)),
             x: slot_x,
             z: slot_z,
-            alt: slot_altitude + PLAYER_GEAR_CONTACT_OFFSET,
-            flags: player_flags,
+            alt: slot_altitude + slot_facts.gear_contact_offset,
+            flags: slot_facts.flags,
             damage: 0,
-            hull: player_hit_points as i64,
+            hull: slot_facts.hit_points as i64,
             age: 0,
             vx: 0,
             vz: 0,
@@ -326,16 +403,19 @@ pub(crate) fn spawn_player_objects(
         let (route, control) = sim.objects.route_control(remote_id).unwrap_or((0, 0));
         sim.objects
             .write_route_control(remote_id, route, control | 1);
-        if let Some(collision) = player_collision {
+        if let Some(collision) = slot_facts.collision {
+            let slot_dead = mission.and_then(|mission| {
+                fixed_fall_dead_registration(assets, mission, dead_index_for(&slot_profile(slot_index)))
+            });
             sim.register_object_type_for_side(
                 remote_id,
                 ObjectTypeRegistration {
                     type_index: u32::MAX,
                     family: cg_mission::MoveFamily::Aircraft,
-                    flags: player_flags,
-                    hit_points: i64::from(player_hit_points),
+                    flags: slot_facts.flags,
+                    hit_points: i64::from(slot_facts.hit_points),
                     object_class: 3,
-                    dead: player_dead.clone(),
+                    dead: slot_dead.clone(),
                     upper_extent: collision.upper_extent,
                     collision,
                     body_attachments: Vec::new(),
@@ -345,6 +425,8 @@ pub(crate) fn spawn_player_objects(
             );
         }
         player_objects.push(remote_id);
+        slot_objtypes.push(slot_facts.objtype.clone());
+        slot_collisions.push(slot_facts.collision);
     }
     // Oracle STARTPOS table → multiplayer respawn candidates. Each entry
     // resolves the same deployed-gear contact pose a player spawned on
@@ -377,11 +459,19 @@ pub(crate) fn spawn_player_objects(
     // not at all), matching the legacy builder's conditional install.
     if install_lanes {
         sim.init_player_slots(&player_objects, local_slot.min(player_objects.len() - 1));
+        // Lane vehicles follow the roster: each slot's turn swaps its own
+        // airframe into the workspace so flight integration, detection
+        // signatures, fire control, and stores handling are per-airframe.
+        for index in 0..player_objects.len() {
+            sim.set_player_slot_vehicle(index, slot_profile(index));
+        }
     }
 
     PlayerSpawnOutput {
         object_ids: player_objects,
         collision: player_collision,
         objtype: player_ai,
+        slot_objtypes,
+        slot_collisions,
     }
 }

@@ -50,6 +50,8 @@ WORKDIR /build
 # engine crates are path dependencies of the server workspace members.
 COPY engine/Cargo.toml engine/Cargo.toml
 COPY engine/crates engine/crates
+# cg-core embeds the multiplayer aircraft roster verbatim at compile time.
+COPY engine/helicopters.cfg engine/helicopters.cfg
 COPY server/Cargo.toml server/Cargo.toml
 COPY server/Cargo.lock server/Cargo.lock
 COPY server/.cargo server/.cargo

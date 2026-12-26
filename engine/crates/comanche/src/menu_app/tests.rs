@@ -142,6 +142,13 @@ use super::*;
     }
 
     #[test]
+    fn aircraft_summary_uses_shared_display_names_and_comanche_for_absent_selection() {
+        assert_eq!(aircraft_summary(None), "RAH-66 Comanche");
+        assert_eq!(aircraft_summary(Some("apache")), "AH-64D Apache Longbow");
+        assert_eq!(aircraft_summary(Some("unknown-aircraft")), "RAH-66 Comanche");
+    }
+
+    #[test]
     fn multiplayer_entry_uses_the_selected_pilot_name() {
         let mut app = test_app();
         app.save_files.career.selected_pilot = 2;
@@ -1153,6 +1160,49 @@ use super::*;
         assert_eq!(selected_after_stick_hold, 2);
     }
 
+    #[test]
+    fn keybind_capture_binds_gamepad_back_instead_of_cancelling() {
+        use cg_shell::gamepad_button as gpb;
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        let original_config = std::fs::read_to_string(&cfg).ok();
+        let mut app = test_app();
+        app.keybinds = input::stock_unified_keybinds();
+        app.gamepad_settings = input::stock_gamepad_settings();
+        app.screen = MenuScreen::HostKeybinds;
+        let action_index = cg_core::config::KEYBIND_SPECS
+            .iter()
+            .position(|spec| spec.action == "cyclic_forward")
+            .expect("cyclic_forward keybind row");
+        app.keybind_capture = Some(action_index);
+        let press = InputState {
+            gamepad: cg_shell::GamepadState {
+                connected: true,
+                buttons: gpb::EAST,
+                button_events: gpb::EAST,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        app.advance(&press);
+
+        if let Some(original) = original_config {
+            std::fs::write(&cfg, original).expect("restore pre-test comanche.cfg");
+        } else {
+            let _ = std::fs::remove_file(&cfg);
+        }
+        assert_eq!(app.screen, MenuScreen::HostKeybinds);
+        assert!(app.keybind_capture.is_none());
+        assert!(
+            app.keybinds
+                .keys("cyclic_forward")
+                .iter()
+                .any(|binding| binding == "gamepad:east"),
+            "the raw east-button edge must reach capture instead of becoming a translated Escape"
+        );
+    }
+
     fn key_tap(key: Key) -> InputState {
         InputState {
             events: vec![key],
@@ -1219,8 +1269,8 @@ use super::*;
         assert_eq!(app.options_selected, 0);
         // The page is exactly its gameplay-enhancement rows plus Back - no
         // scroll window. Rendering rows live on the Video page.
-        assert_eq!(app.options_entries().len(), 4);
-        for expected in 1..=3 {
+        assert_eq!(app.options_entries().len(), 5);
+        for expected in 1..=4 {
             app.advance(&key_tap(Key::ArrowDown));
             assert_eq!(app.options_selected, expected);
         }
@@ -1278,11 +1328,13 @@ use super::*;
         app.advance(&key_tap(Key::Enter));
         assert!(app.enhancements.enhanced_rockets);
         assert!(!app.enhancements.enhanced_cannon);
+        assert!(!app.enhancements.enhanced_hellfires);
         assert_eq!(app.enhancements.terrain_distance_level, 0);
         assert_eq!(app.enhancements.object_distance_level, 0);
         let text = std::fs::read_to_string(&cfg).expect("toggle must write comanche.cfg");
         assert!(text.contains("enhanced_rockets = true"));
         assert!(text.contains("enhanced_cannon = false"));
+        assert!(text.contains("enhanced_hellfires = false"));
         assert!(text.contains("terrain_distance = 0"));
         assert!(text.contains("object_distance = 0"));
 
@@ -1290,6 +1342,7 @@ use super::*;
         app.enter_options(Some(MenuScreen::Main));
         assert!(app.enhancements.enhanced_rockets);
         assert!(!app.enhancements.enhanced_cannon);
+        assert!(!app.enhancements.enhanced_hellfires);
         assert_eq!(app.enhancements.terrain_distance_level, 0);
         assert_eq!(app.enhancements.object_distance_level, 0);
 
@@ -1311,6 +1364,17 @@ use super::*;
         assert!(text.contains("enhanced_cannon = true"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
         assert!(app.enhancements.enhanced_cannon);
+
+        // Enhanced Hellfires is the third gameplay row: it persists through
+        // the same document write as the other setup-resolved enhancements.
+        app.options_page = OptionsPage::Enhancements;
+        app.options_selected = 2; // Enhanced Hellfires
+        app.advance(&key_tap(Key::Enter));
+        assert!(app.enhancements.enhanced_hellfires);
+        let text = std::fs::read_to_string(&cfg).expect("enhanced hellfires must persist");
+        assert!(text.contains("enhanced_hellfires = true"), "{text}");
+        app.enter_options(Some(MenuScreen::Main));
+        assert!(app.enhancements.enhanced_hellfires);
 
         // The two distance channels edit independently from the Video page:
         // with terrain OFF, cycling the Object Detail row to the top level

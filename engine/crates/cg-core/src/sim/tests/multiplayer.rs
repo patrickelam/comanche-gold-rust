@@ -62,6 +62,50 @@ fn multiplayer_slot_loadout_is_lane_local_scaled_and_snapshotted() {
     assert!(snapshot.efams, "respawn restores the selected EFAMS boundary");
 }
 
+/// With Enhanced Hellfires START-enabled, a pilot's custom finite Hellfire
+/// count becomes that same count in the GPS-Hellfire/Sidewinder lane rather
+/// than the fixed ten-round cheat grant.
+#[test]
+fn multiplayer_enhanced_hellfires_follow_custom_loadout_count() {
+    let (mut sim, _) = two_player_sim(1);
+    sim.enhanced_hellfires = true;
+    let stores = cg_mission::LoadoutStores {
+        rockets: 0,
+        stingers: 0,
+        hellfires: 3,
+        show_efams: true,
+    };
+    assert!(sim.set_player_slot_cannon_rounds(1, 0));
+    assert!(sim.set_player_slot_loadout(1, stores, 2.0));
+
+    let lane = &sim.player_slots[1];
+    assert_eq!(lane.weapon_capacity.hellfires, 0);
+    assert_eq!(lane.weapons.hellfires, 0);
+    assert_eq!(lane.weapon_capacity.sidewinders, 6);
+    assert_eq!(lane.weapons.sidewinders, 6);
+    assert_eq!(lane.selected_weapon, crate::WeaponSlot::Sidewinders, "a Hellfire-only loadout starts on its GPS replacement");
+    assert_eq!(sim.weapons.sidewinders, 6, "the local lane installs into the workspace");
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapons.sidewinders, 6, "respawn restores the GPS replacement");
+    assert_eq!(sim.player_slot_spawn_lanes[1].selected_weapon, crate::WeaponSlot::Sidewinders);
+}
+
+/// Airframe-authored cannon defaults replace only their own lane and become
+/// part of that lane's respawn snapshot.
+#[test]
+fn multiplayer_slot_cannon_rounds_are_lane_local_and_snapshotted() {
+    let (mut sim, _) = two_player_sim(1);
+    assert!(sim.set_player_slot_cannon_rounds(1, 2000));
+
+    assert_eq!(sim.player_slots[0].weapons.cannon, 500);
+    assert_eq!(sim.player_slots[0].weapon_capacity.cannon, 500);
+    assert_eq!(sim.player_slots[1].weapons.cannon, 2000);
+    assert_eq!(sim.player_slots[1].weapon_capacity.cannon, 2000);
+    assert_eq!(sim.weapons.cannon, 2000, "local lane installs into the workspace");
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapons.cannon, 2000);
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapon_capacity.cannon, 2000);
+    assert!(!sim.set_player_slot_cannon_rounds(2, 2000), "missing lanes reject the install");
+}
+
 /// Identical packed control feeds must produce identical digests on
 /// both clients even though each sim's workspace holds a different
 /// local lane - this is the DESYNC-free property the server protocol

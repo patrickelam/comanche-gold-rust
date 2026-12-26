@@ -662,6 +662,22 @@ export default function Editor({ retail, custom, units, terrains, onError, onLob
             </button>
           </>
         )}
+        {missionId && doc && (
+          <label
+            className="ml-2 flex items-center gap-1 text-neutral-400"
+            title="Mission-header multiplayer type. The lobby uses this byte to decide whether the mission is co-op or melee; editing a retail mission forks a custom copy."
+          >
+            <span>type</span>
+            <select
+              className="rounded border border-neutral-700 bg-neutral-800 px-1 py-1 text-neutral-200"
+              value={doc.header.mission_type}
+              onChange={(event) => void sendOp({ op: "set_mission_meta", mission_type: Number(event.target.value) }).then(() => onLibraryChanged())}
+            >
+              <option value={0}>co-op</option>
+              <option value={1}>melee</option>
+            </select>
+          </label>
+        )}
         <label
           className="ml-2 flex items-center gap-1 text-neutral-400"
           title="Preview the cumulative .POS placement tiers loaded at each player count. All tiers is the lossless unfiltered editor view."
@@ -1472,6 +1488,7 @@ export default function Editor({ retail, custom, units, terrains, onError, onLob
               setForkOps(null);
               await loadDoc(createResponse.id);
               for (const pendingOp of pendingOps) await sendOp(pendingOp, createResponse.id);
+              onLibraryChanged();
             } catch (error) {
               onError(error instanceof Error ? error.message : "save-as failed");
             }

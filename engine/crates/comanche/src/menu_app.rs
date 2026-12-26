@@ -325,6 +325,10 @@ struct MpJoin {
     /// the waiting-lobby display. `None` is stock; display only - the
     /// authoritative copy arrives locked into START.
     tuning: Option<cg_core::sim::GameplayTuning>,
+    /// Respawn/death ruleset mirrored from JOIN_ACCEPT and live
+    /// LOBBY_STATE snapshots. Display only - START carries the
+    /// authoritative locked copy in its modifiers.
+    death_policy: String,
     /// Last verified mission-bundle generation extracted into the VFS.
     /// Admin mission swaps increment the client's generation after hash
     /// verification; only then may the download cache replace the mount.
@@ -1034,9 +1038,8 @@ struct GameApp {
     /// editor: completion publishes stores to the server and returns to the
     /// lobby instead of building/launching a local mission.
     preflight_mp_loadout: bool,
-    /// Flyable-aircraft registry from helicopters.cfg, reloaded every time
-    /// preflight is entered so iterative value edits apply on the next
-    /// mission without restarting the shell.
+    /// Flyable-aircraft registry: the baked cg-aircraft roster adapted
+    /// into owned menu rows, rebuilt every time preflight is entered.
     helicopters: Vec<crate::helicopters::HelicopterDefinition>,
     /// Selected aircraft id. The preflight aircraft page edits this as part
     /// of the loadout walk-through; launch resolves it against the registry
@@ -1318,6 +1321,15 @@ fn loadout_summary(stores: Option<cg_mission::LoadoutStores>) -> String {
         ),
         None => "default".to_string(),
     }
+}
+
+/// Lobby display label for the aircraft a roster entry flies. The server
+/// normalizes the Comanche to an absent field, so absence resolves through
+/// the same shared-roster fallback as a present selection id.
+fn aircraft_summary(aircraft: Option<&str>) -> &'static str {
+    crate::helicopters::embedded_multiplayer_display_name(
+        aircraft.unwrap_or(crate::helicopters::COMANCHE_ID),
+    )
 }
 
 /// Start a lobby-list refresh for the committed server. The TCP connect,

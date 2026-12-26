@@ -63,6 +63,10 @@ pub struct JoinAccept {
     pub mission_ref: String,
     pub mission_sha256: String,
     pub roster: Vec<RosterEntry>,
+    /// Respawn/death ruleset advertised for the next START; live
+    /// waiting-lobby edits arrive in LOBBY_STATE and the authoritative
+    /// copy is locked into START modifiers.
+    pub death_policy: String,
     /// Lobby visual permission: the local `enhanced_render_distance`
     /// preset may be enabled only when this is true. Defaults false on
     /// pre-enhancement servers - default-deny.
@@ -454,6 +458,7 @@ fn test_client_pair() -> (NetClient, TcpStream) {
             mission_sha256: "aa".into(),
             min_players: 1,
             roster: Vec::new(),
+            death_policy: "manual_respawn".into(),
             allow_enhanced_render_distance: false,
             allow_aircraft_selection: false,
             udp_port: None,

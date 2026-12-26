@@ -207,6 +207,9 @@ pub enum EditOp {
         stem: Option<String>,
         #[serde(default)]
         title: Option<String>,
+        /// Multiplayer mission type: 0 = co-op, 1 = melee.
+        #[serde(default)]
+        mission_type: Option<i32>,
     },
 }
 

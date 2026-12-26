@@ -23,6 +23,7 @@ cg-asset = { path = "../../../engine/crates/cg-asset" }
 cg-mission = { path = "../../../engine/crates/cg-mission" }
 cg-mission-build = { path = "../../../engine/crates/cg-mission-build" }
 cg-core = { path = "../../../engine/crates/cg-core" }
+cg-aircraft = { path = "../../../engine/crates/cg-aircraft" }
 cg-netproto = { path = "../../../engine/crates/cg-netproto" }
 cg-render = { path = "../../../engine/crates/cg-render" }
 axum = { version = "0.8", features = ["ws"] }

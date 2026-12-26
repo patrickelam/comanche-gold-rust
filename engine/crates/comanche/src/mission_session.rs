@@ -53,6 +53,81 @@ pub(crate) use cheats::*;
 pub(crate) use types::*;
 pub(crate) use view::*;
 
+/// Accumulator and latest averaged snapshot of shell-reported CPU frame
+/// stage timing for the `--fps` diagnostic readout. Frames accumulate over
+/// a one-second window parallel to the FPS counter; the averaged snapshot
+/// is what `render` draws, so the on-screen text is stable rather than
+/// flickering per frame. Diagnostic presentation only - nothing here feeds
+/// simulation or canonical rendering.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameTimingAccum {
+    window_start: Option<std::time::Instant>,
+    frames: u32,
+    advance: std::time::Duration,
+    render: std::time::Duration,
+    gpu_world: std::time::Duration,
+    convert_upload: std::time::Duration,
+    present: std::time::Duration,
+    total: std::time::Duration,
+    /// Last completed one-second averages in microseconds, in stage order:
+    /// advance, render, gpu_world, convert_upload, present, total.
+    pub(crate) averaged_us: Option<[u64; 6]>,
+}
+
+impl FrameTimingAccum {
+    pub(crate) fn record(&mut self, timing: cg_shell::PresentedFrameTiming) {
+        self.record_at(timing, std::time::Instant::now());
+    }
+
+    /// `now` is a parameter rather than a direct clock read so the windowing
+    /// arithmetic is testable; production callers use [`Self::record`].
+    pub(crate) fn record_at(
+        &mut self,
+        timing: cg_shell::PresentedFrameTiming,
+        now: std::time::Instant,
+    ) {
+        let window_start = *self.window_start.get_or_insert(now);
+        self.frames += 1;
+        self.advance += timing.advance;
+        self.render += timing.render;
+        self.gpu_world += timing.gpu_world;
+        self.convert_upload += timing.convert_upload;
+        self.present += timing.present;
+        self.total += timing.total;
+        if now.duration_since(window_start) >= std::time::Duration::from_secs(1) {
+            let frames = u128::from(self.frames.max(1));
+            let micros = |duration: std::time::Duration| (duration.as_micros() / frames) as u64;
+            self.averaged_us = Some([
+                micros(self.advance),
+                micros(self.render),
+                micros(self.gpu_world),
+                micros(self.convert_upload),
+                micros(self.present),
+                micros(self.total),
+            ]);
+            *self = FrameTimingAccum {
+                averaged_us: self.averaged_us,
+                ..FrameTimingAccum::default()
+            };
+        }
+    }
+}
+
+/// Whether a dead `spectate_until_wipe` lane should leave the crash
+/// cinematic for the temporary team-mate spectator camera.
+fn spectator_teammate_camera_active(
+    player_dead: bool,
+    spectate_until_wipe: bool,
+    mission_ended: bool,
+    wreck_agl: i64,
+    sequence_ticks: u64,
+) -> bool {
+    player_dead
+        && spectate_until_wipe
+        && !mission_ended
+        && camera::death_cinematic_mode(wreck_agl, sequence_ticks, false) == camera::MODE_SPIN
+}
+
 pub(crate) struct MissionSession {
     pub(crate) terrain: std::rc::Rc<Terrain>,
     pub(crate) sim: cg_core::Sim,
@@ -147,9 +222,13 @@ pub(crate) struct MissionSession {
     /// Mission-header Line-Of-Sight byte `DAT_0043621e`: nonzero enables
     /// terrain masking of radar and moving-map object blips.
     pub(crate) radar_terrain_mask: bool,
-    /// Theater-selected high-detail PLAYER.AI part table used by external
-    /// camera modes through the byte-decoded articulated COMA plot.
+    /// Theater-selected high-detail player model used by external camera
+    /// modes: the oracle COMA plot for PLAYER.AI, or the generic articulated
+    /// assembly path for host-added helicopters.
     pub(crate) player_model: Option<PlayerModel>,
+    /// Cached generated systems diagram for a non-Comanche ownship. None for
+    /// PLAYER.AI, whose byte-decoded oracle vector scripts are authoritative.
+    pub(crate) player_damage_diagram: Option<mfd::AircraftDamageDiagram>,
     // player world-unit position captured per tick for the poly camera
     pub(crate) player_world: (i64, i64, i64),
     pub(crate) inf: Option<cg_mission::InfResources>,
@@ -212,6 +291,12 @@ pub(crate) struct MissionSession {
     /// One-shot guard for the local-pilot "shot down" notice - set on the
     /// dead rising edge, cleared when the lane revives.
     pub(crate) mp_death_noticed: bool,
+    /// User-selected camera mode captured on the dead rising edge under
+    /// `spectate_until_wipe`. The forced team-mate spectator view is
+    /// session-local presentation state; if a lane ever revives or the
+    /// session is rebuilt, this value prevents that temporary override
+    /// from becoming the pilot's persistent camera choice.
+    pub(crate) mp_spectator_camera_restore_mode: Option<u8>,
     /// Last weapon class packed into the multiplayer input record. Byte 7
     /// carries an absolute selection, while locally visible weapon state is
     /// authoritative server output that necessarily lags input production.
@@ -298,6 +383,11 @@ pub(crate) struct MissionSession {
     /// replicated view carries a smooth presentation-clock tick. Single-player keeps the
     /// oracle's exact stateless modulo-tick gate.
     pub(crate) warnlock_cadence: audio_runtime::WarnlockCadence,
+    /// Presentation-only WARNTORQ boundary state, the torque warning's
+    /// instance of the same quantum-burst-safe 32-tick cadence shape. The
+    /// threshold it gates is own-lane stress from the typed view; nothing
+    /// about the warning is network state.
+    pub(crate) warntorq_cadence: audio_runtime::WarnlockCadence,
     /// Escape-menu transition awaiting consumption by the host that owns the
     /// asset source. Kept distinct from the debrief command because BAR0
     /// `EXIT` quits the game rather than returning to the frontend.
@@ -407,6 +497,15 @@ pub(crate) struct MissionSession {
     /// `comanche.cfg` persistence. These levels scale presentation visibility
     /// only; they never enter the deterministic simulation or network input.
     pub(crate) render_distance_config_dirty: bool,
+    /// Persistent next-mission Enhanced Hellfires trigger displayed by BAR0.
+    /// In single player it is the `[enhancements]` value; in multiplayer it
+    /// mirrors the START-locked lobby flag and is read-only.
+    pub(crate) enhanced_hellfires_trigger: bool,
+    /// BAR0 Enhanced Hellfires write awaiting host-owned `comanche.cfg`
+    /// persistence. In single player the same toggle also moves the live
+    /// Hellfire/GPS store lanes; multiplayer remains START-locked and
+    /// read-only.
+    pub(crate) enhanced_hellfires_config_dirty: bool,
     /// Live copies of the oracle eight-step audio rows. They mirror the
     /// applied preference block and let BAR2 adjustments affect the running
     /// mixer immediately even though the save image itself is host-owned.
@@ -454,6 +553,10 @@ pub(crate) struct MissionSession {
     pub(crate) fps_window_start: std::time::Instant,
     pub(crate) fps_frames: u32,
     pub(crate) fps_value: u32,
+    /// Shell-reported per-stage CPU frame timing: accumulation for the
+    /// current one-second window plus the last completed per-frame averages
+    /// drawn beneath the FPS readout. Diagnostic presentation only.
+    pub(crate) frame_timing: FrameTimingAccum,
     /// Compile-time DAT_00460b34 lane values after the oracle's post-load
     /// reconciliation: DEST markers have been replaced by the initial unit
     /// census, while KILL operands remain their byte count. Death bookkeeping
@@ -593,7 +696,7 @@ impl MissionSession {
     /// interactive host.
     pub(crate) fn take_config_persistence_flags(
         &mut self,
-    ) -> (bool, bool, bool, bool, bool, bool) {
+    ) -> (bool, bool, bool, bool, bool, bool, bool) {
         (
             std::mem::take(&mut self.control_config_dirty),
             std::mem::take(&mut self.camera_config_dirty),
@@ -601,6 +704,7 @@ impl MissionSession {
             std::mem::take(&mut self.gpu_renderer_config_dirty),
             std::mem::take(&mut self.anti_aliasing_config_dirty),
             std::mem::take(&mut self.render_distance_config_dirty),
+            std::mem::take(&mut self.enhanced_hellfires_config_dirty),
         )
     }
 
@@ -2286,27 +2390,55 @@ impl FrameSource for MissionSession {
                 -1
             };
             let mission_ended = self.end_flow.in_debrief();
+            let spectate_until_wipe = with_mp_session(
+                &mut self.active_mp_session,
+                |net_session| net_session.modifiers.death_policy == "spectate_until_wipe",
+            )
+            .unwrap_or(false);
+            let spectator_camera = player_dead && spectate_until_wipe && !mission_ended;
+            if spectator_camera && self.mp_spectator_camera_restore_mode.is_none() {
+                self.mp_spectator_camera_restore_mode = Some(self.camera_system.mode());
+            }
             if player_dead || mission_ended {
                 let sequence_ticks = if dead_since >= 0 {
                     (presentation_tick - dead_since).max(0) as u64
                 } else {
                     0
                 };
-                self.camera_system
-                    .force_mode(Some(camera::death_cinematic_mode(
-                        i64::from(player.dynamics.agl),
-                        sequence_ticks,
-                        mission_ended,
-                    )));
+                let cinematic_mode = camera::death_cinematic_mode(
+                    i64::from(player.dynamics.agl),
+                    sequence_ticks,
+                    mission_ended,
+                );
+                if spectator_teammate_camera_active(
+                    player_dead,
+                    spectate_until_wipe,
+                    mission_ended,
+                    i64::from(player.dynamics.agl),
+                    sequence_ticks,
+                ) {
+                    // Once the crash cinematic reaches its terminal spin, a
+                    // dead spectator's own hull is no longer a useful view.
+                    // Pin the camera to the wingman/remote-player roster for
+                    // this death only; the saved pre-death mode is restored
+                    // if the lane ever revives, and a rebuilt session starts
+                    // without the override either way.
+                    self.camera_system.force_mode(Some(camera::MODE_TEAM_MATE));
+                } else {
+                    self.camera_system.force_mode(Some(cinematic_mode));
+                }
             } else {
                 self.camera_system.force_mode(None);
                 if was_dead {
                     // Respawn/restart boundary: the forced cinematic byte
                     // became the live mode inside `compute_pose`, so
                     // clearing the override alone would strand the camera
-                    // on the last cinematic view. The oracle's respawn
-                    // re-seat returns the pilot to the cockpit.
-                    if matches!(
+                    // on the last forced view. A spectator death restores
+                    // the exact pre-death mode; the oracle's ordinary
+                    // respawn re-seat returns other pilots to the cockpit.
+                    if let Some(restore_mode) = self.mp_spectator_camera_restore_mode.take() {
+                        self.camera_system.select_mode(restore_mode);
+                    } else if matches!(
                         self.camera_system.mode(),
                         camera::MODE_SPIN | camera::MODE_DROP | camera::MODE_FLYBY
                     ) {
@@ -2441,6 +2573,7 @@ impl FrameSource for MissionSession {
         self.handle_direct_voice_events(&direct_voice_events);
         self.update_object_sound_loops(&audio_view);
         self.update_lock_warning_audio(&audio_view);
+        self.update_torque_warning_audio(&audio_view);
         cg_shell::frame_diag::record_stage(
             cg_shell::frame_diag::STAGE_AUDIO_UPDATE,
             audio_update_start.elapsed(),
@@ -2823,6 +2956,7 @@ impl FrameSource for MissionSession {
                     fog_row,
                     mission_view.tick,
                     mission_view.wind.strength,
+                    true,
                 );
             }
         }
@@ -3723,12 +3857,23 @@ impl FrameSource for MissionSession {
                     dynamics.gun_elevation,
                     dynamics.gun_azimuth,
                 ),
-                cg_core::WeaponSlot::Rockets => hud::rockets_in_envelope(
-                    i32::from(self.hud_colors.primary),
-                    dynamics.rocket_pitch_offset,
-                    dynamics.desired_rocket_pitch_offset,
-                    dynamics.desired_gun_azimuth,
-                ),
+                cg_core::WeaponSlot::Rockets => {
+                    // Stock rockets have no horizontal fire-control lane, so
+                    // the oracle envelope borrows the cannon azimuth solution.
+                    // Enhanced rockets do have one; evaluate the envelope
+                    // against the same launch direction the I-beam projects.
+                    let horizontal_solution = if self.mission_config.enhanced_rockets {
+                        dynamics.desired_rocket_yaw_offset
+                    } else {
+                        dynamics.desired_gun_azimuth
+                    };
+                    hud::rockets_in_envelope(
+                        i32::from(self.hud_colors.primary),
+                        dynamics.rocket_pitch_offset,
+                        dynamics.desired_rocket_pitch_offset,
+                        horizontal_solution,
+                    )
+                }
                 cg_core::WeaponSlot::Stingers => hud::stingers_in_envelope(
                     dynamics.desired_gun_elevation,
                     dynamics.desired_gun_azimuth,
@@ -4448,6 +4593,23 @@ impl FrameSource for MissionSession {
                 self.fps_window_start = std::time::Instant::now();
             }
             let text = format!("{} FPS", self.fps_value);
+            // Per-stage CPU frame-time breakdown beneath the FPS readout,
+            // averaged over the same style of one-second window. `GPU` is the
+            // hardware world encode hook and is a CPU-side subset of `PRE`;
+            // `TOT` is the whole presented frame. The lines only appear once
+            // the first measurement window completes.
+            let timing_lines: Vec<String> = self
+                .frame_timing
+                .averaged_us
+                .map(|average| {
+                    let ms = |micros: u64| micros as f64 / 1000.0;
+                    vec![
+                        format!("ADV {:.1} REN {:.1}", ms(average[0]), ms(average[1])),
+                        format!("GPU {:.1} UPL {:.1}", ms(average[2]), ms(average[3])),
+                        format!("PRE {:.1} TOT {:.1}", ms(average[4]), ms(average[5])),
+                    ]
+                })
+                .unwrap_or_default();
             if let Some(font) = self.hud_fonts.for_width(self.frame.width) {
                 let measured = measure_text(font, 0, 0, &text).max_x;
                 let layout_width = if measured == 0 {
@@ -4465,6 +4627,22 @@ impl FrameSource for MissionSession {
                     &text,
                     self.hud_color,
                 );
+                for (line_index, line) in timing_lines.iter().enumerate() {
+                    let measured = measure_text(font, 0, 0, line).max_x;
+                    let layout_width = if measured == 0 {
+                        0
+                    } else {
+                        measured - i32::from(font.horizontal_spacing)
+                    };
+                    let _ = draw_fnt_text(
+                        &mut self.frame,
+                        font,
+                        frame_width - hud_scale - layout_width,
+                        text_y + font.line_advance() * (line_index as i32 + 1),
+                        line,
+                        self.hud_color,
+                    );
+                }
             } else {
                 let fallback_scale = (hud_scale / 2).max(1);
                 let text_width = text.chars().count() as i32 * 4 * fallback_scale;
@@ -4527,6 +4705,10 @@ impl FrameSource for MissionSession {
 
     fn take_presentation_time_pause(&mut self) -> bool {
         std::mem::take(&mut self.presentation_time_pause_pending)
+    }
+
+    fn note_frame_timing(&mut self, timing: cg_shell::PresentedFrameTiming) {
+        self.frame_timing.record(timing);
     }
 
     fn set_gpu_display_capabilities(&mut self, capabilities: cg_shell::GpuDisplayCapabilities) {
@@ -4808,7 +4990,7 @@ impl FrameSource for DirectMissionHost<'_> {
         } else {
             self.session.advance_pointer(input, mouse)
         };
-        let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty) =
+        let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty, enhanced_hellfires_dirty) =
             self.session.take_config_persistence_flags();
         if control_dirty {
             let tuning = self.session.flight_tuning_snapshot();
@@ -4858,6 +5040,13 @@ impl FrameSource for DirectMissionHost<'_> {
                 self.session.object_distance_level,
             ) {
                 eprintln!("warning: could not write comanche.cfg render distances: {error}");
+            }
+        }
+        if enhanced_hellfires_dirty {
+            if let Err(error) = crate::config_store::persist_enhanced_hellfires(
+                self.session.enhanced_hellfires_trigger,
+            ) {
+                eprintln!("warning: could not write comanche.cfg enhanced hellfires: {error}");
             }
         }
         match self.session.take_host_request() {
@@ -4944,6 +5133,10 @@ impl FrameSource for DirectMissionHost<'_> {
 
     fn take_presentation_time_pause(&mut self) -> bool {
         self.session.take_presentation_time_pause()
+    }
+
+    fn note_frame_timing(&mut self, timing: cg_shell::PresentedFrameTiming) {
+        self.session.note_frame_timing(timing);
     }
 
     fn palette(&self) -> Option<&[[u8; 3]; 256]> {
@@ -6048,6 +6241,68 @@ fn netplay_log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_timing_accum_averages_and_resets_one_second_windows() {
+        let mut accum = FrameTimingAccum::default();
+        let start = std::time::Instant::now();
+        let timing = |micros: u64| cg_shell::PresentedFrameTiming {
+            advance: std::time::Duration::from_micros(micros),
+            render: std::time::Duration::from_micros(micros * 2),
+            gpu_world: std::time::Duration::from_micros(micros * 3),
+            convert_upload: std::time::Duration::from_micros(micros * 4),
+            present: std::time::Duration::from_micros(micros * 5),
+            total: std::time::Duration::from_micros(micros * 6),
+        };
+        // Frames inside the first second only accumulate; no snapshot exists yet.
+        accum.record_at(timing(100), start);
+        accum.record_at(timing(300), start + std::time::Duration::from_millis(500));
+        assert_eq!(accum.averaged_us, None);
+        // Crossing the one-second boundary completes the window with the mean
+        // of every accumulated frame, including the boundary frame itself.
+        accum.record_at(timing(200), start + std::time::Duration::from_millis(1100));
+        assert_eq!(
+            accum.averaged_us,
+            Some([200, 400, 600, 800, 1000, 1200]),
+            "stage means over three frames of 100/300/200 micros"
+        );
+        // The next window starts empty and does not inherit the previous frames.
+        accum.record_at(timing(50), start + std::time::Duration::from_millis(1200));
+        assert_eq!(
+            accum.averaged_us,
+            Some([200, 400, 600, 800, 1000, 1200]),
+            "the completed snapshot stays on screen until the next window completes"
+        );
+        accum.record_at(timing(150), start + std::time::Duration::from_millis(2300));
+        assert_eq!(accum.averaged_us, Some([100, 200, 300, 400, 500, 600]));
+    }
+
+    #[test]
+    fn spectator_teammate_camera_waits_for_terminal_crash_spin() {
+        let low_wreck = camera::DEATH_CINEMATIC_SPIN_AGL - 1;
+        assert!(!spectator_teammate_camera_active(
+            true, true, false, low_wreck, camera::DEATH_CINEMATIC_SPIN_MIN_TICKS,
+        ));
+        assert!(spectator_teammate_camera_active(
+            true, true, false, low_wreck, camera::DEATH_CINEMATIC_SPIN_MIN_TICKS + 1,
+        ));
+        assert!(!spectator_teammate_camera_active(
+            true,
+            true,
+            false,
+            camera::DEATH_CINEMATIC_SPIN_AGL,
+            camera::DEATH_CINEMATIC_SPIN_MIN_TICKS + 1,
+        ));
+        assert!(!spectator_teammate_camera_active(
+            true, false, false, low_wreck, camera::DEATH_CINEMATIC_SPIN_MIN_TICKS + 1,
+        ));
+        assert!(!spectator_teammate_camera_active(
+            true, true, true, low_wreck, camera::DEATH_CINEMATIC_SPIN_MIN_TICKS + 1,
+        ));
+        assert!(!spectator_teammate_camera_active(
+            false, true, false, low_wreck, camera::DEATH_CINEMATIC_SPIN_MIN_TICKS + 1,
+        ));
+    }
 
     #[test]
     fn cheat_phrase_table_is_fixed_exact_match_set() {

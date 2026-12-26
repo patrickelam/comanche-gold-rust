@@ -417,15 +417,27 @@ impl MissionSession {
                         self.mark_gpu_overlay_rect_opaque(rect);
                     }
                     (mfd::SensorTadsSelection::DamageStatus, _) => {
-                        mfd::draw_damage_page(
-                            &mut self.frame,
-                            rect,
-                            health,
-                            mission_view.efams,
-                            self.mfd_healthy,
-                            self.mfd_damaged,
-                            self.mfd_destroyed,
-                        );
+                        if let Some(diagram) = self.player_damage_diagram.as_ref() {
+                            mfd::draw_aircraft_damage_page(
+                                &mut self.frame,
+                                rect,
+                                health,
+                                diagram,
+                                self.mfd_healthy,
+                                self.mfd_damaged,
+                                self.mfd_destroyed,
+                            );
+                        } else {
+                            mfd::draw_damage_page(
+                                &mut self.frame,
+                                rect,
+                                health,
+                                mission_view.efams,
+                                self.mfd_healthy,
+                                self.mfd_damaged,
+                                self.mfd_destroyed,
+                            );
+                        }
                         self.mark_gpu_overlay_rect_opaque(rect);
                     }
                     _ => {

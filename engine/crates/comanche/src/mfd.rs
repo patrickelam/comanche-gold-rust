@@ -81,6 +81,38 @@ pub struct DamageHealth {
     pub gear: i32,
 }
 
+/// Generated non-Comanche systems diagram in the same 640-unit design space
+/// as the oracle Comanche vector scripts. Zone numbers are one-based in the
+/// `DamageHealth` field order: hull, engine, rotor, avionics, armament,
+/// stability, gear. Points are grouped so small-panel downscaling keeps a
+/// deterministic subsystem overdraw order.
+#[derive(Clone, Debug)]
+pub struct AircraftDamageDiagram {
+    pub width: i32,
+    pub height: i32,
+    pub zone_points: [Vec<(i32, i32)>; 7],
+}
+
+impl AircraftDamageDiagram {
+    pub fn new(width: i32, height: i32) -> Self {
+        Self {
+            width,
+            height,
+            zone_points: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    pub fn add_point(&mut self, zone: u8, x: i32, y: i32) {
+        if (1..=7).contains(&zone) && x >= 0 && x < self.width && y >= 0 && y < self.height {
+            self.zone_points[usize::from(zone - 1)].push((x, y));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.zone_points.iter().all(Vec::is_empty)
+    }
+}
+
 /// Byte-decoded page-1 decision chain. A valid target link selects TADS;
 /// otherwise the rotor/cockpit-state countdown selects its fixed-green
 /// instrument variant, the severe-subsystem scan selects the color-coded
@@ -1992,6 +2024,24 @@ fn damage_script_color(
     }
 }
 
+fn generated_damage_zone_color(
+    zone: usize,
+    health: DamageHealth,
+    healthy: u8,
+    damaged: u8,
+    destroyed: u8,
+) -> u8 {
+    match zone {
+        0 => subsystem_color(health.hull, false, healthy, damaged, destroyed),
+        1 => subsystem_color(health.engine, false, healthy, damaged, destroyed),
+        2 => subsystem_color(health.rotor, false, healthy, damaged, destroyed),
+        3 => subsystem_color(health.avionics, false, healthy, damaged, destroyed),
+        4 => subsystem_color(health.armament, false, healthy, damaged, destroyed),
+        5 => subsystem_color(health.stability, true, healthy, damaged, destroyed),
+        _ => subsystem_color(health.gear, false, healthy, damaged, destroyed),
+    }
+}
+
 #[inline]
 fn round16_product(value: i32, scale_q16: i64) -> i32 {
     (((value as i64 * scale_q16) + (1 << 15)) >> 16) as i32
@@ -2181,6 +2231,54 @@ pub fn draw_damage_page(
             script,
             color,
         );
+    }
+}
+
+/// Draw a generated non-Comanche systems diagram through the same viewport
+/// inset, design-space scaling, clip rectangle, and raw health thresholds as
+/// the oracle Comanche page. The oracle vector scripts remain authoritative
+/// for PLAYER.AI; this path exists only for host-added alternate airframes.
+pub fn draw_aircraft_damage_page(
+    frame: &mut Frame,
+    rect: Rect,
+    health: DamageHealth,
+    diagram: &AircraftDamageDiagram,
+    healthy: u8,
+    damaged: u8,
+    destroyed: u8,
+) {
+    if rect.w <= 0 || rect.h <= 0 || diagram.width <= 0 || diagram.height <= 0 {
+        return;
+    }
+    fill(frame, rect, 0);
+    let origin_x = rect.x + ((rect.w >> 3) >> 1);
+    let width = rect.w - (rect.w >> 3);
+    let origin_y = rect.y + (rect.h >> 4);
+    if width <= 0 {
+        return;
+    }
+    // Generated geometry normally uses the oracle's 640-unit design width;
+    // keeping the width data-driven also makes small synthetic diagrams
+    // testable without changing the oracle transform shape.
+    let xscale = ((width as i64) << 16) / i64::from(diagram.width);
+    let vertical_aspect = i64::from(cg_render::camera::aspect_y(
+        frame.width as i64,
+        frame.height as i64,
+    ));
+    let yscale = ((xscale * vertical_aspect) + (1 << 15)) >> 16;
+    let x_repeat = (((xscale + 0xffff) >> 16).max(1)) as i32;
+    let y_repeat = (((yscale + 0xffff) >> 16).max(1)) as i32;
+    for (zone_index, points) in diagram.zone_points.iter().enumerate() {
+        let color = generated_damage_zone_color(zone_index, health, healthy, damaged, destroyed);
+        for &(design_x, design_y) in points {
+            let screen_x = origin_x + round16_product(design_x, xscale);
+            let screen_y = origin_y + round16_product(design_y, yscale);
+            for dy in 0..y_repeat {
+                for dx in 0..x_repeat {
+                    damage_plot(frame, rect, screen_x + dx, screen_y + dy, color);
+                }
+            }
+        }
     }
 }
 
@@ -2487,6 +2585,59 @@ mod tests {
             frame.pixels[356 * 640 + 207],
             11,
             "EFAMS script uses hull color when present"
+        );
+    }
+
+    #[test]
+    fn generated_damage_page_colors_points_by_their_own_subsystem() {
+        let mut diagram = AircraftDamageDiagram::new(640, 480);
+        diagram.add_point(2, 320, 100);
+        diagram.add_point(6, 320, 300);
+        let mut health = damage_health(20);
+        health.engine = 0;
+        health.stability = 10;
+        let mut frame = stock_damage_frame();
+        draw_aircraft_damage_page(
+            &mut frame,
+            stock_damage_rect(),
+            health,
+            &diagram,
+            11,
+            22,
+            33,
+        );
+        assert_eq!(
+            frame.pixels.iter().filter(|&&pixel| pixel == 33).count(),
+            1,
+            "the engine-owned point uses the destroyed pen"
+        );
+        assert_eq!(
+            frame.pixels.iter().filter(|&&pixel| pixel == 11).count(),
+            1,
+            "the stability-owned point remains healthy"
+        );
+
+        health.engine = 10;
+        health.stability = 4;
+        let mut frame = stock_damage_frame();
+        draw_aircraft_damage_page(
+            &mut frame,
+            stock_damage_rect(),
+            health,
+            &diagram,
+            11,
+            22,
+            33,
+        );
+        assert_eq!(
+            frame.pixels.iter().filter(|&&pixel| pixel == 33).count(),
+            1,
+            "the stability-owned point uses its oracle destroyed threshold"
+        );
+        assert_eq!(
+            frame.pixels.iter().filter(|&&pixel| pixel == 11).count(),
+            1,
+            "the engine-owned point remains healthy"
         );
     }
 

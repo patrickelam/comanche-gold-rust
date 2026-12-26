@@ -185,6 +185,13 @@ impl CollisionProfile {
         self.lower_extent + (self.upper_extent - self.lower_extent) * 3 / 4
     }
 
+    /// In-flight tracking aim point for enhanced rockets: 55% of the way
+    /// from `lower_extent` to `upper_extent`. Launch keeps the higher 75%
+    /// clearance cue, while tracking settles nearer centre mass.
+    pub fn vertical_aim_tracking(self) -> i64 {
+        self.lower_extent + (self.upper_extent - self.lower_extent) * 55 / 100
+    }
+
     /// Compatibility profile for test objects and dynamic spawns that do not
     /// have a mission type record. Mission-spawned objects must use their
     /// first-part 3DO header instead of this behavior-shaped approximation.
@@ -905,13 +912,15 @@ pub struct Sim {
     /// Host gameplay enhancement installed once at mission setup
     /// (`[enhancements] enhanced_rockets` in the host config file, or the
     /// lobby START modifiers in multiplayer). When true the player rocket
-    /// fire-control solution raises its aim point to the target's 75%
-    /// height, gains a bounded horizontal launch-offset channel, both
-    /// rocket aim servos slew faster, rockets launch on the nose attitude
-    /// plus a small loft bias, and player-fired rockets track the exact
-    /// object locked at launch; when false every rocket code path is
-    /// bit-identical to stock. Not part of the sim digest - it is
-    /// setup configuration every peer resolves identically before tick 0.
+    /// fire-control solution raises its launch aim point to the target's
+    /// 75% height, gains bounded ±5° pitch/yaw launch-offset channels,
+    /// refreshes that solution every four ticks, slews both rocket aim
+    /// servos faster, and launches on the fire-control offsets. Player-fired
+    /// rockets then track the exact object locked at launch against a 55%
+    /// height point with a cheap constant-velocity lead; when false every
+    /// rocket code path is bit-identical to stock. Not part of the sim
+    /// digest - it is setup configuration every peer resolves identically
+    /// before tick 0.
     pub enhanced_rockets: bool,
     /// Host gameplay enhancement installed once at mission setup
     /// (`[enhancements] enhanced_cannon` in the host config file, or the
@@ -924,6 +933,15 @@ pub struct Sim {
     /// path is bit-identical to stock. Not part of the sim digest - it is
     /// setup configuration every peer resolves identically before tick 0.
     pub enhanced_cannon: bool,
+    /// Host gameplay enhancement installed once at mission setup
+    /// (`[enhancements] enhanced_hellfires` in the host config file, or the
+    /// lobby START modifiers in multiplayer). When true construction and
+    /// per-player loadout installation replace the selected Hellfire count
+    /// with the same count in the retail GPS-Hellfire/Sidewinder pool. No
+    /// fixed ten-round cheat grant is created. Not part of the sim digest -
+    /// it is setup configuration every peer resolves identically before
+    /// tick 0.
+    pub enhanced_hellfires: bool,
     /// Optional per-group gameplay tuning (health / targeting distance /
     /// finite ammo / weapon-category toggles) installed once before tick 0
     /// from the host `[tuning]` config section or the lobby START
@@ -1235,6 +1253,7 @@ impl Sim {
             mission_efams: false,
             enhanced_rockets: false,
             enhanced_cannon: false,
+            enhanced_hellfires: false,
             tuning: GameplayTuning::stock(),
             player_theater: Theater::Green,
             missile_states: std::collections::HashMap::new(),
@@ -3111,7 +3130,17 @@ impl Sim {
                             .and_then(|target| {
                                 self.objects.get_index(target.index).and_then(|target_object| {
                                     (target_object.generation == target.generation && target_object.has_scan_identity()).then(|| {
-                                        (target.index, target_object.x, target_object.z, target_object.alt, target_object.behavior, target_object.flags)
+                                        (
+                                            target.index,
+                                            target_object.x,
+                                            target_object.z,
+                                            target_object.alt,
+                                            target_object.behavior,
+                                            target_object.flags,
+                                            target_object.vx,
+                                            target_object.vz,
+                                            target_object.vy,
+                                        )
                                     })
                                 })
                             })

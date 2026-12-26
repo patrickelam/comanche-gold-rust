@@ -1,18 +1,9 @@
 use super::*;
 
-/// Apache profile mirroring the helicopters.cfg section: Comanche flight
-/// values, Comanche-only equipment removed, APACHE.AI visual model.
+/// The baked Apache roster profile: Comanche-only equipment removed,
+/// APACHE.AI visual model, sixteen hardpoints.
 fn apache_profile() -> cg_core::VehicleProfile {
-    cg_core::VehicleProfile {
-        model_asset: "APACHE.AI",
-        retractable_gear: false,
-        internal_bay: false,
-        efams_capable: false,
-        base_hardpoints: 16,
-        efams_hardpoints: 0,
-        hardpoint_count: 4,
-        ..cg_core::VehicleProfile::COMANCHE
-    }
+    cg_aircraft::resolve_profile("apache").expect("apache is a roster airframe")
 }
 
 #[test]
@@ -43,6 +34,14 @@ fn apache_profile_spawns_assembly_ownship_and_flies() {
             panic!("apache must not load through the COMA layout")
         }
     }
+    let diagram = session
+        .player_damage_diagram
+        .as_ref()
+        .expect("apache generated damage diagram");
+    assert!(
+        diagram.zone_points.iter().all(|points| !points.is_empty()),
+        "apache diagram carries geometry for all seven damage subsystems"
+    );
     // The sim-side spawn registered the player type from APACHE.AI's own
     // collision model rather than falling back to the 0xb3 flag mask.
     let player_id = session.sim.player.expect("player spawned");
@@ -72,7 +71,7 @@ fn apache_profile_spawns_assembly_ownship_and_flies() {
 
 #[test]
 fn attack_roster_profiles_spawn_assembly_ownships_and_fly() {
-    // Every helicopters.cfg airframe end to end: the .AI record parses,
+    // Every baked-roster airframe end to end: the .AI record parses,
     // the parts load through the generic assembly path, the player
     // registers good-team, and thirty ticks of spool-up physics run
     // without departure. The Werewolf row pins the coaxial `wolf` plot
@@ -80,7 +79,6 @@ fn attack_roster_profiles_spawn_assembly_ownships_and_fly() {
     let Some(mut vfs) = regression_asset_vfs() else {
         return;
     };
-    let config = cg_core::Config::parse(include_str!("../../../../helicopters.cfg"));
     let roster: &[(&str, &str)] = &[
         ("havoc", "helo"),
         ("hind", "helo"),
@@ -93,7 +91,8 @@ fn attack_roster_profiles_spawn_assembly_ownships_and_fly() {
         ("mi8", "helo"),
     ];
     for &(section, expected_verb) in roster {
-        let profile = cg_core::VehicleProfile::COMANCHE.apply_config(&config, section);
+        let profile = cg_aircraft::resolve_profile(section)
+            .unwrap_or_else(|| panic!("{section} is a roster airframe"));
         let (mut session, _palette) =
             crate::mission_setup::build_mission_session_sized_with_loadout(
                 &mut vfs,
@@ -119,6 +118,10 @@ fn attack_roster_profiles_spawn_assembly_ownships_and_fly() {
                 panic!("{section} must not load through the COMA layout")
             }
         }
+        assert!(
+            session.player_damage_diagram.is_some(),
+            "{section} generated a non-Comanche damage diagram"
+        );
         let player_id = session
             .sim
             .player
@@ -163,9 +166,9 @@ fn comanche_variant_profiles_keep_the_coma_layout() {
     let Some(mut vfs) = regression_asset_vfs() else {
         return;
     };
-    let config = cg_core::Config::parse(include_str!("../../../../helicopters.cfg"));
     for section in ["buff", "xtrm"] {
-        let profile = cg_core::VehicleProfile::COMANCHE.apply_config(&config, section);
+        let profile = cg_aircraft::resolve_profile(section)
+            .unwrap_or_else(|| panic!("{section} is a roster airframe"));
         let (session, _palette) = crate::mission_setup::build_mission_session_sized_with_loadout(
             &mut vfs,
             "C1M1",
@@ -184,6 +187,10 @@ fn comanche_variant_profiles_keep_the_coma_layout() {
                 crate::mission_objects::PlayerModelKind::Coma(_)
             ),
             "{section} keeps the COMA layout"
+        );
+        assert!(
+            session.player_damage_diagram.is_none(),
+            "{section} keeps the oracle Comanche damage vector art"
         );
     }
 }
@@ -211,6 +218,10 @@ fn comanche_spawn_unchanged_next_to_apache() {
             crate::mission_objects::PlayerModelKind::Coma(_)
         ),
         "the oracle airframe keeps the COMA layout"
+    );
+    assert!(
+        session.player_damage_diagram.is_none(),
+        "the oracle airframe keeps the byte-decoded damage vector art"
     );
 }
 

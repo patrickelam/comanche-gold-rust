@@ -254,9 +254,54 @@ impl Sim {
             lane.weapons.apply_store_caps(&caps);
             lane.weapon_capacity.apply_store_caps(&caps);
         }
-        lane.selected_weapon = lane.weapon_capacity.oracle_initial_selection();
+        if self.enhanced_hellfires {
+            // START resolves one replacement rule for every human lane:
+            // the pilot's selected Hellfire count becomes their GPS
+            // Hellfire count instead of an automatic fixed cheat grant.
+            crate::weapons::move_hellfires_to_gps_hellfires(
+                &mut lane.weapon_capacity,
+                &mut lane.weapons,
+            );
+        }
+        lane.selected_weapon = if self.enhanced_hellfires {
+            lane.weapon_capacity
+                .gps_hellfire_replacement_initial_selection(lane.vehicle.disabled_weapons)
+        } else {
+            lane.weapon_capacity
+                .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons)
+        };
         if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
             *spawn_lane = self.player_slots[slot].clone();
+        }
+        if slot == self.local_player_slot as usize {
+            let lane = self.player_slots[slot].clone();
+            self.install_player_lane(&lane);
+        }
+        true
+    }
+
+    /// Replace one multiplayer pilot's construction-time cannon load. This
+    /// is the lane-local half of an airframe-authored default cannon count:
+    /// mission construction computes the scaled/capped value, while this
+    /// primitive installs it in the live lane and the respawn snapshot so
+    /// every peer reproduces the same post-death loadout.
+    pub fn set_player_slot_cannon_rounds(&mut self, slot: usize, rounds: i64) -> bool {
+        let Some(lane) = self.player_slots.get_mut(slot) else {
+            return false;
+        };
+        lane.weapon_capacity.cannon = rounds;
+        lane.weapons.cannon = rounds;
+        lane.selected_weapon = if self.enhanced_hellfires {
+            lane.weapon_capacity
+                .gps_hellfire_replacement_initial_selection(lane.vehicle.disabled_weapons)
+        } else {
+            lane.weapon_capacity
+                .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons)
+        };
+        if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
+            spawn_lane.weapon_capacity.cannon = rounds;
+            spawn_lane.weapons.cannon = rounds;
+            spawn_lane.selected_weapon = lane.selected_weapon;
         }
         if slot == self.local_player_slot as usize {
             let lane = self.player_slots[slot].clone();

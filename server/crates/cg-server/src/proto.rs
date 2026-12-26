@@ -13,6 +13,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const CAPABILITY_ENHANCED_ROCKETS: &str = "enhanced_rockets";
 /// Clients parse and apply the START-locked advanced-cannon fire-control flag.
 pub const CAPABILITY_ENHANCED_CANNON: &str = "enhanced_cannon";
+/// Clients parse and apply the START-locked GPS-Hellfire loadout replacement.
+pub const CAPABILITY_ENHANCED_HELLFIRES: &str = "enhanced_hellfires";
 /// Clients parse and apply the START-locked gameplay tuning profile.
 pub const CAPABILITY_GAMEPLAY_TUNING: &str = "gameplay_tuning";
 /// Clients implement the mandatory mission-bundle transfer/ack handshake.
@@ -165,6 +167,8 @@ pub struct JoinAccept {
     #[serde(default)]
     pub enhanced_cannon: bool,
     #[serde(default)]
+    pub enhanced_hellfires: bool,
+    #[serde(default)]
     pub allow_enhanced_render_distance: bool,
     /// Lobby permission: players may select non-Comanche aircraft. When
     /// false, selections are rejected and every player flies the Comanche.
@@ -208,9 +212,9 @@ pub struct PlayerRename {
 }
 
 /// Waiting-lobby aircraft selection for the sending player's roster slot.
-/// The id names a section of the embedded shared roster
-/// (`cg_core::helicopter_roster`); unknown ids are rejected, and the
-/// selection is ignored entirely when the lobby forbids aircraft selection.
+/// The id names an airframe of the baked shared roster (`cg-aircraft`);
+/// unknown ids are rejected, and the selection is ignored entirely when
+/// the lobby forbids aircraft selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AircraftSelection {
     pub aircraft: String,
@@ -250,11 +254,16 @@ pub struct LobbySnapshot {
     #[serde(default)]
     pub enhanced_cannon: bool,
     #[serde(default)]
+    pub enhanced_hellfires: bool,
+    #[serde(default)]
     pub allow_enhanced_render_distance: bool,
     #[serde(default)]
     pub allow_aircraft_selection: bool,
     #[serde(default)]
     pub gameplay_tuning: Option<serde_json::Value>,
+    /// Respawn/death ruleset currently selected for the next START.
+    #[serde(default = "manual_respawn")]
+    pub death_policy: String,
     /// Always `"modern"`.
     #[serde(default)]
     pub sync_mode: String,
@@ -307,8 +316,24 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, frame: &Frame) -> 
 }
 
 /// What happens when a player helicopter is destroyed.
-pub const DEATH_POLICIES: &[&str] =
-    &["manual_respawn", "oracle_respawn", "spectate_until_wipe", "hardcore_wipe"];
+pub const DEATH_POLICIES: &[&str] = &["manual_respawn", "spectate_until_wipe", "hardcore_wipe"];
+
+/// Legacy creation/default value for the removed automatic-respawn policy.
+/// Persisted server defaults migrate to `manual_respawn`; new lobby writes
+/// reject it rather than silently selecting a different ruleset.
+pub const LEGACY_ORACLE_DEATH_POLICY: &str = "oracle_respawn";
+
+/// Validate a death-policy value accepted for new lobby creation or edits.
+pub fn validate_death_policy(policy: &str) -> Result<(), String> {
+    if DEATH_POLICIES.contains(&policy) {
+        Ok(())
+    } else {
+        Err(format!(
+            "death_policy must be one of: {}",
+            DEATH_POLICIES.join(", ")
+        ))
+    }
+}
 
 /// Deterministic game modifiers locked into the lobby start packet.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,13 +1,71 @@
-//! Eurocopter Tiger cockpit profile.
+//! Eurocopter Tiger.
 //!
-//! Original composition from cockpit reference photography: a wide curved
-//! black instrument panel under a continuous glareshield lip, twin dominant
-//! MFDs with dense button columns, keypad consoles sweeping down the sides,
-//! and a faceted angular windshield frame. Green-on-black avionics accents
-//! with yellow edging, typical of the Tiger's NVG-compatible lighting.
+//! Flight/armament: the modern lightweight. Best power-to-weight after the
+//! Cobra, genuinely agile, but the lowest service ceiling of the western
+//! types and a light stores fit (8 ATGMs). Trigun-era Tigers carry the
+//! Osiris mast-mounted sight: a genuinely modern sensor fit, second only
+//! to the Apache's Longbow in the roster. The Tiger's ATGM fit is real
+//! (HOT/Trigat class); hellfire access stands. The GIAT 30 is a 30mm-class
+//! gun: heavier report.
+//!
+//! Cockpit composition from reference photography: a wide curved black
+//! instrument panel under a continuous glareshield lip, twin dominant MFDs
+//! with dense button columns, keypad consoles sweeping down the sides, and
+//! a faceted angular windshield frame. Green-on-black avionics accents with
+//! yellow edging, typical of the Tiger's NVG-compatible lighting.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "tiger";
+pub const DISPLAY_NAME: &str = "Eurocopter Tiger";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "TIGER.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 12,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(18),
+        // tigh_bod.3do: chin-turret attachment 7, pylon pair 5/6, outers estimated.
+        gun_mount_attachment: [-4696, -866770, -658124],
+        ordnance_attachments: [
+            [-366934, -195982, -471927],
+            [379872, -195982, -471927],
+            [-587094, -195982, -471927],
+            [607795, -195982, -471927],
+        ],
+        // tigh_bod header lower extent: 12.3 ft.
+        gear_underside: gear_underside_for_depth(1073422),
+        gravity_bias: -1397,
+        lift_scale: scale(1.6),
+        cyclic_gain: 117965,
+        pedal_gain: 3942,
+        flapback_onset: 228421,
+        flapback_strong_onset: 246386,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(1.05),
+        ceiling_altitude: 86738207,
+        detection_scale: scale(0.88),
+        sensor_range_scale: scale(1.32),
+        gun_azimuth_min: -deg(90.0),
+        gun_azimuth_max: deg(90.0),
+        gun_elevation_min: -deg(25.0),
+        gun_elevation_max: deg(28.0),
+        cannon_payload: 4,
+        cannon_sound: "GUN.WAV",
+        store_caps: caps(450, 44, 8),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const TIGER_THEME: CockpitTheme = CockpitTheme {
     black: [4, 5, 6],
@@ -23,7 +81,7 @@ const TIGER_THEME: CockpitTheme = CockpitTheme {
     white: [222, 222, 206],
 };
 
-pub(crate) const TIGER_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 340,
@@ -33,56 +91,6 @@ pub(crate) const TIGER_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -257,7 +265,7 @@ fn push_center_console(elements: &mut Vec<CockpitElement>) {
     ]);
 }
 
-pub(crate) fn tiger_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(192);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -266,10 +274,10 @@ pub(crate) fn tiger_plan() -> CockpitPlan {
     push_center_console(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: TIGER_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: TIGER_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -277,3 +285,16 @@ pub(crate) fn tiger_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

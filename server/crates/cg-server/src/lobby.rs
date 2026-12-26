@@ -13,7 +13,7 @@ use crate::game_epoch::{
 use cg_core::sim::GameplayTuning;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -74,6 +74,37 @@ fn validate_lobby_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Lobby mode implied by a mission header's retail `mission_type` byte.
+pub fn lobby_mode_for_mission_type(mission_type: i32) -> &'static str {
+    if mission_type == 1 { "melee" } else { "coop" }
+}
+
+fn validate_lobby_mode(mode: &str) -> Result<(), String> {
+    match mode {
+        "coop" | "melee" => Ok(()),
+        _ => Err("mode must be \"coop\" or \"melee\"".into()),
+    }
+}
+
+/// Validate that a requested lobby mode agrees with the selected mission's
+/// header type. The mission byte remains the gameplay authority, as in the
+/// oracle; the lobby mode is therefore a constrained selector rather than
+/// an override that converts missions.
+pub fn validate_mode_mission_compatibility(
+    mode: &str,
+    mission_type: i32,
+    mission_ref: &str,
+) -> Result<(), String> {
+    validate_lobby_mode(mode)?;
+    let required = lobby_mode_for_mission_type(mission_type);
+    if mode != required {
+        return Err(format!(
+            "mission {mission_ref} requires mode {required:?} (got {mode:?})"
+        ));
+    }
+    Ok(())
+}
+
 /// Player display-name validation for waiting-lobby renames. The client
 /// line editor accepts at most 63 ASCII bytes; using the same bound here
 /// keeps every committable client edit valid while rejecting control bytes
@@ -97,6 +128,8 @@ pub struct NewLobby {
     pub name: String,
     /// `coop` | `melee`.
     pub mode: String,
+    /// Mission-header type of the servable bundle (`0` co-op, `1` melee).
+    pub mission_type: i32,
     pub min_players: u8,
     pub max_players: u8,
     pub join_password: Option<String>,
@@ -114,6 +147,11 @@ pub struct NewLobby {
     /// START as `modifiers.custom_flags["enhanced_cannon"]` under the same
     /// capability and deterministic-resolution rules as `enhanced_rockets`.
     pub enhanced_cannon: bool,
+    /// Server-authoritative GPS-Hellfire loadout replacement, fixed into
+    /// START as `modifiers.custom_flags["enhanced_hellfires"]` under the same
+    /// capability and deterministic-resolution rules as the other gameplay
+    /// enhancements.
+    pub enhanced_hellfires: bool,
     /// Visual permission: a client may enable its local
     /// `enhanced_render_distance` preset only while this is set. Carried
     /// to peers as a START/JoinAccept/snapshot flag; it never enters the
@@ -177,10 +215,15 @@ struct Player {
 #[derive(Default)]
 pub struct AdminLobbyUpdate {
     pub name: Option<String>,
-    pub mission: Option<(String, Vec<u8>)>,
+    pub mode: Option<String>,
+    /// `(mission_ref, servable bundle bytes, mission-header type)`.
+    pub mission: Option<(String, Vec<u8>, i32)>,
     pub gameplay_tuning: Option<GameplayTuning>,
+    /// Respawn/death ruleset edit while `waiting`; locked into START.
+    pub death_policy: Option<String>,
     pub enhanced_rockets: Option<bool>,
     pub enhanced_cannon: Option<bool>,
+    pub enhanced_hellfires: Option<bool>,
     pub allow_enhanced_render_distance: Option<bool>,
     pub allow_aircraft_selection: Option<bool>,
 }
@@ -191,7 +234,13 @@ pub struct Lobby {
     /// connected clients and the website receive rename pushes without
     /// dropping the lobby or its sockets.
     name: Mutex<String>,
-    pub mode: String,
+    /// Administrator-editable while waiting. Kept consistent with the
+    /// mission header type by the API layer.
+    mode: Mutex<String>,
+    /// Header type of the mission bundle currently locked into this lobby.
+    /// Custom mission documents can be edited after creation; this value
+    /// tracks the frozen servable bundle until a mission swap or restart.
+    mission_type: AtomicI32,
     pub min_players: u8,
     pub max_players: u8,
     /// Salted join-password hash: `sha256(salt || password)`.
@@ -206,12 +255,18 @@ pub struct Lobby {
     /// after lobby creation.
     mission_bytes: Mutex<Vec<u8>>,
     mission_sha256: Mutex<String>,
-    pub modifiers: Modifiers,
+    /// Creation-time modifier fields other than the death policy. The death
+    /// policy is mutable while waiting, so its authoritative value lives in
+    /// the atomic index below; use `modifiers()` for the effective wire set.
+    modifiers: Modifiers,
+    /// Index into `proto::DEATH_POLICIES`; mutable only while `waiting`.
+    death_policy: AtomicU8,
     /// Gameplay/visual enhancement settings (see `NewLobby`). Both are
     /// mutable only while the lobby is `waiting` — `update_enhancements`
     /// rejects once an epoch has started because START fixes them.
     enhanced_rockets: AtomicBool,
     enhanced_cannon: AtomicBool,
+    enhanced_hellfires: AtomicBool,
     allow_enhanced_render_distance: AtomicBool,
     allow_aircraft_selection: AtomicBool,
     /// Server-authoritative gameplay tuning profile, fixed into START as
@@ -355,6 +410,31 @@ impl Lobby {
         self.name.lock().unwrap().clone()
     }
 
+    /// Current lobby mode (`coop` or `melee`).
+    pub fn mode(&self) -> String {
+        self.mode.lock().unwrap().clone()
+    }
+
+    /// Current death-policy wire value.
+    pub fn death_policy(&self) -> &'static str {
+        proto::DEATH_POLICIES
+            .get(self.death_policy.load(Ordering::Relaxed) as usize)
+            .copied()
+            .unwrap_or("manual_respawn")
+    }
+
+    /// Effective modifier set with the mutable death-policy setting applied.
+    pub fn modifiers(&self) -> Modifiers {
+        let mut modifiers = self.modifiers.clone();
+        modifiers.death_policy = self.death_policy().to_string();
+        modifiers
+    }
+
+    /// Mission-header type of the currently servable bundle.
+    pub fn mission_type(&self) -> i32 {
+        self.mission_type.load(Ordering::Relaxed)
+    }
+
     fn roster_entry(player: &Player, current_mission_sha: &str) -> RosterEntry {
         RosterEntry {
             slot: player.slot,
@@ -373,6 +453,10 @@ impl Lobby {
 
     pub fn enhanced_cannon(&self) -> bool {
         self.enhanced_cannon.load(Ordering::Relaxed)
+    }
+
+    pub fn enhanced_hellfires(&self) -> bool {
+        self.enhanced_hellfires.load(Ordering::Relaxed)
     }
 
     pub fn allow_enhanced_render_distance(&self) -> bool {
@@ -415,6 +499,17 @@ impl Lobby {
             .iter()
             .flatten()
             .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_CANNON))
+    }
+
+    /// Every seated player must understand the GPS-Hellfire loadout
+    /// replacement for the same deterministic-resolution reason as rockets.
+    fn all_players_support_enhanced_hellfires(&self) -> bool {
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_HELLFIRES))
     }
 
     /// Every seated player must understand gameplay tuning profiles —
@@ -508,8 +603,8 @@ impl Lobby {
     /// Apply one administrator edit batch while `waiting`. Validation and
     /// capability checks all complete before the first mutation; after
     /// that point the remaining operations are infallible assignments.
-    /// Mission and tuning edits clear ready flags because every player
-    /// must reconfirm what will be locked into START. A mission hash edit
+    /// Mission, tuning, and death-policy edits clear ready flags because
+    /// every player must reconfirm what will be locked into START. A mission hash edit
     /// additionally invalidates each player's verification ack, which is
     /// the server-side launch gate for both normal and forced starts.
     pub fn apply_admin_update(&self, update: AdminLobbyUpdate) -> Result<(), String> {
@@ -524,17 +619,32 @@ impl Lobby {
         if let Some(name) = &update.name {
             validate_lobby_name(name)?;
         }
+        if let Some(mode) = &update.mode {
+            validate_lobby_mode(mode)?;
+        }
+        if update.mode.is_some() || update.mission.is_some() {
+            let mode = update.mode.clone().unwrap_or_else(|| self.mode());
+            let (mission_ref, mission_type) = update
+                .mission
+                .as_ref()
+                .map(|(mission_ref, _, mission_type)| (mission_ref.clone(), *mission_type))
+                .unwrap_or_else(|| (self.mission_ref(), self.mission_type()));
+            validate_mode_mission_compatibility(&mode, mission_type, &mission_ref)?;
+        }
         if let Some(tuning) = &update.gameplay_tuning {
             if !tuning.is_valid() {
                 return Err("invalid gameplay tuning profile".into());
             }
         }
+        if let Some(death_policy) = &update.death_policy {
+            proto::validate_death_policy(death_policy)?;
+        }
         let tuning_update = update.gameplay_tuning.map(|tuning| {
             if tuning.is_stock() { None } else { Some(tuning) }
         });
-        let mission_update = update.mission.map(|(mission_ref, bytes)| {
+        let mission_update = update.mission.map(|(mission_ref, bytes, mission_type)| {
             let sha = crate::security::sha256_hex(&bytes);
-            (mission_ref, bytes, sha)
+            (mission_ref, bytes, sha, mission_type)
         });
 
         let mut players = self.players.lock().unwrap();
@@ -556,6 +666,16 @@ impl Lobby {
         {
             return Err(
                 "cannot enable enhanced_cannon: a joined player lacks the capability".into(),
+            );
+        }
+        if update.enhanced_hellfires == Some(true)
+            && !players
+                .iter()
+                .flatten()
+                .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_HELLFIRES))
+        {
+            return Err(
+                "cannot enable enhanced_hellfires: a joined player lacks the capability".into(),
             );
         }
         if tuning_update.as_ref().is_some_and(|tuning| tuning.is_some())
@@ -590,7 +710,10 @@ impl Lobby {
         if let Some(name) = update.name {
             *self.name.lock().unwrap() = name.trim().to_string();
         }
-        if let Some((mission_ref, bytes, sha)) = mission_update {
+        if let Some(mode) = update.mode {
+            *self.mode.lock().unwrap() = mode;
+        }
+        if let Some((mission_ref, bytes, sha, mission_type)) = mission_update {
             let hash_changed = *self.mission_sha256.lock().unwrap() != sha;
             let ref_changed = *self.mission_ref.lock().unwrap() != mission_ref;
             if hash_changed || ref_changed {
@@ -604,6 +727,7 @@ impl Lobby {
                 *self.mission_ref.lock().unwrap() = mission_ref;
                 *self.mission_bytes.lock().unwrap() = bytes;
                 *self.mission_sha256.lock().unwrap() = sha;
+                self.mission_type.store(mission_type, Ordering::Relaxed);
             }
         }
         if let Some(tuning) = tuning_update {
@@ -612,11 +736,25 @@ impl Lobby {
             }
             *self.gameplay_tuning.lock().unwrap() = tuning;
         }
+        if let Some(death_policy) = update.death_policy {
+            let index = proto::DEATH_POLICIES
+                .iter()
+                .position(|candidate| *candidate == death_policy)
+                .expect("validated death policy") as u8;
+            if self.death_policy.swap(index, Ordering::Relaxed) != index {
+                for player in players.iter_mut().flatten() {
+                    player.ready = false;
+                }
+            }
+        }
         if let Some(enabled) = update.enhanced_rockets {
             self.enhanced_rockets.store(enabled, Ordering::Relaxed);
         }
         if let Some(enabled) = update.enhanced_cannon {
             self.enhanced_cannon.store(enabled, Ordering::Relaxed);
+        }
+        if let Some(enabled) = update.enhanced_hellfires {
+            self.enhanced_hellfires.store(enabled, Ordering::Relaxed);
         }
         if let Some(enabled) = update.allow_enhanced_render_distance {
             self.allow_enhanced_render_distance.store(enabled, Ordering::Relaxed);
@@ -668,9 +806,14 @@ impl Lobby {
 
     /// Change the lobby's mission while `waiting` through the same atomic
     /// admin-update path used by multi-field edits.
-    pub fn update_mission(&self, mission_ref: String, mission_bytes: Vec<u8>) -> Result<(), String> {
+    pub fn update_mission(
+        &self,
+        mission_ref: String,
+        mission_bytes: Vec<u8>,
+        mission_type: i32,
+    ) -> Result<(), String> {
         self.apply_admin_update(AdminLobbyUpdate {
-            mission: Some((mission_ref, mission_bytes)),
+            mission: Some((mission_ref, mission_bytes, mission_type)),
             ..Default::default()
         })
     }
@@ -912,7 +1055,7 @@ impl Lobby {
             "type": "lobby",
             "lobby_id": self.id,
             "name": self.name(),
-            "mode": self.mode,
+            "mode": self.mode(),
             "state": state,
             "min_players": self.min_players,
             "max_players": self.max_players,
@@ -933,11 +1076,13 @@ impl Lobby {
                 .map(|stats| serde_json::to_value(stats).unwrap_or_default()),
             "enhanced_rockets": self.enhanced_rockets(),
             "enhanced_cannon": self.enhanced_cannon(),
+            "enhanced_hellfires": self.enhanced_hellfires(),
             "allow_enhanced_render_distance": self.allow_enhanced_render_distance(),
             "allow_aircraft_selection": self.allow_aircraft_selection(),
             "gameplay_tuning": self
                 .gameplay_tuning()
                 .map(|tuning| gameplay_tuning_to_json(&tuning)),
+            "death_policy": self.death_policy(),
             "sync_mode": self.sync_mode,
         })
     }
@@ -1008,6 +1153,19 @@ impl Lobby {
             return Err(format!(
                 "lobby requires the {} capability",
                 proto::CAPABILITY_ENHANCED_CANNON
+            ));
+        }
+        // Same capability gate for the deterministic GPS-Hellfire
+        // loadout replacement.
+        if self.enhanced_hellfires()
+            && !req
+                .capabilities
+                .iter()
+                .any(|cap| cap == proto::CAPABILITY_ENHANCED_HELLFIRES)
+        {
+            return Err(format!(
+                "lobby requires the {} capability",
+                proto::CAPABILITY_ENHANCED_HELLFIRES
             ));
         }
         // Same gate for a non-stock tuning profile: START locks
@@ -1155,7 +1313,7 @@ impl Lobby {
             slot,
             lobby_id: self.id,
             lobby_name: self.name(),
-            mode: self.mode.clone(),
+            mode: self.mode(),
             state: self.state_str().into(),
             min_players: self.min_players,
             max_players: self.max_players,
@@ -1166,6 +1324,7 @@ impl Lobby {
             roster,
             enhanced_rockets: self.enhanced_rockets(),
             enhanced_cannon: self.enhanced_cannon(),
+            enhanced_hellfires: self.enhanced_hellfires(),
             allow_enhanced_render_distance: self.allow_enhanced_render_distance(),
             allow_aircraft_selection: self.allow_aircraft_selection(),
             udp_port: self
@@ -1191,7 +1350,7 @@ impl Lobby {
     /// lobby settings are authoritative and overwrite any conflicting values
     /// an admin left in `modifiers.custom_flags` at creation.
     fn modifiers_value(&self) -> serde_json::Value {
-        let mut modifiers_json = serde_json::to_value(&self.modifiers).unwrap_or_default();
+        let mut modifiers_json = serde_json::to_value(self.modifiers()).unwrap_or_default();
         let flags = modifiers_json
             .as_object_mut()
             .map(|obj| {
@@ -1207,6 +1366,10 @@ impl Lobby {
             flags.insert(
                 "enhanced_cannon".to_string(),
                 serde_json::json!(self.enhanced_cannon()),
+            );
+            flags.insert(
+                "enhanced_hellfires".to_string(),
+                serde_json::json!(self.enhanced_hellfires()),
             );
         }
         // The gameplay tuning profile rides at the top level of the
@@ -1240,9 +1403,11 @@ impl Lobby {
             roster,
             enhanced_rockets: self.enhanced_rockets(),
             enhanced_cannon: self.enhanced_cannon(),
+            enhanced_hellfires: self.enhanced_hellfires(),
             allow_enhanced_render_distance: self.allow_enhanced_render_distance(),
             allow_aircraft_selection: self.allow_aircraft_selection(),
             gameplay_tuning,
+            death_policy: self.death_policy().to_string(),
             sync_mode: self.sync_mode.clone(),
         };
         self.broadcast(&Frame::json(ty::LOBBY_STATE, &snap), None);
@@ -1358,6 +1523,11 @@ impl Lobby {
             if self.enhanced_cannon() && !self.all_players_support_enhanced_cannon() {
                 return Err(
                     "cannot start: a joined player lacks the enhanced_cannon capability".into(),
+                );
+            }
+            if self.enhanced_hellfires() && !self.all_players_support_enhanced_hellfires() {
+                return Err(
+                    "cannot start: a joined player lacks the enhanced_hellfires capability".into(),
                 );
             }
             if self.gameplay_tuning_nonstock() && !self.all_players_support_gameplay_tuning() {
@@ -1556,12 +1726,12 @@ impl Lobby {
                 player
                     .aircraft
                     .as_deref()
-                    .and_then(cg_core::helicopter_roster::resolve_multiplayer_profile)
+                    .and_then(cg_aircraft::resolve_profile)
                     .unwrap_or(cg_core::VehicleProfile::COMANCHE)
             })
             .collect();
         let modifiers: Modifiers = serde_json::from_value(self.modifiers_value())
-            .unwrap_or_else(|_| self.modifiers.clone());
+            .unwrap_or_else(|_| self.modifiers());
         let player_count = lane_slots.len();
         let options = epoch_assets::options_from_modifiers(
             &modifiers,
@@ -1569,6 +1739,7 @@ impl Lobby {
             player_count,
             self.enhanced_rockets(),
             self.enhanced_cannon(),
+            self.enhanced_hellfires(),
         );
         let config = EpochAssetConfig {
             asset_dir: self.asset_dir.read().unwrap().clone(),
@@ -1851,10 +2022,11 @@ impl Lobby {
     /// Shared epoch reset: the server epoch and lane roster are stopped and
     /// cleared, player tick/ready state is reset, the lobby returns to
     /// `waiting`, and a `LOBBY_STATE` push notifies connected players.
-    /// `new_bundle` optionally replaces the servable mission zip (the API
-    /// layer rebuilds it for `custom:` missions edited since lobby creation);
-    /// `None` keeps the existing bytes. Callers own the log line.
-    fn reset_to_waiting(&self, new_bundle: Option<Vec<u8>>) {
+    /// `new_bundle` optionally replaces the servable mission zip and its
+    /// header type (the API layer rebuilds it for `custom:` missions edited
+    /// since lobby creation); `None` keeps the existing bytes. Callers own
+    /// the log line.
+    fn reset_to_waiting(&self, new_bundle: Option<(Vec<u8>, i32)>) {
         if let Some(epoch) = self.epoch_handle.lock().unwrap().take() {
             epoch.stop();
         }
@@ -1866,14 +2038,15 @@ impl Lobby {
         // `epoch_stats` intentionally survives the reset: it is the last
         // epoch's health telemetry, and admins inspect it precisely when
         // the epoch has ended.
-        let new_sha = new_bundle
-            .as_ref()
-            .map(|bytes| crate::security::sha256_hex(bytes));
+        let new_bundle = new_bundle.map(|(bytes, mission_type)| {
+            let sha = crate::security::sha256_hex(&bytes);
+            (bytes, sha, mission_type)
+        });
         {
             let mut players = self.players.lock().unwrap();
-            let hash_changed = new_sha
+            let hash_changed = new_bundle
                 .as_ref()
-                .is_some_and(|candidate_sha| *self.mission_sha256.lock().unwrap() != *candidate_sha);
+                .is_some_and(|(_, candidate_sha, _)| *self.mission_sha256.lock().unwrap() != *candidate_sha);
             for player in players.iter_mut().flatten() {
                 player.ready = false;
                 if hash_changed {
@@ -1882,9 +2055,11 @@ impl Lobby {
                 }
             }
         }
-        if let (Some(bytes), Some(sha)) = (new_bundle, new_sha) {
+        if let Some((bytes, sha, mission_type)) = new_bundle {
             *self.mission_sha256.lock().unwrap() = sha;
             *self.mission_bytes.lock().unwrap() = bytes;
+            self.mission_type.store(mission_type, Ordering::Relaxed);
+            *self.mode.lock().unwrap() = lobby_mode_for_mission_type(mission_type).to_string();
         }
         *self.running.lock().unwrap() = false;
         // LOBBY_STATE pushes `state: "waiting"` with cleared ready flags;
@@ -1895,10 +2070,10 @@ impl Lobby {
 
     /// Mission restart: stops the server epoch and returns the lobby to
     /// `waiting`; connected players re-ready into a fresh tick-0 `START`.
-    /// `new_bundle` optionally replaces the servable mission zip (the API
-    /// layer rebuilds it for `custom:` missions edited since lobby creation);
-    /// `None` keeps the existing bytes and hash.
-    pub fn restart(&self, new_bundle: Option<Vec<u8>>) -> Result<(), String> {
+    /// `new_bundle` optionally replaces the servable mission zip and its
+    /// header type (the API layer rebuilds it for `custom:` missions edited
+    /// since lobby creation); `None` keeps the existing bytes and hash.
+    pub fn restart(&self, new_bundle: Option<(Vec<u8>, i32)>) -> Result<(), String> {
         self.reset_to_waiting(new_bundle);
         crate::logging::log(&format!(
             "lobby {:?} (#{}) restarted — back to waiting ({} player(s))",
@@ -2103,7 +2278,7 @@ impl Lobby {
         if normalized.is_empty() || normalized.len() > 64 {
             return Err("invalid aircraft id".into());
         }
-        if cg_core::helicopter_roster::resolve_multiplayer_profile(&normalized).is_none() {
+        if cg_aircraft::resolve_profile(&normalized).is_none() {
             return Err(format!("unknown aircraft id {normalized:?}"));
         }
         {
@@ -2121,7 +2296,7 @@ impl Lobby {
                     proto::CAPABILITY_AIRCRAFT_SELECTION
                 ));
             }
-            if normalized == cg_core::helicopter_roster::COMANCHE_ID {
+            if normalized == cg_aircraft::COMANCHE_ID {
                 seated.aircraft = None;
             } else {
                 seated.aircraft = Some(normalized.clone());
@@ -2283,6 +2458,7 @@ impl LobbyManager {
 
     pub fn create(&self, spec: NewLobby) -> Result<Arc<Lobby>, String> {
         validate_lobby_name(&spec.name)?;
+        validate_mode_mission_compatibility(&spec.mode, spec.mission_type, &spec.mission_ref)?;
         let name = spec.name.trim().to_string();
         if !(1..=10).contains(&spec.min_players) || !(1..=10).contains(&spec.max_players) {
             return Err("player bounds must be within 1..=10".into());
@@ -2290,6 +2466,11 @@ impl LobbyManager {
         if spec.min_players > spec.max_players {
             return Err("min_players exceeds max_players".into());
         }
+        proto::validate_death_policy(&spec.modifiers.death_policy)?;
+        let death_policy_index = proto::DEATH_POLICIES
+            .iter()
+            .position(|candidate| *candidate == spec.modifiers.death_policy)
+            .expect("validated death policy") as u8;
         let requested_sync_mode = spec.sync_mode.trim();
         let sync_mode = match requested_sync_mode {
             "" | "modern" => "modern".to_string(),
@@ -2330,7 +2511,8 @@ impl LobbyManager {
         let lobby = Arc::new_cyclic(|me| Lobby {
             id: lobby_id,
             name: Mutex::new(name),
-            mode: spec.mode,
+            mode: Mutex::new(spec.mode),
+            mission_type: AtomicI32::new(spec.mission_type),
             min_players: spec.min_players,
             max_players: spec.max_players,
             pass_salt: salt,
@@ -2339,8 +2521,10 @@ impl LobbyManager {
             mission_sha256: Mutex::new(crate::security::sha256_hex(&spec.mission_bytes)),
             mission_bytes: Mutex::new(spec.mission_bytes),
             modifiers: spec.modifiers,
+            death_policy: AtomicU8::new(death_policy_index),
             enhanced_rockets: AtomicBool::new(spec.enhanced_rockets),
             enhanced_cannon: AtomicBool::new(spec.enhanced_cannon),
+            enhanced_hellfires: AtomicBool::new(spec.enhanced_hellfires),
             allow_enhanced_render_distance: AtomicBool::new(spec.allow_enhanced_render_distance),
             allow_aircraft_selection: AtomicBool::new(spec.allow_aircraft_selection),
             gameplay_tuning: Mutex::new(gameplay_tuning),
@@ -2370,7 +2554,7 @@ impl LobbyManager {
         self.lobbies.write().unwrap().insert(lobby_id, lobby.clone());
         crate::logging::log(&format!(
             "lobby {:?} (#{}) created: mode={} players={}-{} mission={}",
-            lobby.name(), lobby_id, lobby.mode, lobby.min_players, lobby.max_players, lobby.mission_ref()
+            lobby.name(), lobby_id, lobby.mode(), lobby.min_players, lobby.max_players, lobby.mission_ref()
         ));
         let _ = self.events.send(serde_json::json!({"type": "lobby_list", "lobbies": self.list_json()}));
         Ok(lobby)
@@ -2454,9 +2638,11 @@ mod tests {
                 join_password: None,
                 mission_ref: "retail:C1M1".into(),
                 mission_bytes: Vec::new(),
+                mission_type: 0,
                 modifiers: Modifiers::default(),
                 enhanced_rockets: false,
                 enhanced_cannon: false,
+                enhanced_hellfires: false,
                 allow_enhanced_render_distance: false,
                 allow_aircraft_selection: false,
                 gameplay_tuning: None,

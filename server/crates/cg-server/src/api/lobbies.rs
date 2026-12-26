@@ -2,9 +2,9 @@
 //! (start/stop/restart/kick) and the poll-friendly player feed. Split
 //! from `api.rs`; mission bundle resolution lives in `api::missions`.
 
-use super::missions::mission_bundle_pub;
+use super::missions::mission_document_and_bundle_pub;
 use super::{err, S};
-use crate::lobby::{AdminLobbyUpdate, NewLobby};
+use crate::lobby::{validate_mode_mission_compatibility, AdminLobbyUpdate, NewLobby};
 use crate::proto::Modifiers;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -53,6 +53,12 @@ pub(super) struct NewLobbyBody {
     /// persisted last-used lobby default.
     #[serde(default)]
     enhanced_cannon: Option<bool>,
+    /// Server-authoritative GPS-Hellfire loadout replacement locked into
+    /// START (`modifiers.custom_flags["enhanced_hellfires"]`). Joiners must
+    /// advertise the matching capability. Omitted values inherit the
+    /// persisted last-used lobby default.
+    #[serde(default)]
+    enhanced_hellfires: Option<bool>,
     /// Visual permission: clients may enable their local extended
     /// render-distance preset for this lobby. Omitted values inherit the
     /// persisted last-used lobby default.
@@ -77,11 +83,15 @@ pub(super) struct NewLobbyBody {
 
 pub(super) async fn create_lobby(State(state): State<S>, Json(body): Json<NewLobbyBody>) -> Response {
     let mission_ref = body.mission.clone();
-    let mission_bytes = match mission_bundle_pub(&state, &mission_ref) {
-        Ok(bytes) => bytes,
+    let (mission_doc, mission_bytes) = match mission_document_and_bundle_pub(&state, &mission_ref) {
+        Ok(resolved) => resolved,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
     let defaults = state.lobby_defaults();
+    let mode = body.mode.unwrap_or_else(|| defaults.mode.clone());
+    if let Err(e) = validate_mode_mission_compatibility(&mode, mission_doc.header.mission_type, &mission_ref) {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
     let tuning_json = match &body.gameplay_tuning {
         Some(explicit) => explicit.as_ref(),
         None => defaults.gameplay_tuning.as_ref(),
@@ -92,15 +102,17 @@ pub(super) async fn create_lobby(State(state): State<S>, Json(body): Json<NewLob
     };
     match state.lobbies.create(NewLobby {
         name: body.name,
-        mode: body.mode.unwrap_or(defaults.mode),
+        mode,
         min_players: body.min_players.unwrap_or(defaults.min_players),
         max_players: body.max_players.unwrap_or(defaults.max_players),
         join_password: body.join_password,
         mission_ref,
         mission_bytes,
+        mission_type: mission_doc.header.mission_type,
         modifiers: body.modifiers.unwrap_or(defaults.modifiers),
         enhanced_rockets: body.enhanced_rockets.unwrap_or(defaults.enhanced_rockets),
         enhanced_cannon: body.enhanced_cannon.unwrap_or(defaults.enhanced_cannon),
+        enhanced_hellfires: body.enhanced_hellfires.unwrap_or(defaults.enhanced_hellfires),
         allow_enhanced_render_distance: body
             .allow_enhanced_render_distance
             .unwrap_or(defaults.allow_enhanced_render_distance),
@@ -142,8 +154,15 @@ pub(super) struct UpdateLobbyBody {
     /// Display-name rename while `waiting`. Trimmed, length/character
     /// validated, and unique across live lobbies.
     name: Option<String>,
+    /// Lobby-mode edit while `waiting`. Because the mission header remains
+    /// the gameplay authority, changing modes normally requires a compatible
+    /// mission swap in the same atomic update.
+    mode: Option<String>,
+    /// Respawn/death ruleset edit while `waiting`; locked into START.
+    death_policy: Option<String>,
     enhanced_rockets: Option<bool>,
     enhanced_cannon: Option<bool>,
+    enhanced_hellfires: Option<bool>,
     allow_enhanced_render_distance: Option<bool>,
     allow_aircraft_selection: Option<bool>,
     /// Full gameplay tuning profile in the `modifiers.tuning` wire shape
@@ -189,23 +208,44 @@ pub(super) async fn update_lobby(
     // Resolve the mission bundle up front too — an unknown ref must fail
     // before any setting on the lobby mutates.
     let mission_bundle = match &body.mission {
-        Some(mref) => match mission_bundle_pub(&state, mref) {
-            Ok(bytes) => Some((mref.clone(), bytes)),
+        Some(mref) => match mission_document_and_bundle_pub(&state, mref) {
+            Ok((doc, bytes)) => Some((mref.clone(), bytes, doc.header.mission_type)),
             Err(e) => return err(StatusCode::BAD_REQUEST, e),
         },
         None => None,
     };
-    let updates_gameplay_defaults = body.enhanced_rockets.is_some()
+    if body.mode.is_some() || body.mission.is_some() {
+        let mission_type = mission_bundle
+            .as_ref()
+            .map(|(_, _, mission_type)| *mission_type)
+            .unwrap_or_else(|| lobby.mission_type());
+        let effective_mode = body
+            .mode
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| lobby.mode());
+        let effective_mission_ref = body.mission.clone().unwrap_or_else(|| lobby.mission_ref());
+        if let Err(e) = validate_mode_mission_compatibility(&effective_mode, mission_type, &effective_mission_ref) {
+            return err(StatusCode::BAD_REQUEST, e);
+        }
+    }
+    let updates_gameplay_defaults = body.mode.is_some()
+        || body.death_policy.is_some()
+        || body.enhanced_rockets.is_some()
         || body.enhanced_cannon.is_some()
+        || body.enhanced_hellfires.is_some()
         || body.allow_enhanced_render_distance.is_some()
         || body.allow_aircraft_selection.is_some()
         || body.gameplay_tuning.is_some();
     let update = AdminLobbyUpdate {
         name: body.name,
+        mode: body.mode,
         mission: mission_bundle,
         gameplay_tuning: tuning,
+        death_policy: body.death_policy,
         enhanced_rockets: body.enhanced_rockets,
         enhanced_cannon: body.enhanced_cannon,
+        enhanced_hellfires: body.enhanced_hellfires,
         allow_enhanced_render_distance: body.allow_enhanced_render_distance,
         allow_aircraft_selection: body.allow_aircraft_selection,
     };
@@ -225,11 +265,14 @@ pub(super) async fn update_lobby(
                 "lobby_update",
                 Some(lobby_id.to_string()),
                 format!(
-                    "name={:?} mission={} enhanced_rockets={} enhanced_cannon={} allow_enhanced_render_distance={}",
+                    "name={:?} mode={} mission={} death_policy={} enhanced_rockets={} enhanced_cannon={} enhanced_hellfires={} allow_enhanced_render_distance={}",
                     lobby.name(),
+                    lobby.mode(),
                     lobby.mission_ref(),
+                    lobby.death_policy(),
                     lobby.enhanced_rockets(),
                     lobby.enhanced_cannon(),
+                    lobby.enhanced_hellfires(),
                     lobby.allow_enhanced_render_distance()
                 ),
             );
@@ -289,8 +332,8 @@ pub(super) async fn restart_lobby(State(state): State<S>, AxumPath(lobby_id): Ax
     };
     let mission_ref = lobby.mission_ref();
     let new_bundle = if mission_ref.starts_with("custom:") {
-        match mission_bundle_pub(&state, &mission_ref) {
-            Ok(bytes) => Some(bytes),
+        match mission_document_and_bundle_pub(&state, &mission_ref) {
+            Ok((doc, bytes)) => Some((bytes, doc.header.mission_type)),
             Err(e) => return err(StatusCode::BAD_REQUEST, e),
         }
     } else {

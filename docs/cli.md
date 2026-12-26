@@ -148,7 +148,7 @@ Flags can appear after any subcommand.
 - `--config <path>`: select a configuration file explicitly.
 - `--flight-model easy|advanced`: override the configured flight model.
 - `--collisions-off`, `--no-collisions`: disable player collision damage/response for testing. The terrain ground clamp and normal landing geometry remain active.
-- `--fps`, `--show-fps`: draw the presented-frame-rate readout. This measures presentation rate, not the fixed 60 Hz simulation rate.
+- `--fps`, `--show-fps`: draw the presented-frame-rate readout. This measures presentation rate, not the fixed 60 Hz simulation rate. Once the first one-second measurement window completes, three averaged CPU frame-time lines appear beneath the readout in milliseconds: `ADV` (fixed-step simulation advance), `REN` (host indexed-frame render), `GPU` (hardware world encode hook — CPU-side encode only, a subset of `PRE`), `UPL` (indexed-frame conversion/texture upload), `PRE` (whole present closure including overlay encode, submit, and the swapchain present call), `TOT` (whole presented frame).
 - `--headless`: use the scripted windowless multiplayer client.
 - `--script idle|hover|sortie`: select the headless multiplayer input script.
 - `--max-frames <N>`: bound a headless multiplayer run.

@@ -128,6 +128,7 @@ export const api = {
     modifiers?: Record<string, unknown>;
     enhanced_rockets?: boolean;
     enhanced_cannon?: boolean;
+    enhanced_hellfires?: boolean;
     allow_enhanced_render_distance?: boolean;
     allow_aircraft_selection?: boolean;
     /** Creation-time gameplay tuning in the `modifiers.tuning` wire shape;
@@ -141,15 +142,18 @@ export const api = {
   /** Partial update of a waiting lobby's settings; the server rejects
    *  edits while an epoch is running, refuses to enable enhanced_rockets
    *  or enhanced_cannon while an incapable player is seated, requires every joined player
-   *  to advertise `gameplay_tuning` for a non-stock tuning profile, and
-   *  rebuilds the servable bundle for a `mission` swap (both tuning and
-   *  mission changes clear all ready flags). */
+   *  to advertise `gameplay_tuning` for a non-stock tuning profile, enforces
+   *  mode/mission-type compatibility, and rebuilds the servable bundle for a
+   *  `mission` swap (both tuning and mission changes clear all ready flags). */
   updateLobby: (
     id: number,
     body: {
       name?: string;
+      mode?: string;
+      death_policy?: string;
       enhanced_rockets?: boolean;
       enhanced_cannon?: boolean;
+      enhanced_hellfires?: boolean;
       allow_enhanced_render_distance?: boolean;
       allow_aircraft_selection?: boolean;
       gameplay_tuning?: Record<string, unknown> | null;

@@ -34,6 +34,11 @@ pub(crate) struct ReplayOptions {
     /// comanche.cfg `[enhancements]` settings; this flag is the only way a
     /// recording replay runs cannon target leading.
     pub(crate) enhanced_cannon: bool,
+    /// Explicit opt-in for the `enhanced_hellfires` gameplay enhancement:
+    /// the selected Hellfire loadout count is moved into the retail
+    /// GPS-Hellfire/Sidewinder pool. Replay defaults to stock regardless of
+    /// local config.
+    pub(crate) enhanced_hellfires: bool,
     /// Explicit opt-in for the non-oracle render-distance presets.
     /// Replay defaults to the stock rendering path regardless of the local
     /// `comanche.cfg` `[enhancements]` settings; these are the only way a
@@ -120,7 +125,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
     let recording = args
         .get(2)
         .cloned()
-        .ok_or_else(|| "usage: comanche replay <recording.rec|artifact.json> [--pff PATH] [--trace PATH|-] [--event-trace PATH|-] [--digest-interval N] [--max-frames N] [--input-transitions] [--per-tick-input] [--frame-dump DIR] [--frame-dump-frames N,N,...] [--frame-dump-ticks FRAME=TICK,FRAME=TICK,...] [--frame-dump-size WIDTHxHEIGHT] [--rng-ledger] [--enhanced-rockets] [--advanced-cannon] [--enhanced-render[=LEVEL]] [--terrain-render[=LEVEL]] [--object-render[=LEVEL]] [--gameplay-tuning SPEC]".to_string())?;
+        .ok_or_else(|| "usage: comanche replay <recording.rec|artifact.json> [--pff PATH] [--trace PATH|-] [--event-trace PATH|-] [--digest-interval N] [--max-frames N] [--input-transitions] [--per-tick-input] [--frame-dump DIR] [--frame-dump-frames N,N,...] [--frame-dump-ticks FRAME=TICK,FRAME=TICK,...] [--frame-dump-size WIDTHxHEIGHT] [--rng-ledger] [--enhanced-rockets] [--advanced-cannon] [--enhanced-hellfires] [--enhanced-render[=LEVEL]] [--terrain-render[=LEVEL]] [--object-render[=LEVEL]] [--gameplay-tuning SPEC]".to_string())?;
     let mut options = ReplayOptions {
         recording,
         pff: crate::cli_config::default_pff_path(),
@@ -143,6 +148,7 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
         rng_ledger: false,
         enhanced_rockets: false,
         enhanced_cannon: false,
+        enhanced_hellfires: false,
         enhanced_render: 0,
         enhanced_terrain: None,
         enhanced_objects: None,
@@ -207,6 +213,11 @@ pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, Str
         }
         if arg == "--advanced-cannon" {
             options.enhanced_cannon = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--enhanced-hellfires" {
+            options.enhanced_hellfires = true;
             index += 1;
             continue;
         }

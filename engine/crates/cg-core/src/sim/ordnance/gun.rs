@@ -584,15 +584,21 @@ impl Sim {
                     profile.vertical_center()
                 };
                 let (relative_elevation, desired_elevation) = solve_elevation(centre_offset);
+                let rocket_pitch_limit = if self.enhanced_rockets {
+                    ENHANCED_ROCKET_LAUNCH_LIMIT
+                } else {
+                    ROCKET_PITCH_LIMIT
+                };
                 let desired_rocket_pitch =
-                    relative_elevation.clamp(-ROCKET_PITCH_LIMIT, ROCKET_PITCH_LIMIT);
+                    relative_elevation.clamp(-rocket_pitch_limit, rocket_pitch_limit);
                 // Enhanced rockets consume the same relative-bearing solution
-                // the cannon azimuth channel uses, clamped to the symmetric
-                // ±30° horizontal bound. With the option off the clamp range
+                // the cannon azimuth channel uses, clamped with pitch to the
+                // symmetric ±5° launch-aim bound. In-flight tracking owns the
+                // residual correction. With the option off the clamp range
                 // collapses to zero so the desired lane - and therefore the
                 // launch yaw - stays bit-identical to stock.
                 let yaw_limit = if self.enhanced_rockets {
-                    ROCKET_YAW_LIMIT
+                    ENHANCED_ROCKET_LAUNCH_LIMIT
                 } else {
                     0
                 };

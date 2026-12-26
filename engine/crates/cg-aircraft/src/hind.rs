@@ -1,15 +1,85 @@
-//! Mil Mi-24 Hind cockpit profile.
+//! Mi-24 Hind.
 //!
-//! Original composition from cockpit reference photography of the pilot's
-//! rear cockpit: dense Soviet analog instrumentation on turquoise enamel,
-//! a small weapons display at the top center of the panel, a large
+//! Flight/armament: the flying tank. Fastest Soviet type, toughest airframe
+//! on the roster, but heavy and ungainly. The gun fit uses the Hip's heavy
+//! cannon profile - 10-payload rounds and the deep report - articulated
+//! only enough for fine aim in azimuth but generously in elevation. Rocket
+//! volume is the historical Soviet loadout; ATGMs cap at the 8x AT-6 fit.
+//! Thirty-two
+//! stations of rocket volume reach the 128-round cap exactly. No Hellfires:
+//! the class is capped at zero and removed from weapon selection.
+//!
+//! Cockpit composition from reference photography of the pilot's rear
+//! cockpit: dense Soviet analog instrumentation on turquoise enamel, a
+//! small weapons display at the top center of the panel, a large
 //! multi-function screen dominating the right half, heavy rounded oval
 //! canopy framing, and the central stick rising in front of the gauge
 //! cluster. The live display apertures follow the reference layout: the
 //! small center screen and the big right screen.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
+use cg_core::sim::weapon_toggle;
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "hind";
+pub const DISPLAY_NAME: &str = "Mi-24 Hind";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "HIND.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 32,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(39),
+        disabled_weapons: weapon_toggle::HELLFIRES,
+        // The right-side gun is more limited turning back across the nose
+        // (left, positive oracle azimuth) than outward to the right.
+        gun_azimuth_min: -deg(15.0),
+        gun_azimuth_max: deg(10.0),
+        gun_elevation_min: -deg(50.0),
+        gun_elevation_max: deg(20.0),
+        cannon_sound: "TANKBOOM.WAV",
+        // hibh_bod.3do: attachment 7 sits far forward off-center right;
+        // pylon pair 5/6, outers estimated.
+        gun_mount_attachment: [183379, -1533043, -703080],
+        ordnance_attachments: [
+            [-404619, 75620, -631235],
+            [404476, 75620, -631235],
+            [-647390, 75620, -631235],
+            [647162, 75620, -631235],
+        ],
+        // hibh_bod header lower extent: 14.0 ft - the tall Hind gear.
+        gear_underside: gear_underside_for_depth(1221729),
+        gravity_bias: -2328,
+        lift_scale: scale(1.35),
+        cyclic_gain: 78643,
+        attitude_spring_rate: 6,
+        pedal_gain: 2867,
+        flapback_onset: 245252,
+        flapback_strong_onset: 264541,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.65),
+        turbulence_scale: scale(0.7),
+        ceiling_altitude: 97580483,
+        detection_scale: scale(1.2),
+        // The flying barn cannot hide completely: even fully masked at zero
+        // altitude the Hind stays detectable inside 400 ft.
+        stealth_floor: stealth_floor_feet(400.0),
+        sensor_range_scale: scale(0.8),
+        cannon_payload: 10,
+        cannon_rof_scale: scale(0.6),
+        store_caps: caps(1200, 128, 0),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const HIND_THEME: CockpitTheme = CockpitTheme {
     black: [4, 8, 9],
@@ -25,7 +95,7 @@ const HIND_THEME: CockpitTheme = CockpitTheme {
     white: [224, 226, 210],
 };
 
-pub(crate) const HIND_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 320,
@@ -35,56 +105,6 @@ pub(crate) const HIND_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 /// Approximate a heavy rounded canopy member as a chain of thick segments.
 fn curved_member(
@@ -263,7 +283,7 @@ fn push_small_screen_surround(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     // Boxy CRT surround for the small center screen: a shallow hood above
     // and rotary control knobs flanking the bezel.
-    let d = HIND_LAYOUT.left_display;
+    let d = COCKPIT_LAYOUT.left_display;
     elements.extend([
         rect(d.x - 18, d.y - 14, d.x + d.w + 18, d.y - 2, PanelDark),
         circle(d.x - 10, d.y + d.h + 12, 5, Rubber),
@@ -369,7 +389,7 @@ fn push_pedestal(elements: &mut Vec<CockpitElement>) {
     }
 }
 
-pub(crate) fn hind_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(256);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -382,10 +402,10 @@ pub(crate) fn hind_plan() -> CockpitPlan {
     push_stick(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: HIND_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: HIND_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -393,3 +413,16 @@ pub(crate) fn hind_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 0,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

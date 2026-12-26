@@ -24,6 +24,7 @@ mod cinematic;
 mod cli_config;
 mod cockpit;
 mod config_store;
+mod damage_diagram;
 mod debug_tools;
 mod draw2d;
 mod fontmgr;
@@ -64,8 +65,8 @@ use replay_runner::run_replay;
 // their historical `crate::cockpit_light`-style paths while the modules
 // live under `cockpit/`. New code should use `crate::cockpit::light` etc.
 pub(crate) use cockpit::{
-    apache as cockpit_apache, canvas as cockpit_canvas, custom as cockpit_custom,
-    light as cockpit_light, plan as cockpit_plan,
+    canvas as cockpit_canvas, custom as cockpit_custom, light as cockpit_light,
+    plan as cockpit_plan,
 };
 
 fn main() {

@@ -29,7 +29,7 @@ mod missions;
 mod ws;
 
 pub(crate) use missions::{
-    mission_bundle_pub, mission_or_404, save_mission_to_disk_sync, store_id_of,
+    mission_document_and_bundle_pub, mission_or_404, save_mission_to_disk_sync, store_id_of,
 };
 use catalog::*;
 use lobbies::*;

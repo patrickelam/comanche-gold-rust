@@ -33,54 +33,30 @@ impl CustomCockpitProfile {
     }
 }
 
-/// Resolve the procedural profile for a non-retail cockpit style. `Comanche`
-/// intentionally has no profile: its layout remains the oracle marker scan.
+/// Resolve the procedural profile for a non-retail cockpit style. The
+/// cockpit content lives in the airframe's cg-aircraft module: the style
+/// enum names the airframe family, and its spec carries the layout
+/// contract plus the plan builder. `Comanche` intentionally has no
+/// profile: its layout remains the oracle marker scan.
 pub(crate) fn custom_profile_for_style(style: CockpitStyle) -> Option<CustomCockpitProfile> {
-    use crate::cockpit as cockpit_modules;
-    let profile = match style {
+    let id = match style {
         CockpitStyle::Comanche => return None,
-        CockpitStyle::Apache => CustomCockpitProfile {
-            layout: crate::cockpit_apache::APACHE_LAYOUT,
-            build_plan: crate::cockpit_apache::apache_plan,
-        },
-        CockpitStyle::Havoc => CustomCockpitProfile {
-            layout: cockpit_modules::havoc::HAVOC_LAYOUT,
-            build_plan: cockpit_modules::havoc::havoc_plan,
-        },
-        CockpitStyle::Hind => CustomCockpitProfile {
-            layout: cockpit_modules::hind::HIND_LAYOUT,
-            build_plan: cockpit_modules::hind::hind_plan,
-        },
-        CockpitStyle::Tiger => CustomCockpitProfile {
-            layout: cockpit_modules::tiger::TIGER_LAYOUT,
-            build_plan: cockpit_modules::tiger::tiger_plan,
-        },
-        CockpitStyle::Rooivalk => CustomCockpitProfile {
-            layout: cockpit_modules::rooivalk::ROOIVALK_LAYOUT,
-            build_plan: cockpit_modules::rooivalk::rooivalk_plan,
-        },
-        CockpitStyle::Scobra => CustomCockpitProfile {
-            layout: cockpit_modules::scobra::SCOBRA_LAYOUT,
-            build_plan: cockpit_modules::scobra::scobra_plan,
-        },
-        CockpitStyle::Werewolf => CustomCockpitProfile {
-            layout: cockpit_modules::werewolf::WEREWOLF_LAYOUT,
-            build_plan: cockpit_modules::werewolf::werewolf_plan,
-        },
-        CockpitStyle::Gazelle => CustomCockpitProfile {
-            layout: cockpit_modules::gazelle::GAZELLE_LAYOUT,
-            build_plan: cockpit_modules::gazelle::gazelle_plan,
-        },
-        CockpitStyle::Blackhawk => CustomCockpitProfile {
-            layout: cockpit_modules::blackhawk::BLACKHAWK_LAYOUT,
-            build_plan: cockpit_modules::blackhawk::blackhawk_plan,
-        },
-        CockpitStyle::Mi8 => CustomCockpitProfile {
-            layout: cockpit_modules::mi8::MI8_LAYOUT,
-            build_plan: cockpit_modules::mi8::mi8_plan,
-        },
+        CockpitStyle::Apache => "apache",
+        CockpitStyle::Havoc => "havoc",
+        CockpitStyle::Hind => "hind",
+        CockpitStyle::Tiger => "tiger",
+        CockpitStyle::Rooivalk => "rooivalk",
+        CockpitStyle::Scobra => "scobra",
+        CockpitStyle::Werewolf => "werewolf",
+        CockpitStyle::Gazelle => "gazelle",
+        CockpitStyle::Blackhawk => "blackhawk",
+        CockpitStyle::Mi8 => "mi8",
     };
-    Some(profile)
+    let cockpit = cg_aircraft::resolve(id).and_then(|spec| spec.cockpit)?;
+    Some(CustomCockpitProfile {
+        layout: cockpit.layout,
+        build_plan: cockpit.build_plan,
+    })
 }
 
 /// Viewport geometry for one cockpit family. Stock rectangles remain the

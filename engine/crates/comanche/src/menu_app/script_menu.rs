@@ -905,8 +905,15 @@ impl GameApp {
     /// menu axis, Enter for accept, Escape for back - so every menu
     /// surface (prototype screens, script records, host config, the
     /// preflight modal, and the pilot-name editor) shares one input path.
+    /// Key-bind capture is the exception: translating the pad's menu-back
+    /// button to Escape there would cancel capture before the raw button
+    /// could itself become a binding, so the modal reads the untranslated
+    /// device state and physical keyboard Escape remains the only cancel.
     /// Mission mode uses the sibling translation in `MissionSession`.
     pub(crate) fn menu_gamepad_input(&mut self, input: &InputState) -> Option<InputState> {
+        if self.screen == MenuScreen::HostKeybinds && self.keybind_capture.is_some() {
+            return None;
+        }
         input::menu_gamepad_input(
             input,
             &self.keybinds,

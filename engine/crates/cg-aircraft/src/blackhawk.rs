@@ -1,14 +1,81 @@
-//! UH-60 Blackhawk cockpit profile.
+//! MH-60L Black Hawk.
 //!
-//! Original composition from glass-cockpit reference photography: a wide
+//! Flight/stores: power-rich utility airframe in DAP gunship trim; an
+//! Apache-class external load but a big, draggy target. The door gunner is
+//! an M134-class minigun trained out the RIGHT side: the azimuth window
+//! spans -130..-20 degrees - centered at -75, just aft of the beam, with
+//! the forward edge reaching almost to the nose - so targets must sit off
+//! the right side, forcing tangential flight. High cyclic rate: one round
+//! per tracer, four times the stock acceptance cadence, damage a single
+//! point per hit, deep belt.
+//!
+//! Cockpit composition from glass-cockpit reference photography: a wide
 //! continuous glareshield with drooping curved ends, a four-across display
 //! panel row (the center pair carry the two live MFDs), and a tall center
 //! pedestal stacked with radios. The pilot in command flies from the RIGHT
 //! seat, so the pedestal leans left of screen center and the right half of
 //! the panel carries the primary instruments.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout, CockpitPlan,
+    CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "blackhawk";
+pub const DISPLAY_NAME: &str = "MH-60L Black Hawk";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "MH60BLCK.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        // Side-by-side cockpit, pilot in command in the RIGHT seat.
+        seat_lateral_offset: 150000,
+        base_hardpoints: 16,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(20),
+        // mhdh_bod.3do: attachment 7 sits off-center right - the door
+        // position on the pilot's side. ESSS stub pair 5/6, outers estimated.
+        gun_mount_attachment: [183379, -1037863, -527703],
+        ordnance_attachments: [
+            [-414935, -254498, -455858],
+            [394161, -254498, -455858],
+            [-663896, -254498, -455858],
+            [630658, -254498, -455858],
+        ],
+        // mhdh_bod header lower extent: 10.9 ft.
+        gear_underside: gear_underside_for_depth(954150),
+        // Negative azimuth is right of the nose in oracle units.
+        gun_azimuth_min: -deg(130.0),
+        gun_azimuth_max: -deg(20.0),
+        gun_elevation_min: -deg(60.0),
+        gun_elevation_max: deg(30.0),
+        cannon_payload: 1,
+        cannon_rof_scale: scale(4.0),
+        cannon_rounds_per_shot: 1,
+        default_cannon_rounds: Some(3000),
+        gravity_bias: -2018,
+        lift_scale: scale(1.45),
+        cyclic_gain: 88474,
+        attitude_spring_rate: 6,
+        pedal_gain: 3405,
+        flapback_onset: 216399,
+        flapback_strong_onset: 233418,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.9),
+        turbulence_scale: scale(0.9),
+        ceiling_altitude: 113351066,
+        detection_scale: scale(1.08),
+        sensor_range_scale: scale(0.95),
+        store_caps: caps(3000, 76, 16),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const BLACKHAWK_THEME: CockpitTheme = CockpitTheme {
     black: [5, 6, 7],
@@ -24,7 +91,7 @@ const BLACKHAWK_THEME: CockpitTheme = CockpitTheme {
     white: [221, 219, 203],
 };
 
-pub(crate) const BLACKHAWK_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 350,
@@ -34,47 +101,6 @@ pub(crate) const BLACKHAWK_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: true,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -272,7 +298,7 @@ fn push_corner_windows(elements: &mut Vec<CockpitElement>) {
     }
 }
 
-pub(crate) fn blackhawk_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(192);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -284,10 +310,10 @@ pub(crate) fn blackhawk_plan() -> CockpitPlan {
     push_center_pedestal(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: BLACKHAWK_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: BLACKHAWK_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -295,3 +321,16 @@ pub(crate) fn blackhawk_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

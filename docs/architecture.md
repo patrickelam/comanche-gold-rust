@@ -34,6 +34,7 @@ flowchart TB
     shell["cg-shell: window, input, presentation"]
     render["cg-render: CPU renderer"]
     core["cg-core: deterministic simulation"]
+    aircraft["cg-aircraft: baked flyable-aircraft roster"]
     netproto["cg-netproto: multiplayer wire types"]
     missionbuild["cg-mission-build: mission construction"]
     mission["cg-mission: mission formats and triggers"]
@@ -42,6 +43,7 @@ flowchart TB
     comanche --> asset
     comanche --> mission
     comanche --> core
+    comanche --> aircraft
     comanche --> render
     comanche --> shell
     comanche --> harness
@@ -55,6 +57,8 @@ flowchart TB
     harness --> core
     harness --> render
     core --> mission
+    aircraft --> core
+    aircraft --> mission
     render --> asset
     render --> mission
     missionbuild --> asset
@@ -69,6 +73,7 @@ The crate manifests are the source of truth for dependencies. Responsibilities i
 - `cg-asset` reads containers and media formats.
 - `cg-mission` parses mission data, compiles and runs triggers, and provides shared fixed-point support.
 - `cg-core` owns objects, flight, weapons, destruction, targeting, replay input semantics, and tick orchestration.
+- `cg-aircraft` is the baked flyable-aircraft roster: one module per helicopter carrying its sim profile as typed deviations over the Comanche baseline, its presentation metadata, and its cockpit layout data. Pure compile-time content — no I/O, no behavior — so the client and the dedicated server resolve byte-identical airframes by construction.
 - `cg-mission-build` turns mission documents into simulation-ready state without depending on a host process.
 - `cg-netproto` owns multiplayer wire types and codecs.
 - `cg-render` consumes scene inputs and produces indexed frame/depth output.

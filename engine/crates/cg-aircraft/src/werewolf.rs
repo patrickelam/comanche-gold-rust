@@ -1,13 +1,76 @@
-//! Werewolf cockpit profile.
+//! Ka-50 Werewolf.
 //!
-//! Original composition for the fictional stealth helicopter: angular
+//! Flight/armament: coaxial rotors - no anti-torque power loss, huge yaw
+//! authority, uniquely agile for its size. Twenty stations of rocket volume
+//! reach the 80-round cap exactly. No Hellfires: the class is capped at
+//! zero and removed from weapon selection. The real Ka-50's 30mm is
+//! semi-rigidly mounted on the fuselage's right side; the real traverse is
+//! asymmetric (-2.5/+9 azimuth) - the symmetric +/-5 window here is the
+//! gameplay concession, nearly fixed in azimuth but with the documented
+//! elevation reach.
+//!
+//! Cockpit composition for the fictional stealth helicopter: angular
 //! faceted canopy frames converging toward the brow like an F-117-style
 //! flat-pane greenhouse, a dark faceted instrument slab, and green-lit
 //! avionics. The two live displays sit deep in the center slab with small
 //! auxiliary panels angled toward the pilot.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout, CockpitPlan,
+    CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::sim::weapon_toggle;
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "werewolf";
+pub const DISPLAY_NAME: &str = "Ka-50 Werewolf";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "WEREWOLF.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 20,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(25),
+        disabled_weapons: weapon_toggle::HELLFIRES,
+        cannon_sound: "GUN.WAV",
+        // wwbh_bod.3do: the gun attachment sits off-center right at +205k.
+        gun_mount_attachment: [205612, -201735, -635117],
+        ordnance_attachments: [
+            [-622388, 11914, -652480],
+            [624129, 11914, -652480],
+            [-995821, 11914, -652480],
+            [998606, 11914, -652480],
+        ],
+        // wwbh_bod header lower extent: 11.1 ft.
+        gear_underside: gear_underside_for_depth(966551),
+        gravity_bias: -2095,
+        lift_scale: scale(1.45),
+        cyclic_gain: 122880,
+        attitude_spring_rate: 6,
+        pedal_gain: 4659,
+        flapback_onset: 252464,
+        flapback_strong_onset: 272322,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.8),
+        turbulence_scale: scale(0.85),
+        ceiling_altitude: 118279373,
+        detection_scale: scale(1.0),
+        gun_azimuth_min: -deg(5.0),
+        gun_azimuth_max: deg(5.0),
+        gun_elevation_min: -deg(37.0),
+        gun_elevation_max: deg(3.5),
+        cannon_payload: 5,
+        cannon_rof_scale: scale(0.9),
+        store_caps: caps(460, 80, 0),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const WEREWOLF_THEME: CockpitTheme = CockpitTheme {
     black: [4, 5, 7],
@@ -23,7 +86,7 @@ const WEREWOLF_THEME: CockpitTheme = CockpitTheme {
     white: [218, 220, 208],
 };
 
-pub(crate) const WEREWOLF_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 350,
@@ -33,47 +96,6 @@ pub(crate) const WEREWOLF_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -244,7 +266,7 @@ fn push_center_console(elements: &mut Vec<CockpitElement>) {
     ]);
 }
 
-pub(crate) fn werewolf_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(192);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -253,10 +275,10 @@ pub(crate) fn werewolf_plan() -> CockpitPlan {
     push_center_console(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: WEREWOLF_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: WEREWOLF_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -264,3 +286,16 @@ pub(crate) fn werewolf_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

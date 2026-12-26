@@ -424,7 +424,14 @@ fn apply_op_inner(
                 serde_json::json!({"count": segments.len()}),
             ))
         }
-        EditOp::SetMissionMeta { stem, title } => {
+        EditOp::SetMissionMeta { stem, title, mission_type } => {
+            if let Some(mission_type_value) = mission_type {
+                if !matches!(*mission_type_value, 0 | 1) {
+                    return Err(OpError::InvalidInput(format!(
+                        "mission_type must be 0 (co-op) or 1 (melee), got {mission_type_value}"
+                    )));
+                }
+            }
             let mut changed = Vec::new();
             if let Some(stem_value) = stem {
                 let trimmed_stem = stem_value.trim();
@@ -443,10 +450,14 @@ fn apply_op_inner(
                 doc.title = title_value.clone();
                 changed.push("title");
             }
+            if let Some(mission_type_value) = mission_type {
+                doc.header.mission_type = *mission_type_value;
+                changed.push("mission_type");
+            }
             Ok(diff(
                 "set_mission_meta",
                 format!("mission meta updated: {}", changed.join(", ")),
-                serde_json::json!({"stem": doc.stem, "title": doc.title}),
+                serde_json::json!({"stem": doc.stem, "title": doc.title, "mission_type": doc.header.mission_type}),
             ))
         }
     }

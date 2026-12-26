@@ -118,9 +118,12 @@ pub(crate) fn mission_or_404(state: &AppState, mission_ref: &str) -> Result<Miss
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "mission not found"))
 }
 
-/// Resolve a `retail:`/`custom:` mission ref to its servable zip bundle.
-pub(crate) fn mission_bundle_pub(state: &AppState, mission_ref: &str) -> Result<Vec<u8>, String> {
-    let doc = mission_or_404(state, mission_ref).map_err(|_| format!("mission {mission_ref} not found"))?;
+/// Resolve a `retail:`/`custom:` mission ref to its editable document.
+pub(crate) fn mission_document_pub(state: &AppState, mission_ref: &str) -> Result<MissionDocument, String> {
+    mission_or_404(state, mission_ref).map_err(|_| format!("mission {mission_ref} not found"))
+}
+
+fn mission_bundle_from_doc(state: &AppState, doc: &MissionDocument) -> Result<Vec<u8>, String> {
     // The client derives the master palette carrier from the mission stem
     // (`<STEM>_PAL.PCX`), which only retail stems ship in the archives.
     // Palette-source candidates, in priority order: the document's explicit
@@ -156,12 +159,23 @@ pub(crate) fn mission_bundle_pub(state: &AppState, mission_ref: &str) -> Result<
     });
     match palette_bytes {
         Some(bytes) => cg_mission_edit::export_zip_with_extra(
-            &doc,
+            doc,
             &[(format!("{own_stem}_PAL.PCX"), bytes)],
         )
         .map_err(|error| error.to_string()),
-        None => cg_mission_edit::export_zip(&doc).map_err(|error| error.to_string()),
+        None => cg_mission_edit::export_zip(doc).map_err(|error| error.to_string()),
     }
+}
+
+/// Resolve a mission ref once and return both its document metadata and
+/// servable zip bundle.
+pub(crate) fn mission_document_and_bundle_pub(
+    state: &AppState,
+    mission_ref: &str,
+) -> Result<(MissionDocument, Vec<u8>), String> {
+    let doc = mission_document_pub(state, mission_ref)?;
+    let bundle = mission_bundle_from_doc(state, &doc)?;
+    Ok((doc, bundle))
 }
 
 pub(super) async fn get_mission(State(state): State<S>, AxumPath(mission_ref): AxumPath<String>) -> Response {

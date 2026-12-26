@@ -581,6 +581,25 @@ pub fn warnlock_voice_due(tick: i64, player_index: u32, alive: bool, paint_timer
     tick & 31 == 0 && player_index < 10 && alive && paint_timer != 0
 }
 
+/// Torque-warning voice eligibility. The oracle `sound_play` call site for
+/// sound 13 (`warntorq.wav`) is not yet byte-decoded - damage-model-spec
+/// §7.3 retains it as a preload presence only - so the threshold anchors on
+/// the channel that is decoded: the `004afcae` torque gauge flashes its
+/// warning colour while stress exceeds 0x1db, and the voice agrees with the
+/// indication the pilot sees. Hull gating mirrors the lock warning: a
+/// destroyed airframe has no cockpit.
+pub fn torque_warning_eligible(alive: bool, hull: i64, stress: i32) -> bool {
+    alive && hull > 0 && stress > 0x1db
+}
+
+/// Stateless modulo-tick torque-voice gate for the exact local-simulation
+/// path, the same shape as [`warnlock_voice_due`]. The repetition phase is
+/// a host choice pending byte evidence - only the stress threshold is
+/// oracle-anchored (see [`torque_warning_eligible`]).
+pub fn warntorq_voice_due(tick: i64, alive: bool, hull: i64, stress: i32) -> bool {
+    tick & 31 == 0 && torque_warning_eligible(alive, hull, stress)
+}
+
 /// Number of software mixer voices in the oracle sound pool.
 pub const ORACLE_MIXER_VOICE_COUNT: usize = 16;
 /// Hardware-style modulo-32 ring size behind each oracle mixer voice.
@@ -1828,6 +1847,28 @@ mod tests {
         assert!(!warnlock_voice_due(32, 10, true, 3));
         assert!(!warnlock_voice_due(32, 0, false, 3));
         assert!(!warnlock_voice_due(32, 0, true, 0));
+    }
+
+    #[test]
+    fn torque_warning_gate_is_byte_decoded_gauge_stress_threshold() {
+        // 0x1db is the byte-decoded 004afcae gauge flash threshold: stress
+        // at or below it is silent even at a 32-tick boundary; above it the
+        // voice agrees with the flashing gauge.
+        assert!(!torque_warning_eligible(true, 50, 0x1db));
+        assert!(torque_warning_eligible(true, 50, 0x1dc));
+        assert!(!torque_warning_eligible(false, 50, 0x1dc));
+        assert!(!torque_warning_eligible(true, 0, 0x1dc));
+    }
+
+    #[test]
+    fn warntorq_voice_gate_is_eligibility_and_mod32_cadence() {
+        assert!(warntorq_voice_due(0, true, 50, 600));
+        assert!(warntorq_voice_due(32, true, 50, 600));
+        assert!(!warntorq_voice_due(31, true, 50, 600));
+        assert!(!warntorq_voice_due(33, true, 50, 600));
+        assert!(!warntorq_voice_due(32, true, 50, 400));
+        assert!(!warntorq_voice_due(32, false, 50, 600));
+        assert!(!warntorq_voice_due(32, true, 0, 600));
     }
 
     fn voice_entry(number: u8) -> VoiceQueueEntry {

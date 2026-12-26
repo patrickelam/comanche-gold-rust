@@ -2,6 +2,8 @@
 
 How to bind a joystick or HOTAS — walkthrough using a Logitech Extreme 3D Pro as the example. Read [controls.md](controls.md#gamepad) first for the binding model; this document is the practical recipe.
 
+Platform note: the experimental Windows 7 build does not support HID joysticks or HOTAS devices — it is limited to XInput (Xbox-compatible) controllers, and this walkthrough does not apply to it. Use the Windows 10+ package for joystick and HOTAS support.
+
 ## The short version
 
 1. Plug in the joystick.

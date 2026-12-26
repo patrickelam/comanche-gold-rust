@@ -139,6 +139,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cg-aircraft"
+version = "0.1.0"
+dependencies = [
+ "cg-core",
+ "cg-mission",
+]
+
+[[package]]
 name = "cg-asset"
 version = "0.1.0"
 
@@ -198,6 +206,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64",
+ "cg-aircraft",
  "cg-asset",
  "cg-core",
  "cg-mission",

@@ -1072,6 +1072,7 @@ pub(crate) fn run_replay(options: &ReplayOptions) -> Result<(), String> {
             options.frame_dump_size.1,
             None,
             options.gameplay_tuning.unwrap_or_default(),
+            options.enhanced_hellfires,
         )
     } else {
         build_mission_session_with_tuning(
@@ -1081,14 +1082,15 @@ pub(crate) fn run_replay(options: &ReplayOptions) -> Result<(), String> {
             200,
             None,
             options.gameplay_tuning.unwrap_or_default(),
+            options.enhanced_hellfires,
         )
     };
-    // Replay is an oracle-comparison surface: it runs stock rocket/cannon
-    // behavior regardless of the local comanche.cfg `[enhancements]`
+    // Replay is an oracle-comparison surface: it runs stock rocket/cannon/
+    // Hellfire behavior regardless of the local comanche.cfg `[enhancements]`
     // settings. The `--enhanced-rockets` and `--advanced-cannon` flags are
-    // the explicit opt-ins for exercising the enhancements against a
-    // recording; they are applied here, before tick 0, exactly where mission
-    // setup installs the options interactively.
+    // the explicit opt-ins for those live behavior channels;
+    // `--enhanced-hellfires` was already passed into construction because it
+    // rewrites the initial loadout lanes.
     session.sim.enhanced_rockets = options.enhanced_rockets;
     session.sim.enhanced_cannon = options.enhanced_cannon;
     // Same oracle-comparison rule for the render presets: replay always

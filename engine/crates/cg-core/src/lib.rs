@@ -15,7 +15,6 @@
 pub mod atan_table;
 pub mod trig_table;
 pub mod helicopter_dynamics;
-pub mod helicopter_roster;
 pub mod config;
 pub mod flight;
 pub mod menu_text_input;

@@ -7,5 +7,18 @@ license.workspace = true
 [dependencies]
 pixels = "0.15.0"
 winit = "0.30.12"
+
+# gilrs has two mutually exclusive Windows backends: `wgi` (its default, based
+# on the WinRT Windows.Gaming.Input API) and `xinput`. WinRT does not exist on
+# Windows 7, and windows-rs statically links `RoGetActivationFactory` and
+# `CoIncrementMTAUsage` when wgi is compiled in, which prevents the binary
+# from even loading there. The x86_64-win7-windows-msvc target build therefore
+# selects the xinput backend (which also loads XInput dynamically, so it adds
+# no import-table entries of its own); every other target keeps wgi.
+[target.'cfg(not(all(target_os = "windows", target_vendor = "win7")))'.dependencies]
 gilrs = "0.11.0"
 gilrs-core = "0.6.8"
+
+[target.'cfg(all(target_os = "windows", target_vendor = "win7"))'.dependencies]
+gilrs = { version = "0.11.0", default-features = false, features = ["xinput"] }
+gilrs-core = { version = "0.6.8", default-features = false, features = ["xinput"] }

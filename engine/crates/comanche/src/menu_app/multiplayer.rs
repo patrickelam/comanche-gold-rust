@@ -4,6 +4,15 @@ impl GameApp {
     // ---- multiplayer join / lobby ---------------------------------------
 
     const MP_LOBBY_ROWS: usize = 5;
+
+    fn death_policy_label(policy: &str) -> String {
+        match policy {
+            "manual_respawn" => "Infinite Respawns".to_string(),
+            "spectate_until_wipe" => "Spectate Until Wipe".to_string(),
+            "hardcore_wipe" => "Hardcore Wipe".to_string(),
+            unknown => mp_text(unknown),
+        }
+    }
     /// SERVER rows are server edit, CONNECT, BACK; entering the stage parks
     /// on CONNECT because the persisted host is usually already correct.
     pub(crate) const MP_SERVER_CONNECT_ROW: usize = 1;
@@ -44,6 +53,7 @@ impl GameApp {
             lane: MpLane::Choose,
             exit_to_script: false,
             tuning: None,
+            death_policy: "manual_respawn".to_string(),
             installed_mission_version: 0,
             list_job: None,
             join_job: None,
@@ -340,6 +350,7 @@ impl GameApp {
                 );
                 join.roster = client.accept.roster.clone();
                 join.ready = false;
+                join.death_policy = client.accept.death_policy.clone();
                 join.installed_mission_version = client.mission_sync_version();
                 join.client = Some(client);
                 true
@@ -642,9 +653,12 @@ impl GameApp {
             return;
         }
         self.preflight_mp_loadout = true;
+        if let Some(flow) = self.preflight_flow.as_mut() {
+            flow.loading_interstitial = false;
+        }
         // Aircraft selection is a lobby permission. When allowed, the
-        // preflight walk keeps its aircraft page - but the rows come from
-        // the embedded shared roster, not the local helicopters.cfg, so
+        // preflight walk keeps its aircraft page - the rows come from the
+        // baked roster every peer and the server compile identically, so
         // every peer picks from exactly the ids the server resolves. The
         // working selection initializes from the server-mirrored roster
         // entry rather than the local single-player selection.
@@ -765,6 +779,7 @@ impl GameApp {
                     lane: join.lane,
                     exit_to_script: join.exit_to_script,
                     tuning: join.tuning,
+                    death_policy: join.death_policy.clone(),
                     installed_mission_version: join.installed_mission_version,
                     list_job: None,
                     join_job: None,
@@ -800,6 +815,9 @@ impl GameApp {
                     crate::net_client::parse_gameplay_tuning(&snapshot["gameplay_tuning"])
                 {
                     join.tuning = t;
+                }
+                if let Some(death_policy) = snapshot["death_policy"].as_str() {
+                    join.death_policy = death_policy.to_string();
                 }
             }
         }
@@ -1091,6 +1109,10 @@ impl GameApp {
                         format!("  |bMission|w {}", mp_text(&client.accept.mission_ref)),
                         None,
                     ));
+                    lines.push((
+                        format!("  |bRespawn rule|w {}", Self::death_policy_label(&join.death_policy)),
+                        None,
+                    ));
                     if client.mission_download_active() {
                         lines.push(("  |yDownloading updated mission bundle…".to_string(), None));
                     } else if let Some(error) = client.mission_sync_error() {
@@ -1109,10 +1131,11 @@ impl GameApp {
                     };
                     lines.push((
                         format!(
-                            "  |w{}|b  slot {}  {}  |d{}",
+                            "  |w{}|b  slot {}  {}  |w{}  |d{}",
                             mp_text(&entry.name),
                             entry.slot,
                             flag,
+                            aircraft_summary(entry.aircraft.as_deref()),
                             loadout_summary(entry.loadout)
                         ),
                         None,
@@ -1435,10 +1458,11 @@ impl GameApp {
                 320,
                 200,
                 &format!(
-                    "SLOT {}  {:<8} {} {}",
+                    "SLOT {}  {:<8} {} {} {}",
                     entry.slot,
                     entry.name,
                     flag,
+                    aircraft_summary(entry.aircraft.as_deref()),
                     loadout_summary(entry.loadout)
                 ),
                 roster_y,

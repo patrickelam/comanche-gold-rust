@@ -9,44 +9,10 @@ use cg_render::draw2d::{
     fill_rect_edges_indexed,
 };
 
-/// Semantic paint slots available to cockpit vector plans. Keeping plans in
-/// semantic colors lets each aircraft profile tune material and illumination
-/// colors without duplicating geometry.
-// Some slots are consumed inside reusable composite primitives rather than as
-// top-level Apache-plan paints; retain the complete semantic palette for new
-// cockpit profiles without forcing each profile to use every slot.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Paint {
-    Black,
-    PanelDark,
-    Panel,
-    PanelLight,
-    Edge,
-    Rubber,
-    Green,
-    GreenDim,
-    Amber,
-    Red,
-    White,
-}
-
-/// RGB theme resolved into the mission palette. The values are presentation
-/// colors only; palette matching remains resolution- and mission-dependent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CockpitTheme {
-    pub black: [u8; 3],
-    pub panel_dark: [u8; 3],
-    pub panel: [u8; 3],
-    pub panel_light: [u8; 3],
-    pub edge: [u8; 3],
-    pub rubber: [u8; 3],
-    pub green: [u8; 3],
-    pub green_dim: [u8; 3],
-    pub amber: [u8; 3],
-    pub red: [u8; 3],
-    pub white: [u8; 3],
-}
+/// Semantic paint slots and RGB themes are the cg-aircraft content types:
+/// the per-aircraft cockpit compositions are authored against them in the
+/// content crate, and this renderer consumes the exact same definitions.
+pub(crate) use cg_aircraft::cockpit::{CockpitTheme, Paint};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pens {

@@ -51,6 +51,7 @@ export interface MissionInfo {
   stem: string;
   title: string;
   placements: number;
+  mission_type: number;
   saved: boolean;
 }
 
@@ -309,6 +310,10 @@ export interface LobbyState {
    *  (`modifiers.custom_flags["enhanced_cannon"]`); joiners need the
    *  matching client capability. */
   enhanced_cannon?: boolean;
+  /** Gameplay GPS-Hellfire loadout replacement locked into START
+   *  (`modifiers.custom_flags["enhanced_hellfires"]`); joiners need the
+   *  matching client capability. */
+  enhanced_hellfires?: boolean;
   /** Visual permission: clients may enable local extended render distance. */
   allow_enhanced_render_distance?: boolean;
   /** Gameplay permission: players may select non-Comanche aircraft in the
@@ -318,6 +323,8 @@ export interface LobbyState {
   /** Effective gameplay tuning profile (`modifiers.tuning` wire shape),
    *  present only while non-stock. Editable by admins while Waiting. */
   gameplay_tuning?: GameplayTuning | null;
+  /** Respawn/death ruleset locked into START; editable while Waiting. */
+  death_policy?: string;
 }
 
 /** `GET /api/lobbies/{id}/players` — poll-friendly live roster feed. */
@@ -337,6 +344,7 @@ export interface LobbyDefaults {
   modifiers?: Record<string, unknown>;
   enhanced_rockets: boolean;
   enhanced_cannon: boolean;
+  enhanced_hellfires: boolean;
   allow_enhanced_render_distance: boolean;
   allow_aircraft_selection: boolean;
   gameplay_tuning?: GameplayTuning | null;

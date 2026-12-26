@@ -41,7 +41,7 @@ fn tool_table() -> Vec<(&'static str, &'static str, &'static str)> {
         ("save_mission", WRITE, "Persist mission files to <data>/missions/<stem>/ for hosting"),
         ("list_lobbies", LOBBY, "List active game lobbies"),
         ("create_lobby", LOBBY, "Create a game lobby for a retail or custom mission; omitted gameplay settings inherit the last-used server defaults"),
-        ("update_lobby", LOBBY, "Update a waiting lobby's settings (enhanced_rockets, enhanced_cannon, allow_enhanced_render_distance, gameplay_tuning)"),
+        ("update_lobby", LOBBY, "Update a waiting lobby's mode/mission pair and gameplay settings (death policy, enhancements, render distance, aircraft selection, gameplay_tuning)"),
         ("stop_lobby", LOBBY, "Stop a running lobby back to waiting"),
         ("restart_lobby", LOBBY, "Restart a lobby's mission: stop the epoch, refresh the custom mission bundle, return to waiting for a fresh tick-0 start"),
     ]
@@ -305,8 +305,14 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             let mission_ref = arg_str(args, "mission")
                 .ok_or("mission required (retail:<stem> or custom:<id>)")?
                 .to_string();
-            let bytes = api::mission_bundle_pub(state, &mission_ref)?;
+            let (mission_doc, bytes) = api::mission_document_and_bundle_pub(state, &mission_ref)?;
             let defaults = state.lobby_defaults();
+            let mode = arg_str(args, "mode").map(str::to_string).unwrap_or_else(|| defaults.mode.clone());
+            crate::lobby::validate_mode_mission_compatibility(
+                &mode,
+                mission_doc.header.mission_type,
+                &mission_ref,
+            )?;
             let tuning_json = args.get("gameplay_tuning").or(defaults.gameplay_tuning.as_ref());
             let gameplay_tuning = crate::lobby::gameplay_tuning_option_from_json(tuning_json)?;
             let modifiers = match args.get("modifiers") {
@@ -315,7 +321,7 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             };
             let lobby = state.lobbies.create(NewLobby {
                 name: arg_str(args, "name").unwrap_or("MCP Lobby").to_string(),
-                mode: arg_str(args, "mode").map(str::to_string).unwrap_or_else(|| defaults.mode.clone()),
+                mode,
                 min_players: args
                     .get("min_players")
                     .and_then(|value| value.as_u64())
@@ -329,6 +335,7 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
                 join_password: arg_str(args, "join_password").map(str::to_string),
                 mission_ref,
                 mission_bytes: bytes,
+                mission_type: mission_doc.header.mission_type,
                 modifiers,
                 enhanced_rockets: args
                     .get("enhanced_rockets")
@@ -338,6 +345,10 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
                     .get("enhanced_cannon")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(defaults.enhanced_cannon),
+                enhanced_hellfires: args
+                    .get("enhanced_hellfires")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(defaults.enhanced_hellfires),
                 allow_enhanced_render_distance: args
                     .get("allow_enhanced_render_distance")
                     .and_then(|value| value.as_bool())
@@ -363,8 +374,8 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             if lobby.is_running() {
                 return Err("lobby is running — settings are fixed at START".into());
             }
-            // Validate the tuning profile before any mutation so a bad
-            // payload leaves the lobby untouched.
+            // Validate every requested field before mutation so a malformed
+            // multi-field edit leaves the lobby untouched.
             let tuning = match args.get("gameplay_tuning") {
                 Some(value) if !value.is_null() => {
                     Some(crate::lobby::gameplay_tuning_from_json(value)?)
@@ -372,20 +383,54 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
                 Some(_) => Some(cg_core::sim::GameplayTuning::stock()),
                 None => None,
             };
-            let updates_gameplay_defaults = args.get("gameplay_tuning").is_some()
+            let mode_update = args.get("mode").and_then(|value| value.as_str()).map(str::to_string);
+            let mission_update = match args.get("mission").and_then(|value| value.as_str()) {
+                Some(mission_ref) => {
+                    let (doc, bytes) = api::mission_document_and_bundle_pub(state, mission_ref)?;
+                    Some((mission_ref.to_string(), bytes, doc.header.mission_type))
+                }
+                None => None,
+            };
+            if mode_update.is_some() || mission_update.is_some() {
+                let mission_type = mission_update
+                    .as_ref()
+                    .map(|(_, _, mission_type)| *mission_type)
+                    .unwrap_or_else(|| lobby.mission_type());
+                let effective_mode = mode_update.clone().unwrap_or_else(|| lobby.mode());
+                let effective_mission_ref = mission_update
+                    .as_ref()
+                    .map(|(mission_ref, _, _)| mission_ref.clone())
+                    .unwrap_or_else(|| lobby.mission_ref());
+                crate::lobby::validate_mode_mission_compatibility(
+                    &effective_mode,
+                    mission_type,
+                    &effective_mission_ref,
+                )?;
+            }
+            let updates_gameplay_defaults = args.get("mode").is_some()
+                || args.get("death_policy").is_some()
+                || args.get("gameplay_tuning").is_some()
                 || args.get("enhanced_rockets").is_some()
                 || args.get("enhanced_cannon").is_some()
+                || args.get("enhanced_hellfires").is_some()
                 || args.get("allow_enhanced_render_distance").is_some()
                 || args.get("allow_aircraft_selection").is_some();
-            if let Some(tuning_profile) = tuning {
-                lobby.update_gameplay_tuning(tuning_profile)?;
-            }
-            lobby.update_enhancements(
-                args.get("enhanced_rockets").and_then(|value| value.as_bool()),
-                args.get("enhanced_cannon").and_then(|value| value.as_bool()),
-                args.get("allow_enhanced_render_distance").and_then(|value| value.as_bool()),
-                args.get("allow_aircraft_selection").and_then(|value| value.as_bool()),
-            )?;
+            let lobby = state.lobbies.update(lobby_id, crate::lobby::AdminLobbyUpdate {
+                mode: mode_update,
+                mission: mission_update,
+                gameplay_tuning: tuning,
+                death_policy: args.get("death_policy").and_then(|value| value.as_str()).map(str::to_string),
+                enhanced_rockets: args.get("enhanced_rockets").and_then(|value| value.as_bool()),
+                enhanced_cannon: args.get("enhanced_cannon").and_then(|value| value.as_bool()),
+                enhanced_hellfires: args.get("enhanced_hellfires").and_then(|value| value.as_bool()),
+                allow_enhanced_render_distance: args
+                    .get("allow_enhanced_render_distance")
+                    .and_then(|value| value.as_bool()),
+                allow_aircraft_selection: args
+                    .get("allow_aircraft_selection")
+                    .and_then(|value| value.as_bool()),
+                ..Default::default()
+            })?;
             if updates_gameplay_defaults {
                 if let Err(e) = state.remember_lobby_defaults(&lobby) {
                     crate::logging::log(&format!(
@@ -396,8 +441,12 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             }
             Ok(CallOut::Json(json!({
                 "ok": true,
+                "mode": lobby.mode(),
+                "mission": lobby.mission_ref(),
+                "death_policy": lobby.death_policy(),
                 "enhanced_rockets": lobby.enhanced_rockets(),
                 "enhanced_cannon": lobby.enhanced_cannon(),
+                "enhanced_hellfires": lobby.enhanced_hellfires(),
                 "allow_enhanced_render_distance": lobby.allow_enhanced_render_distance(),
                 "allow_aircraft_selection": lobby.allow_aircraft_selection(),
                 "gameplay_tuning": lobby
@@ -418,7 +467,8 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<CallOut,
             // custom missions so post-creation edits are what peers get.
             let mission_ref = lobby.mission_ref();
             let new_bundle = if mission_ref.starts_with("custom:") {
-                Some(api::mission_bundle_pub(state, &mission_ref)?)
+                let (doc, bytes) = api::mission_document_and_bundle_pub(state, &mission_ref)?;
+                Some((bytes, doc.header.mission_type))
             } else {
                 None
             };

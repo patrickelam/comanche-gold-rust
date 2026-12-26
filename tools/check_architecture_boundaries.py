@@ -17,6 +17,7 @@ ENGINE = ROOT / "engine" / "crates"
 CORE = ENGINE / "cg-core" / "src"
 CORE_SIM = CORE / "sim.rs"
 MISSION = ENGINE / "cg-mission" / "src"
+AIRCRAFT = ENGINE / "cg-aircraft" / "src"
 RENDER = ENGINE / "cg-render" / "src"
 MISSION_BUILD = ENGINE / "cg-mission-build" / "src"
 SHELL = ENGINE / "cg-shell" / "src"
@@ -80,6 +81,7 @@ def check_lower_crate_boundaries() -> None:
     """Catch reverse dependencies and host-environment leakage in lower crates."""
     manifest_rules = [
         (ENGINE / "cg-mission" / "Cargo.toml", ("cg-core", "cg-render", "cg-shell", "comanche")),
+        (ENGINE / "cg-aircraft" / "Cargo.toml", ("cg-render", "cg-shell", "comanche", "cg-tools")),
         (ENGINE / "cg-render" / "Cargo.toml", ("cg-shell", "comanche")),
         (ENGINE / "cg-mission-build" / "Cargo.toml", ("cg-shell", "comanche", "cg-tools")),
         (ENGINE / "cg-shell" / "Cargo.toml", ("comanche",)),
@@ -96,6 +98,12 @@ def check_lower_crate_boundaries() -> None:
 
     source_rules = [
         (MISSION, ("cg_core", "cg_render", "cg_shell", "comanche"), "cg-mission"),
+        # `comanche` is absent from cg-aircraft's forbidden source references
+        # on purpose: the crate's Comanche-airframe module is named
+        # `comanche`, so `comanche::SPEC` is intra-crate module syntax the
+        # textual checker cannot distinguish from a crate path. The manifest
+        # rule above still forbids a real dependency edge.
+        (AIRCRAFT, ("cg_render", "cg_shell", "cg_tools"), "cg-aircraft"),
         (RENDER, ("cg_shell", "comanche"), "cg-render"),
         (MISSION_BUILD, ("cg_shell", "comanche", "cg_tools"), "cg-mission-build"),
         (SHELL, ("comanche",), "cg-shell"),
@@ -113,7 +121,7 @@ def check_lower_crate_boundaries() -> None:
             for crate_name in forbidden:
                 if references_crate(text, crate_name):
                     failures.append(f"{rel}: {crate_label} references upstream crate `{crate_name}`")
-            if crate_label in {"cg-mission", "cg-core", "cg-mission-build"}:
+            if crate_label in {"cg-mission", "cg-core", "cg-mission-build", "cg-aircraft"}:
                 production_text = text.split("#[cfg(test)]", 1)[0]
                 for label, pattern in environment_patterns.items():
                     if pattern.search(production_text):

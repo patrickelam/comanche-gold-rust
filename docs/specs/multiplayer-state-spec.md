@@ -15,7 +15,7 @@ The retail lobby is a DirectPlay session, not a central server:
 | Decision | Oracle evidence | This server's policy |
 |---|---|---|
 | Start | The host's `Start Game` handshake needs at least two players and a nonzero OR of roster mode flags; a non-shortcut mission-selection branch exchanges tokens afterward. This is not a unanimous READY vote. | Every joined player must explicitly ready and verify the exact mission bundle hash; a start request freezes a roster, mission hash, modifiers, and epoch. One-player lobbies are a server extension. |
-| Mid-mission death | A multi-player death calls the farthest-candidate respawn selector; it is not a match-wide wipe by default. | The server applies the epoch's `death_policy` after each sim step; `manual_respawn` is the default and `oracle_respawn` reproduces the automatic farthest-candidate respawn. |
+| Mid-mission death | A multi-player death calls the farthest-candidate respawn selector; it is not a match-wide wipe by default. | The server applies the epoch's `death_policy` after each sim step; `manual_respawn` is the default. It uses the same farthest-candidate respawn selector but requires an explicit respawn input, so the oracle's fully automatic respawn is not a selectable policy. |
 | End and debrief | `0x0f` objective-end and `0x0e` debrief-exit are in-band control tags, not dedicated end-result packets. Rankings are local menu output. | The server-owned sim reaches the terminal state; the server emits one `MISSION_RESULT` and returns the lobby to `waiting`. |
 | Disconnect | BAR0 `DISC` sends the four-byte type-5 `DIE`; its receiver takes the session/frontend cleanup path. | The departed lane is neutralized inside the server sim and survivors continue without a departure boundary negotiation. |
 | Restart/rematch | Multiplayer in-game restart is gated off; no result quorum or same-socket rematch has been established in the decoded application handlers. | Administrator reset, and a fresh `START` epoch for rematch, are server features. |
@@ -67,22 +67,24 @@ network transport:
 - The epoch's `death_policy` (locked into `START` as
   `modifiers.death_policy`) selects the post-step death rule applied by
   the server epoch driver:
-  - `manual_respawn` (default): a dead lane respawns only when its
-    control record carries the respawn-request command after the
-    12-tick death delay; with no respawn candidates, any death is a
-    shared loss.
-  - `oracle_respawn`: dead lanes respawn automatically after the
-    12-tick delay at the farthest-candidate point; with no respawn
-    candidates, any death is a shared loss.
+  - `manual_respawn` (default; presented as “Infinite Respawns”): a dead
+    lane respawns only when its control record carries the respawn-request
+    command after the 12-tick death delay; with no respawn candidates, any
+    death is a shared loss.
   - `spectate_until_wipe`: dead lanes never respawn; loss occurs when
-    no player lane is alive.
+    no player lane is alive. After the local crash cinematic reaches its
+    terminal spin, the client pins the spectator camera to the wingman /
+    remote-player view for that death only.
   - `hardcore_wipe`: the first player death ends the mission in a
     shared loss.
-  The policy is fixed at `START` and cannot change mid-epoch. It applies
-  only to multi-lane epochs; a one-player epoch uses the
-  single-player death-to-debrief flow. An unrecognized policy value
-  follows the `oracle_respawn` rule rather than being silently
-  reinterpreted per peer.
+  The policy is editable while the lobby is waiting, fixed at `START`, and
+  cannot change mid-epoch. It applies only to multi-lane epochs; a
+  one-player epoch uses the single-player death-to-debrief flow. Lobby
+  creation and waiting-lobby edits reject unrecognized policy values. A
+  persisted legacy `oracle_respawn` lobby default migrates to
+  `manual_respawn` when server configuration loads; the epoch driver's
+  defensive fallback for an otherwise impossible unrecognized in-memory
+  value is also the `manual_respawn` rule.
 - Deterministic modifiers (`ammo_multiplier`, damage scales,
   `infinite_ammo`, `invulnerable_players`, `weather_override`,
   `custom_flags`, `death_policy`) are resolved once at epoch

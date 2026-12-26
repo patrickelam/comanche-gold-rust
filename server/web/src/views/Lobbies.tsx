@@ -61,13 +61,55 @@ function playerCountDefault(value: number | undefined, fallback: number): number
   return value !== undefined && Number.isInteger(value) && value >= 1 && value <= 10 ? value : fallback;
 }
 
+const DEATH_POLICY_LABELS: Record<string, string> = {
+  manual_respawn: "Infinite Respawns",
+  spectate_until_wipe: "Spectate Until Wipe",
+  hardcore_wipe: "Hardcore Wipe",
+};
+
+function normalizeDeathPolicy(value: unknown): string {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(DEATH_POLICY_LABELS, value)
+    ? value
+    : "manual_respawn";
+}
+
+function deathPolicyLabel(value: string | undefined): string {
+  return DEATH_POLICY_LABELS[normalizeDeathPolicy(value)];
+}
+
+/** The mission header byte is the gameplay authority: lobby modes are
+ *  selectors over compatible missions, never mission-conversion flags. */
+function lobbyModeForMissionType(missionType: number): string {
+  return missionType === 1 ? "melee" : "coop";
+}
+
+function missionMatchesMode(missionType: number, mode: string): boolean {
+  return lobbyModeForMissionType(missionType) === mode;
+}
+
+function missionsForMode<T extends { mission_type: number }>(missions: T[], mode: string): T[] {
+  return missions.filter((mission) => missionMatchesMode(mission.mission_type, mode));
+}
+
+function missionTypeForRef(retail: CatalogMission[], custom: MissionInfo[], missionRef: string): number | null {
+  if (missionRef.startsWith("retail:")) {
+    const stem = missionRef.slice("retail:".length);
+    return retail.find((mission) => mission.stem === stem)?.mission_type ?? null;
+  }
+  if (missionRef.startsWith("custom:")) {
+    const id = missionRef.slice("custom:".length);
+    return custom.find((mission) => mission.id === id)?.mission_type ?? null;
+  }
+  return null;
+}
+
 /** Create-dialog state seeded from the server's last-used lobby defaults.
  *  Name, mission, and password always start clean; reusable gameplay and
  *  session choices carry forward. */
 function createFormState(defaults: LobbyDefaults | null) {
   const modifiers = defaults?.modifiers ?? {};
   const mode = defaults?.mode === "melee" ? "melee" : "coop";
-  const deathPolicy = typeof modifiers.death_policy === "string" ? modifiers.death_policy : "manual_respawn";
+  const deathPolicy = normalizeDeathPolicy(modifiers.death_policy);
   return {
     name: "New Lobby",
     mode,
@@ -80,6 +122,7 @@ function createFormState(defaults: LobbyDefaults | null) {
     death_policy: deathPolicy,
     enhanced_rockets: defaults?.enhanced_rockets === true,
     enhanced_cannon: defaults?.enhanced_cannon === true,
+    enhanced_hellfires: defaults?.enhanced_hellfires === true,
     allow_enhanced_render_distance: defaults?.allow_enhanced_render_distance === true,
     allow_aircraft_selection: defaults?.allow_aircraft_selection === true,
   };
@@ -326,9 +369,13 @@ export default function Lobbies({ retail, custom, onError }: Props) {
 
   const detail = useMemo(() => lobbies.find((lobby) => lobby.lobby_id === selected) ?? null, [lobbies, selected]);
   const [nameDraft, setNameDraft] = useState("");
+  const [sessionEdit, setSessionEdit] = useState<{ mode: string; mission: string } | null>(null);
   useEffect(() => {
     setNameDraft(detail?.name ?? "");
   }, [detail?.lobby_id, detail?.name]);
+  useEffect(() => {
+    setSessionEdit(null);
+  }, [detail?.lobby_id]);
 
   // Live map data: the `.AI` catalog resolves placement categories/icons,
   // and the mission document itself (`retail:` and `custom:` refs both
@@ -428,6 +475,7 @@ export default function Lobbies({ retail, custom, onError }: Props) {
           : undefined,
         enhanced_rockets: createForm.enhanced_rockets,
         enhanced_cannon: createForm.enhanced_cannon,
+        enhanced_hellfires: createForm.enhanced_hellfires,
         allow_enhanced_render_distance: createForm.allow_enhanced_render_distance,
         allow_aircraft_selection: createForm.allow_aircraft_selection,
       });
@@ -441,6 +489,45 @@ export default function Lobbies({ retail, custom, onError }: Props) {
       creatingRef.current = false;
       setCreating(false);
     }
+  };
+
+  const createRetail = missionsForMode(retail, createForm.mode);
+  const createCustom = missionsForMode(custom, createForm.mode);
+  const editMode = sessionEdit?.mode ?? detail?.mode ?? "coop";
+  const editRetail = missionsForMode(retail, editMode);
+  const editCustom = missionsForMode(custom, editMode);
+  const editMission = sessionEdit?.mission ?? detail?.mission_ref ?? "";
+  const sessionEditDirty = detail != null && sessionEdit != null
+    && (sessionEdit.mode !== detail.mode || sessionEdit.mission !== detail.mission_ref);
+
+  const changeCreateMode = (mode: string) => {
+    setCreateForm((form) => {
+      const missionType = form.mission ? missionTypeForRef(retail, custom, form.mission) : null;
+      const missionCompatible = missionType != null && missionMatchesMode(missionType, mode);
+      return { ...form, mode, mission: missionCompatible ? form.mission : "" };
+    });
+  };
+
+  const changeSessionMode = (mode: string) => {
+    if (!detail) return;
+    const currentMission = sessionEdit?.mission ?? detail.mission_ref;
+    const missionType = missionTypeForRef(retail, custom, currentMission);
+    const missionCompatible = missionType != null && missionMatchesMode(missionType, mode);
+    setSessionEdit({ mode, mission: missionCompatible ? currentMission : "" });
+  };
+
+  const changeSessionMission = (mission: string) => {
+    if (!detail) return;
+    const nextEdit = { mode: editMode, mission };
+    setSessionEdit(nextEdit);
+    if (!mission) return;
+    void api
+      .updateLobby(detail.lobby_id, nextEdit)
+      .then(() => {
+        setSessionEdit(null);
+        refresh();
+      })
+      .catch((error) => onError(String(error instanceof Error ? error.message : error)));
   };
 
   return (
@@ -608,38 +695,75 @@ export default function Lobbies({ retail, custom, onError }: Props) {
               </tbody>
             </table>
             {detail.state === "waiting" && (
-              <label
-                className="flex items-center gap-2 text-xs"
-                title="Change the mission while waiting — every player's ready flag is cleared so they reconfirm under the new map"
+              <div
+                className="flex flex-wrap items-center gap-2 text-xs"
+                title="Pick the mode first, then a mission whose header supports it. Applying a mission/mode change clears every player's ready flag."
               >
+                <span className="text-neutral-500">mode:</span>
+                <select
+                  className="rounded border border-neutral-700 bg-neutral-800 px-1 py-0.5"
+                  value={editMode}
+                  onChange={(event) => changeSessionMode(event.target.value)}
+                >
+                  <option value="coop">co-op</option>
+                  <option value="melee">melee</option>
+                </select>
                 <span className="text-neutral-500">mission:</span>
                 <select
                   className="rounded border border-neutral-700 bg-neutral-800 px-1 py-0.5"
-                  value={detail.mission_ref}
-                  onChange={(event) =>
-                    void api
-                      .updateLobby(detail.lobby_id, { mission: event.target.value })
-                      .then(refresh)
-                      .catch((error) => onError(String(error.message ?? error)))
-                  }
+                  value={editMission}
+                  onChange={(event) => changeSessionMission(event.target.value)}
                 >
+                  <option value="">— pick {editMode === "melee" ? "melee" : "co-op"} mission —</option>
                   <optgroup label="Retail">
-                    {retail.map((mission) => (
+                    {editRetail.map((mission) => (
                       <option key={mission.stem} value={`retail:${mission.stem}`}>
                         {mission.stem} — {mission.title}
                       </option>
                     ))}
                   </optgroup>
                   <optgroup label="Custom">
-                    {custom.map((missionInfo) => (
+                    {editCustom.map((missionInfo) => (
                       <option key={missionInfo.id} value={`custom:${missionInfo.id}`}>
                         {missionInfo.stem} — {missionInfo.title}
                       </option>
                     ))}
                   </optgroup>
                 </select>
-              </label>
+                {sessionEditDirty && (
+                  <button
+                    onClick={() => setSessionEdit(null)}
+                    className="rounded border border-neutral-700 px-2 py-0.5"
+                  >
+                    Cancel
+                  </button>
+                )}
+                {sessionEdit && !sessionEdit.mission && (
+                  <span className="text-amber-400">choose a compatible mission</span>
+                )}
+              </div>
             )}
+            <div className="flex items-center gap-2 text-xs" title="What happens when a player dies — fixed at START, editable while Waiting">
+              <span className="text-neutral-500">respawn rule:</span>
+              {detail.state === "waiting" ? (
+                <select
+                  className="rounded border border-neutral-700 bg-neutral-800 px-1 py-0.5"
+                  value={normalizeDeathPolicy(detail.death_policy)}
+                  onChange={(event) =>
+                    void api
+                      .updateLobby(detail.lobby_id, { death_policy: event.target.value })
+                      .then(refresh)
+                      .catch((error) => onError(String(error.message ?? error)))
+                  }
+                >
+                  <option value="manual_respawn">Infinite Respawns</option>
+                  <option value="spectate_until_wipe">Spectate Until Wipe</option>
+                  <option value="hardcore_wipe">Hardcore Wipe</option>
+                </select>
+              ) : (
+                <span className="text-neutral-400">{deathPolicyLabel(detail.death_policy)}</span>
+              )}
+            </div>
             <div className="flex items-center gap-4 text-xs" title="Enhancements are fixed at START — editable only while Waiting">
               <span className="text-neutral-500">enhancements:</span>
               {detail.state === "waiting" ? (
@@ -669,6 +793,19 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                       }
                     />
                     enhanced cannon
+                  </label>
+                  <label className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={detail.enhanced_hellfires ?? false}
+                      onChange={(event) =>
+                        void api
+                          .updateLobby(detail.lobby_id, { enhanced_hellfires: event.target.checked })
+                          .then(refresh)
+                          .catch((error) => onError(String(error.message ?? error)))
+                      }
+                    />
+                    enhanced hellfires
                   </label>
                   <label className="flex items-center gap-1">
                     <input
@@ -706,6 +843,8 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                   {(detail.enhanced_rockets ?? false) ? "enhanced rockets" : "stock rockets"}
                   {" · "}
                   {(detail.enhanced_cannon ?? false) ? "enhanced cannon" : "stock cannon"}
+                  {" · "}
+                  {(detail.enhanced_hellfires ?? false) ? "enhanced hellfires" : "stock hellfires"}
                   {" · "}
                   {(detail.allow_enhanced_render_distance ?? false)
                     ? "render distance permitted"
@@ -790,31 +929,10 @@ export default function Lobbies({ retail, custom, onError }: Props) {
               value={createForm.name}
               onChange={(event) => setCreateForm({ ...createForm, name: event.target.value })}
             />
-            <select
-              className="w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-sm"
-              value={createForm.mission}
-              onChange={(event) => setCreateForm({ ...createForm, mission: event.target.value })}
-            >
-              <option value="">— pick mission —</option>
-              <optgroup label="Retail">
-                {retail.map((mission) => (
-                  <option key={mission.stem} value={`retail:${mission.stem}`}>
-                    {mission.stem} — {mission.title}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Custom">
-                {custom.map((missionInfo) => (
-                  <option key={missionInfo.id} value={`custom:${missionInfo.id}`}>
-                    {missionInfo.stem} — {missionInfo.title}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
             <div className="grid grid-cols-3 gap-2 text-xs">
               <label className="block">
                 <span className="block truncate text-neutral-400">mode</span>
-                <select className="mt-1 w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1" value={createForm.mode} onChange={(event) => setCreateForm({ ...createForm, mode: event.target.value })}>
+                <select className="mt-1 w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1" value={createForm.mode} onChange={(event) => changeCreateMode(event.target.value)}>
                   <option value="coop">co-op</option>
                   <option value="melee">melee</option>
                 </select>
@@ -828,6 +946,28 @@ export default function Lobbies({ retail, custom, onError }: Props) {
                 <input type="number" min={1} max={10} className="mt-1 w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1" value={createForm.max_players} onChange={(event) => setCreateForm({ ...createForm, max_players: Number(event.target.value) })} />
               </label>
             </div>
+            <select
+              className="w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-sm"
+              value={createForm.mission}
+              onChange={(event) => setCreateForm({ ...createForm, mission: event.target.value })}
+              title="Only missions whose header matches the selected mode are listed"
+            >
+              <option value="">— pick {createForm.mode === "melee" ? "melee" : "co-op"} mission —</option>
+              <optgroup label="Retail">
+                {createRetail.map((mission) => (
+                  <option key={mission.stem} value={`retail:${mission.stem}`}>
+                    {mission.stem} — {mission.title}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Custom">
+                {createCustom.map((missionInfo) => (
+                  <option key={missionInfo.id} value={`custom:${missionInfo.id}`}>
+                    {missionInfo.stem} — {missionInfo.title}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
             <p className="text-[10px] text-neutral-500">min 1 = solo-on-server session</p>
             <input
               className="w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-sm"
@@ -867,6 +1007,15 @@ export default function Lobbies({ retail, custom, onError }: Props) {
               <label className="flex items-center gap-1">
                 <input
                   type="checkbox"
+                  checked={createForm.enhanced_hellfires}
+                  onChange={(event) => setCreateForm({ ...createForm, enhanced_hellfires: event.target.checked })}
+                />
+                enhanced hellfires
+                <span className="text-neutral-500">(gameplay — all players need a capable client)</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
                   checked={createForm.allow_enhanced_render_distance}
                   onChange={(event) => setCreateForm({ ...createForm, allow_enhanced_render_distance: event.target.checked })}
                 />
@@ -898,14 +1047,13 @@ export default function Lobbies({ retail, custom, onError }: Props) {
               </label>
             )}
             <label className="block text-xs" title="What happens when a player dies — locked into the server simulation at mission start">
-              <span className="block truncate text-neutral-400">death policy</span>
+              <span className="block truncate text-neutral-400">respawn rule</span>
               <select
                 className="mt-1 w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1"
                 value={createForm.death_policy}
                 onChange={(event) => setCreateForm({ ...createForm, death_policy: event.target.value })}
               >
-                <option value="manual_respawn">Manual Respawn</option>
-                <option value="oracle_respawn">Oracle Respawn</option>
+                <option value="manual_respawn">Infinite Respawns</option>
                 <option value="spectate_until_wipe">Spectate Until Wipe</option>
                 <option value="hardcore_wipe">Hardcore Wipe</option>
               </select>

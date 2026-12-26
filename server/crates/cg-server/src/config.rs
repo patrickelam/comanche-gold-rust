@@ -90,6 +90,7 @@ pub struct LobbyDefaults {
     pub enhanced_rockets: bool,
     #[serde(alias = "advanced_cannon")]
     pub enhanced_cannon: bool,
+    pub enhanced_hellfires: bool,
     pub allow_enhanced_render_distance: bool,
     /// Gameplay permission: players may select non-Comanche aircraft.
     pub allow_aircraft_selection: bool,
@@ -108,6 +109,7 @@ impl Default for LobbyDefaults {
             modifiers: Modifiers::default(),
             enhanced_rockets: false,
             enhanced_cannon: false,
+            enhanced_hellfires: false,
             allow_enhanced_render_distance: false,
             allow_aircraft_selection: false,
             gameplay_tuning: None,
@@ -148,6 +150,9 @@ impl ServerData {
             .and_then(|contents| serde_json::from_str(&contents).ok())
             .unwrap_or_default();
         data.lobby_defaults.sync_mode = "modern".into();
+        if crate::proto::validate_death_policy(&data.lobby_defaults.modifiers.death_policy).is_err() {
+            data.lobby_defaults.modifiers.death_policy = "manual_respawn".into();
+        }
         data
     }
 

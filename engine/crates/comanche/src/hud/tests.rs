@@ -931,7 +931,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
 }
 
 #[test]
-fn rocket_sight_point_is_boresight_plus_vertical_launch_offset_only() {
+fn rocket_sight_point_is_boresight_plus_vertical_offset_when_yaw_lane_zero() {
     let mut player = test_player();
     player.yaw = 0x4000_0000;
     player.dynamics.rocket_pitch_offset = 0x0100_0000;
@@ -939,10 +939,11 @@ fn rocket_sight_point_is_boresight_plus_vertical_launch_offset_only() {
     let fixed = boresight_world_point(&player, camera, 0x100_0000);
     let rocket = rocket_sight_world_point(&player, camera, 0x100_0000);
 
-    // Byte inputs at 004b0a04..004b0a19 use the same yaw as the fixed
-    // 004afa16 reference: there is no horizontal convergence servo. The
-    // small horizontal magnitude reduction here is only the cosine effect
-    // of pitching the fixed-length reference vector upward.
+    // Stock byte inputs at 004b0a04..004b0a19 use the same yaw as the fixed
+    // 004afa16 reference: the oracle has no horizontal convergence servo and
+    // the host lane remains zero in stock mode. The small horizontal magnitude
+    // reduction here is only the cosine effect of pitching the fixed-length
+    // reference vector upward.
     assert!(
         fixed.0 < -0xf0_0000 && rocket.0 < -0xf0_0000,
         "same horizontal forward sign"
@@ -972,6 +973,25 @@ fn rocket_sight_point_is_boresight_plus_vertical_launch_offset_only() {
         rocket_sight_world_point(&player, camera, 0x100_0000),
         fixed,
         "with no lock the zero fire-control command returns the cue exactly to the fixed reference"
+    );
+}
+
+#[test]
+fn rocket_sight_point_includes_enhanced_horizontal_launch_offset() {
+    let mut player = test_player();
+    player.yaw = 0x1000_0000;
+    player.dynamics.rocket_yaw_offset = 0x0200_0000;
+    let camera = (player.x, player.z, player.alt);
+    let mut yawed = player.clone();
+    yawed.yaw = player
+        .yaw
+        .wrapping_add(player.dynamics.rocket_yaw_offset as u32);
+    yawed.dynamics.rocket_yaw_offset = 0;
+
+    assert_eq!(
+        rocket_sight_world_point(&player, camera, 0x100_0000),
+        boresight_world_point(&yawed, camera, 0x100_0000),
+        "the I-beam must project the same horizontal launch attitude the enhanced rocket consumes"
     );
 }
 

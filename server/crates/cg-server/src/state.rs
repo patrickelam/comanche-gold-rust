@@ -257,12 +257,13 @@ impl AppState {
         let mut server_data = self.data.lock().unwrap();
         let mut next_data = server_data.clone();
         next_data.lobby_defaults = crate::config::LobbyDefaults {
-            mode: lobby.mode.clone(),
+            mode: lobby.mode(),
             min_players: lobby.min_players,
             max_players: lobby.max_players,
-            modifiers: lobby.modifiers.clone(),
+            modifiers: lobby.modifiers(),
             enhanced_rockets: lobby.enhanced_rockets(),
             enhanced_cannon: lobby.enhanced_cannon(),
+            enhanced_hellfires: lobby.enhanced_hellfires(),
             allow_enhanced_render_distance: lobby.allow_enhanced_render_distance(),
             allow_aircraft_selection: lobby.allow_aircraft_selection(),
             gameplay_tuning: lobby

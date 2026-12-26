@@ -76,7 +76,10 @@ jobs:
       # behavior; dependencies can still import newer operating-system APIs
       # directly. Treat this as a conservative release gate. It intentionally
       # rejects those names anywhere in the import dump, including delay-load
-      # tables, until a concrete need for a guarded delay-load exists.
+      # tables, with exactly one exception: d3dcompiler_47.dll is an approved
+      # delay-load (see engine/.cargo/config.toml). Its D3DCompile import must
+      # appear exclusively inside a DelayImport scope, never in the regular
+      # import table the loader resolves at process start.
       - name: Verify Windows 7 import compatibility
         if: inputs.platform == 'windows-7-x64'
         shell: bash
@@ -87,12 +90,19 @@ jobs:
           imports=$("$readobj" --coff-imports "${{ inputs.binary_path }}")
           printf '%s\n' "$imports"
           forbidden_functions=(
+            CoDecrementMTAUsage
+            CoIncrementMTAUsage
             CreateFile2
             GetSystemTimePreciseAsFileTime
             GetTempPath2W
             GetThreadDescription
             IsWow64Process2
             ProcessPrng
+            RoActivateInstance
+            RoGetActivationFactory
+            RoInitialize
+            RoOriginateError
+            RoUninitialize
             SetThreadDescription
             WaitOnAddress
             WakeByAddressAll
@@ -104,8 +114,39 @@ jobs:
               exit 1
             fi
           done
-          if grep -Eiq 'Name: (API-MS-WIN-CRT-|API-MS-WIN-CORE-SYNCH-L1-2-0|BCRYPTPRIMITIVES|UCRTBASE|VCRUNTIME|MSVCP)' <<<"$imports"; then
+          if grep -Eiq 'Name: (API-MS-WIN-CRT-|API-MS-WIN-CORE-SYNCH-L1-2-0|API-MS-WIN-CORE-WINRT|BCRYPTPRIMITIVES|UCRTBASE|VCRUNTIME|MSVCP)' <<<"$imports"; then
             echo "error: Windows 7 artifact depends on a runtime or system DLL unavailable in Windows 7" >&2
+            exit 1
+          fi
+          # D3DCompile (wgpu-hal's DX12 shader-compilation fallback) is dead
+          # code on Windows 7 and must be reached only through the approved
+          # delay-load. llvm-readobj prints delay-loaded symbols inside
+          # Import blocks nested within their DelayImport block, so track
+          # scope with depth: an Import block only starts a regular-import
+          # scope when no DelayImport scope encloses it. A D3DCompile symbol
+          # outside a DelayImport scope - including any unrecognized dump
+          # structure - fails conservatively.
+          if ! awk '
+            /^[[:space:]]*DelayImport \{/ { scope = "delay"; depth = 1; next }
+            /^[[:space:]]*Import \{/ {
+              if (scope == "") { scope = "import" }
+              depth++
+              next
+            }
+            /^[[:space:]]*}/ {
+              depth--
+              if (depth <= 0) { scope = ""; depth = 0 }
+              next
+            }
+            /Symbol: D3DCompile \(/ {
+              if (scope != "delay") { bad = 1 }
+            }
+            END {
+              if (bad) exit 1
+              exit 0
+            }
+          ' <<<"$imports"; then
+            echo "error: Windows 7 artifact imports D3DCompile outside the approved delay-load table" >&2
             exit 1
           fi
 

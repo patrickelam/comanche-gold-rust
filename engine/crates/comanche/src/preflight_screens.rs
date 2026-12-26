@@ -123,8 +123,8 @@ enum PreflightAction {
     /// Host addition - loadout BACK returns to the aircraft page when it
     /// is live, to the map page otherwise.
     BackFromLoadout,
-    /// Host addition - aircraft-list selection moves, clamped never
-    /// wrapping, plus the mouse row pick.
+    /// Host addition - aircraft-list selection moves with wraparound at
+    /// the list ends, plus the mouse row pick.
     AircraftSelectPrev,
     AircraftSelectNext,
     AircraftPick(u8),
@@ -1425,6 +1425,11 @@ pub struct PreflightFlow {
     /// falls back to the bare screen-art composite (headless captures and
     /// missing frontend assets).
     pub loading_backdrop: Option<Vec<u8>>,
+    /// Whether completion routes through the mission-loading interstitial.
+    /// Ordinary launches keep the oracle splash/countdown; the multiplayer
+    /// lobby's loadout editor disables it because completion publishes the
+    /// selection and returns to the lobby rather than building a mission.
+    pub loading_interstitial: bool,
     /// Raw `.ORD` briefing text with FONTMGR escapes, rendered by the
     /// oracle text-box layout rather than the pre-paginated pages.
     pub briefing_text: String,
@@ -1481,6 +1486,7 @@ impl PreflightFlow {
             cursor_pos: None,
             loading_text,
             loading_backdrop: None,
+            loading_interstitial: true,
             briefing_text,
             map_art,
             screen_art: None,
@@ -1534,6 +1540,15 @@ impl PreflightFlow {
                 }
             }
         };
+        if !self.loading_interstitial && self.page == PreflightPage::Loading {
+            // The multiplayer loadout editor uses Launch as its completion
+            // signal, not as a mission launch: leave the flow parked behind
+            // the completed loadout exactly like the ordinary countdown tail,
+            // but produce that completion on the same input quantum.
+            self.page = PreflightPage::Loadout;
+            self.loading_ticks = 0;
+            return PreflightOutcome::Launch;
+        }
         // The map redraw's auto-pan runs whenever the modal stays on the
         // map page and no control's press latch is armed.
         if self.page == PreflightPage::Map && self.press_flash.is_none() {
@@ -1745,18 +1760,29 @@ impl PreflightFlow {
                 }
             }
             PreflightAction::AircraftSelectPrev => {
-                let next = self.aircraft_index.saturating_sub(1);
-                if next != self.aircraft_index {
-                    self.aircraft_index = next;
-                    self.aircraft_preview = None;
-                    self.loadout_band = None;
+                let row_count = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT);
+                if row_count > 0 {
+                    let next = if self.aircraft_index == 0 {
+                        row_count - 1
+                    } else {
+                        self.aircraft_index - 1
+                    };
+                    if next != self.aircraft_index {
+                        self.aircraft_index = next;
+                        self.aircraft_preview = None;
+                        self.loadout_band = None;
+                    }
                 }
             }
             PreflightAction::AircraftSelectNext => {
-                if self.aircraft_index + 1 < self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT) {
-                    self.aircraft_index += 1;
-                    self.aircraft_preview = None;
-                    self.loadout_band = None;
+                let row_count = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT);
+                if row_count > 0 {
+                    let next = (self.aircraft_index + 1) % row_count;
+                    if next != self.aircraft_index {
+                        self.aircraft_index = next;
+                        self.aircraft_preview = None;
+                        self.loadout_band = None;
+                    }
                 }
             }
             PreflightAction::AircraftPick(row) => {
@@ -2989,14 +3015,14 @@ impl PreflightFlow {
                 preview.height as i32,
             );
         }
-        // Nav rows: BACK white, NEXT green, ▲/▼ white unless clamped at a
-        // list end, «/»/1X/2X meaningless here and dim.
-        let last = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT).saturating_sub(1);
+        // Nav rows: BACK white, NEXT green, ▲/▼ white whenever the list
+        // can move, «/»/1X/2X meaningless here and dim.
+        let aircraft_can_move = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT) > 1;
         let rows = [
             ROW_WHITE,
             ROW_GREEN,
-            if self.aircraft_index > 0 { ROW_WHITE } else { ROW_DIM },
-            if self.aircraft_index < last { ROW_WHITE } else { ROW_DIM },
+            if aircraft_can_move { ROW_WHITE } else { ROW_DIM },
+            if aircraft_can_move { ROW_WHITE } else { ROW_DIM },
             ROW_DIM,
             ROW_DIM,
             ROW_DIM,
@@ -3718,6 +3744,20 @@ mod tests {
     }
 
     #[test]
+    fn disabled_loading_interstitial_completes_the_loadout_immediately() {
+        let mut flow = flow();
+        let mut loadout = LoadoutState::from_mission_header(&header(0));
+        flow.loading_interstitial = false;
+        flow.page = PreflightPage::Loadout;
+
+        let outcome = flow.update(Some(&mut loadout), None, &key_input(Key::Enter), &NO_MOUSE);
+
+        assert_eq!(outcome, PreflightOutcome::Launch);
+        assert_eq!(flow.page, PreflightPage::Loadout);
+        assert_eq!(flow.loading_ticks, 0);
+    }
+
+    #[test]
     fn loading_renders_the_inf_text_block_as_a_bottom_anchored_boxed_panel() {
         // The mission `.INF` `>TEXT` block renders through the same FONTMGR
         // vertical-menu path as boxed script records: persistent
@@ -3804,8 +3844,11 @@ mod tests {
         flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
         assert_eq!(flow.aircraft_index, 1);
         assert!(flow.aircraft_preview.is_none());
-        // Clamped at the last row, never wrapping.
+        // Arrow-down wraps from the last row to the first, and arrow-up
+        // wraps from the first row to the last.
         flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 0);
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowUp), &NO_MOUSE);
         assert_eq!(flow.aircraft_index, 1);
         flow.update(Some(&mut loadout), None, &key_input(Key::ArrowUp), &NO_MOUSE);
         assert_eq!(flow.aircraft_index, 0);

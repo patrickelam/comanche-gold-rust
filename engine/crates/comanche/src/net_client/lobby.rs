@@ -374,7 +374,7 @@ impl NetClient {
             // is mandatory for every lobby; the optional gameplay
             // tokens admit this client to lobbies whose START-locked
             // enhancements require them.
-            "capabilities": ["enhanced_rockets", "enhanced_cannon", "gameplay_tuning", "mission_sync", "loadout_selection", "aircraft_selection", cg_netproto::CAPABILITY_MULTIPLAYER, CAPABILITY_JOIN_AUTH],
+            "capabilities": ["enhanced_rockets", "enhanced_cannon", "enhanced_hellfires", "gameplay_tuning", "mission_sync", "loadout_selection", "aircraft_selection", cg_netproto::CAPABILITY_MULTIPLAYER, CAPABILITY_JOIN_AUTH],
             "modern_codec_version": cg_netproto::CODEC_VERSION,
         });
         let join_frame = Frame::json(ty::JOIN, join_value);
@@ -432,6 +432,10 @@ impl NetClient {
                     mission_ref: json["mission_ref"].as_str().unwrap_or_default().to_string(),
                     mission_sha256: json["mission_sha256"].as_str().unwrap_or_default().to_string(),
                     roster: parse_roster(&json["roster"]),
+                    death_policy: json["modifiers"]["death_policy"]
+                        .as_str()
+                        .unwrap_or("manual_respawn")
+                        .to_string(),
                     allow_enhanced_render_distance: json["allow_enhanced_render_distance"]
                         .as_bool()
                         .unwrap_or(false),
@@ -649,6 +653,9 @@ impl NetClient {
         }
         if let Some(mission_ref) = snapshot["mission_ref"].as_str() {
             self.accept.mission_ref = mission_ref.to_string();
+        }
+        if let Some(death_policy) = snapshot["death_policy"].as_str() {
+            self.accept.death_policy = death_policy.to_string();
         }
         let previous_sha = self.accept.mission_sha256.clone();
         if let Some(sha) = snapshot["mission_sha256"].as_str() {
@@ -1191,6 +1198,7 @@ mod tests {
                 "state": "waiting",
                 "mission_ref": "custom:new01",
                 "mission_sha256": sha,
+                "death_policy": "spectate_until_wipe",
                 "roster": [{"slot": 0, "name": "p", "ready": false, "mission_synced": false}],
             }))
             .unwrap(),
@@ -1198,6 +1206,7 @@ mod tests {
         assert_eq!(client.accept.lobby_name, "Renamed Lobby");
         assert_eq!(client.accept.mission_ref, "custom:new01");
         assert_eq!(client.accept.mission_sha256, sha);
+        assert_eq!(client.accept.death_policy, "spectate_until_wipe");
         assert!(client.mission_download_active());
         let request = read_frame(&mut server).unwrap().expect("mission request");
         assert_eq!(request.ty, ty::MISSION_REQUEST);
@@ -1551,7 +1560,7 @@ mod tests {
                 "tick": 0,
                 "epoch": 3,
                 "mission_sha256": "ab",
-                "modifiers": {"custom_flags": {"enhanced_rockets": true, "enhanced_cannon": true}},
+                "modifiers": {"custom_flags": {"enhanced_rockets": true, "enhanced_cannon": true, "enhanced_hellfires": true}},
                 "roster": [],
                 "allow_enhanced_render_distance": true,
                 "sync_mode": "modern",
@@ -1563,6 +1572,7 @@ mod tests {
             .expect("START parse");
         assert_eq!(start.modifiers.custom_flags["enhanced_rockets"], json!(true));
         assert_eq!(start.modifiers.custom_flags["enhanced_cannon"], json!(true));
+        assert_eq!(start.modifiers.custom_flags["enhanced_hellfires"], json!(true));
         assert!(start.allow_enhanced_render_distance);
         let session = NetSession::new(client, &start);
         assert!(session.allow_enhanced_render_distance);
@@ -1660,6 +1670,7 @@ mod tests {
             json!([
                 "enhanced_rockets",
                 "enhanced_cannon",
+                "enhanced_hellfires",
                 "gameplay_tuning",
                 "mission_sync",
                 "loadout_selection",

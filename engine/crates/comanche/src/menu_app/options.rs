@@ -37,6 +37,7 @@ impl GameApp {
     const OPTION_GPU_MSAA: usize = 21;
     const OPTION_GPU_FXAA: usize = 22;
     const OPTION_AIRCRAFT_SELECTION: usize = 23;
+    const OPTION_ENHANCED_HELLFIRES: usize = 24;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -188,6 +189,10 @@ impl GameApp {
                     adjust(Self::OPTION_ENHANCED_CANNON),
                 ),
                 (
+                    "Enhanced Hellfires".to_string(),
+                    adjust(Self::OPTION_ENHANCED_HELLFIRES),
+                ),
+                (
                     "Aircraft Selection".to_string(),
                     adjust(Self::OPTION_AIRCRAFT_SELECTION),
                 ),
@@ -250,6 +255,9 @@ impl GameApp {
             Self::OPTION_INVERT_YAW => on_off_label(self.keybinds.invert_yaw).to_string(),
             Self::OPTION_ENHANCED_ROCKETS => on_off_label(self.enhancements.enhanced_rockets).to_string(),
             Self::OPTION_ENHANCED_CANNON => on_off_label(self.enhancements.enhanced_cannon).to_string(),
+            Self::OPTION_ENHANCED_HELLFIRES => {
+                on_off_label(self.enhancements.enhanced_hellfires).to_string()
+            }
             Self::OPTION_AIRCRAFT_SELECTION => {
                 on_off_label(self.enhancements.allow_aircraft_selection).to_string()
             }
@@ -464,6 +472,10 @@ impl GameApp {
             }
             Self::OPTION_ENHANCED_CANNON => {
                 self.enhancements.enhanced_cannon = !self.enhancements.enhanced_cannon;
+                self.persist_enhancement_settings();
+            }
+            Self::OPTION_ENHANCED_HELLFIRES => {
+                self.enhancements.enhanced_hellfires = !self.enhancements.enhanced_hellfires;
                 self.persist_enhancement_settings();
             }
             Self::OPTION_AIRCRAFT_SELECTION => {

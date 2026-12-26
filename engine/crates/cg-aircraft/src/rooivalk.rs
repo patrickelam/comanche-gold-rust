@@ -1,14 +1,69 @@
-//! Denel Rooivalk cockpit profile.
+//! Denel Rooivalk.
 //!
-//! Original composition from cockpit reference photography: a wide continuous
+//! Flight/armament: power-rich at typical mission weight, best hot-and-high
+//! hover performance of the class. Full Mokopa/rocket stores capacity. No
+//! Hellfires for non-American airframes - rockets and Stingers only.
+//!
+//! Cockpit composition from reference photography: a wide continuous
 //! glareshield hood spanning the panel, two dominant landscape MFDs with
 //! dense bezel buttons, a striped warning/caution annunciator block on the
 //! left, a row of small analog standby gauges below the displays, and a
 //! clock plus backlit keypad on the right. The windscreen is a wide curved
 //! single-piece canopy with slim side pillars.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, ring, CockpitElement, CockpitLayout, CockpitPlan,
+    CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::sim::weapon_toggle;
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "rooivalk";
+pub const DISPLAY_NAME: &str = "Denel Rooivalk";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "ROOIVALK.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 16,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(20),
+        // robh_bod.3do: chin-gun attachment 7, pylon pair 5/6, outers estimated.
+        gun_mount_attachment: [0, -1057697, -951247],
+        ordnance_attachments: [
+            [-610220, 16056, -689537],
+            [607267, 16056, -689537],
+            [-976352, 16056, -689537],
+            [971627, 16056, -689537],
+        ],
+        // robh_bod header lower extent: 16.9 ft - deep belly/gear geometry.
+        gear_underside: gear_underside_for_depth(1480963),
+        gravity_bias: -1630,
+        lift_scale: scale(1.55),
+        cyclic_gain: 113050,
+        pedal_gain: 3763,
+        flapback_onset: 226016,
+        flapback_strong_onset: 243792,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.95),
+        turbulence_scale: scale(0.95),
+        ceiling_altitude: 132078633,
+        detection_scale: scale(0.92),
+        sensor_range_scale: scale(1.05),
+        gun_azimuth_min: -deg(90.0),
+        gun_azimuth_max: deg(90.0),
+        gun_elevation_min: -deg(40.0),
+        gun_elevation_max: deg(20.0),
+        disabled_weapons: weapon_toggle::HELLFIRES,
+        store_caps: caps(700, 76, 0),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const ROOIVALK_THEME: CockpitTheme = CockpitTheme {
     black: [5, 6, 8],
@@ -24,7 +79,7 @@ const ROOIVALK_THEME: CockpitTheme = CockpitTheme {
     white: [224, 224, 210],
 };
 
-pub(crate) const ROOIVALK_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 360,
@@ -34,42 +89,6 @@ pub(crate) const ROOIVALK_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn ring(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Ring { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -339,7 +358,7 @@ fn push_side_consoles(elements: &mut Vec<CockpitElement>) {
     }
 }
 
-pub(crate) fn rooivalk_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(160);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -351,10 +370,10 @@ pub(crate) fn rooivalk_plan() -> CockpitPlan {
     push_side_consoles(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: ROOIVALK_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: ROOIVALK_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -362,3 +381,16 @@ pub(crate) fn rooivalk_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

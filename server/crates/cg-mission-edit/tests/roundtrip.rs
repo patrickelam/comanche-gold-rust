@@ -652,3 +652,28 @@ fn place_unit_defaults_team_from_ai_template() {
     let diff = apply_op(&mut doc, &place(None), None).unwrap();
     assert_eq!(doc.placement(diff.placement_ids[0]).unwrap().team_bits, 0x00);
 }
+
+#[test]
+fn set_mission_meta_updates_mission_type_atomically() {
+    let mut doc = doc_blank();
+    apply_op(
+        &mut doc,
+        &EditOp::SetMissionMeta { stem: None, title: None, mission_type: Some(1) },
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc.header.mission_type, 1);
+
+    let before = doc.clone();
+    let err = apply_op(
+        &mut doc,
+        &EditOp::SetMissionMeta {
+            stem: Some("BADTYP".into()),
+            title: Some("invalid type".into()),
+            mission_type: Some(2),
+        },
+        None,
+    );
+    assert!(err.is_err());
+    assert_eq!(doc, before, "failed mission_type validation must not partially apply metadata edits");
+}

@@ -529,7 +529,7 @@ use super::*;
     fn enhanced_rockets_apply_symmetric_left_right_launch_offset() {
         // The horizontal channel mirrors the stock pitch solution: the same
         // relative-bearing azimuth that drives the cannon servo feeds a
-        // ±30°-clamped rocket yaw offset. Mirror-image targets must produce
+        // ±5°-clamped rocket yaw offset. Mirror-image targets must produce
         // equal-and-opposite settled offsets.
         let (left, left_player, _) = enhanced_rocket_fixture(-1);
         let (right, right_player, _) = enhanced_rocket_fixture(1);
@@ -556,8 +556,8 @@ use super::*;
             "symmetric targets must settle to equal-and-opposite offsets: {left_offset} vs {right_offset}"
         );
         assert!(
-            left_offset.abs() <= crate::sim::ordnance::ROCKET_YAW_LIMIT,
-            "yaw offset {} exceeds the ±30° bound",
+            left_offset.abs() <= crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT,
+            "yaw offset {} exceeds the ±5° bound",
             left_offset
         );
         // The desired lane tracks the same-sign azimuth solution the gun
@@ -573,13 +573,13 @@ use super::*;
     }
 
     #[test]
-    fn enhanced_rocket_yaw_offset_is_bounded_at_thirty_degrees() {
+    fn enhanced_rocket_yaw_offset_is_bounded_at_five_degrees() {
         // A target directly abeam produces a ~90° azimuth solution; the
-        // rocket yaw command must saturate at the ±30° bound, not follow
-        // the wider cannon azimuth clamp.
+        // rocket yaw command must saturate at the ±5° launch-aim bound, not
+        // follow the wider cannon azimuth clamp.
         let (mut sim, player, target_id) = enhanced_rocket_fixture(1);
         // Move the lockable target nearly abeam (~63° azimuth) so the
-        // solution exceeds the ±30° bound and must saturate.
+        // solution exceeds the ±5° bound and must saturate.
         sim.objects.get_mut(target_id).unwrap().x = 800 * 87_381;
         sim.objects.get_mut(target_id).unwrap().z = -400 * 87_381;
         {
@@ -593,20 +593,20 @@ use super::*;
         let player_dynamics = &sim.objects.get(player).unwrap().dynamics;
         assert_eq!(
             player_dynamics.desired_rocket_yaw_offset.abs(),
-            crate::sim::ordnance::ROCKET_YAW_LIMIT,
-            "~63° azimuth must saturate the ±30° desired bound"
+            crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT,
+            "~63° azimuth must saturate the ±5° desired bound"
         );
         assert!(
             player_dynamics.rocket_yaw_offset.abs() > 0,
             "abeam target must command a nonzero yaw offset"
         );
         assert!(
-            player_dynamics.rocket_yaw_offset.abs() <= crate::sim::ordnance::ROCKET_YAW_LIMIT,
+            player_dynamics.rocket_yaw_offset.abs() <= crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT,
             "slewed offset {} overshoots the bound",
             player_dynamics.rocket_yaw_offset
         );
         assert!(
-            player_dynamics.rocket_yaw_offset.abs() >= crate::sim::ordnance::ROCKET_YAW_LIMIT - crate::sim::ordnance::ROCKET_PITCH_BAND,
+            player_dynamics.rocket_yaw_offset.abs() >= crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT - crate::sim::ordnance::ROCKET_PITCH_BAND,
             "offset {} did not converge to the bound",
             player_dynamics.rocket_yaw_offset
         );
@@ -627,7 +627,7 @@ use super::*;
             player_object.dynamics.rocket_pitch_offset = 0;
             player_object.dynamics.desired_rocket_pitch_offset = crate::sim::ordnance::ROCKET_PITCH_LIMIT;
             player_object.dynamics.rocket_yaw_offset = 0;
-            player_object.dynamics.desired_rocket_yaw_offset = crate::sim::ordnance::ROCKET_YAW_LIMIT;
+            player_object.dynamics.desired_rocket_yaw_offset = crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT;
         }
         // Tick 0 is not an every-8 desired-write quantum, so the parked
         // commands survive into the servo chase.
@@ -659,11 +659,10 @@ use super::*;
     }
 
     #[test]
-    fn enhanced_rocket_launch_uses_nose_attitude_with_loft_bias() {
-        // Enhanced rockets launch on the nose attitude plus a fixed ~2°
-        // loft bias: the live fire-control pitch/yaw offsets stay computed
-        // on the launcher but are not consumed at spawn - the launch-lock
-        // tracker owns the correction in flight.
+    fn enhanced_rocket_launch_consumes_fire_control_offsets() {
+        // Enhanced rockets launch on fire-gate attitude plus the live,
+        // tightly clamped fire-control pitch/yaw offsets. There is no
+        // separate loft bias; in-flight tracking owns only the residual.
         let (mut sim, player, target_id) = enhanced_rocket_fixture(1);
         sim.step(&SimInputs {
             trigger: true,
@@ -676,6 +675,14 @@ use super::*;
                 || player_object.dynamics.rocket_pitch_offset != 0,
             "lateral target must leave a live aim offset on the launcher"
         );
+        let expected_launch_yaw = player_object
+            .dynamics
+            .fire_gate_yaw
+            .wrapping_add(player_object.dynamics.rocket_yaw_offset as u32);
+        let expected_launch_pitch = player_object
+            .dynamics
+            .fire_gate_pitch
+            .wrapping_add(player_object.dynamics.rocket_pitch_offset as u32);
         let rocket = sim
             .objects
             .iter()
@@ -687,19 +694,14 @@ use super::*;
         // unguided exact value.
         let angle_delta = |a: u32, b: u32| (a.wrapping_sub(b) as i32).abs();
         assert!(
-            angle_delta(rocket.yaw, player_object.dynamics.fire_gate_yaw)
+            angle_delta(rocket.yaw, expected_launch_yaw)
                 <= crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
-            "launch yaw = bare fire-gate yaw (within one guidance slew)"
+            "launch yaw = fire-gate yaw + rocket yaw offset (within one guidance slew)"
         );
         assert!(
-            angle_delta(
-                rocket.pitch,
-                player_object
-                    .dynamics
-                    .fire_gate_pitch
-                    .wrapping_add(crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_PITCH_BIAS as u32)
-            ) <= crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
-            "launch pitch = fire-gate pitch + loft bias (within one guidance slew)"
+            angle_delta(rocket.pitch, expected_launch_pitch)
+                <= crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
+            "launch pitch = fire-gate pitch + rocket pitch offset (within one guidance slew)"
         );
         let launch_yaw = rocket.yaw;
         let launch_pitch = rocket.pitch;
@@ -900,13 +902,27 @@ use super::*;
     #[test]
     fn enhanced_rocket_guidance_turn_rate_is_bounded() {
         // Per-tick attitude change never exceeds the guidance slew, in
-        // either axis, even against a ~63° initial bearing error.
+        // either axis, even against a ~63° initial bearing error. The slew
+        // itself is pinned at a 30% boost over the original enhanced rate.
+        assert_eq!(
+            crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
+            9_882_715 * 13 / 10,
+            "enhanced rocket guidance slew must carry the 30% turn-rate boost"
+        );
         let (mut sim, _player) = enhanced_guidance_sim();
         let target_id = guidance_target(&mut sim, 800 * 87_381, -400 * 87_381, 0);
         let rocket_index = fire_guided_rocket(&mut sim, Some(target_id));
         let mut last = rocket_attitude(&sim, rocket_index);
+        sim.step(&SimInputs::default());
+        let first = rocket_attitude(&sim, rocket_index);
+        assert_eq!(
+            (first.0.wrapping_sub(last.0) as i32).abs(),
+            crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
+            "large bearing error must saturate yaw at the boosted slew"
+        );
+        last = first;
         let mut saw_turn = false;
-        for _ in 0..48 {
+        for _ in 0..47 {
             sim.step(&SimInputs::default());
             let Some(rocket) = sim.objects.get_index(rocket_index) else { break };
             let now = (rocket.yaw, rocket.pitch);
@@ -922,6 +938,196 @@ use super::*;
             last = now;
         }
         assert!(saw_turn, "locked rocket must actually steer");
+    }
+
+    #[test]
+    fn enhanced_rocket_pitch_offset_is_bounded_at_five_degrees() {
+        // A steep high target must saturate the vertical launch correction
+        // at the same ±5° bound as the horizontal channel.
+        let units_per_foot = 87_381i64;
+        let mut sim = Sim::new();
+        spawn_player(&mut sim);
+        let player = sim.player.unwrap();
+        sim.enhanced_rockets = true;
+        sim.selected_weapon = WeaponSlot::Rockets;
+        let target_id = guidance_target(&mut sim, 0, -100 * units_per_foot, 200 * units_per_foot);
+        sim.current_target = Some(target_id);
+        sim.update_cannon_fire_control(true);
+        assert_eq!(
+            sim.objects.get(player).unwrap().dynamics.desired_rocket_pitch_offset,
+            crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_LIMIT,
+            "steep high target must saturate the ±5° pitch launch bound"
+        );
+    }
+
+    #[test]
+    fn enhanced_rocket_fire_control_refreshes_every_four_ticks() {
+        // Move the lock just after a refresh boundary. The old stock every-8
+        // lane would hold the stale solution for up to eight ticks; enhanced
+        // rockets must publish the reversal on the next four-tick boundary.
+        let (mut sim, player, target_id) = enhanced_rocket_fixture(1);
+        while sim.tick & 3 != 0 {
+            sim.step(&SimInputs::default());
+        }
+        let before = sim
+            .objects
+            .get(player)
+            .unwrap()
+            .dynamics
+            .desired_rocket_yaw_offset;
+        assert!(before != 0, "fixture must begin with a nonzero lateral solution");
+        sim.objects.get_mut(target_id).unwrap().x *= -1;
+        let mut refresh_step = None;
+        for step in 1..=4 {
+            sim.step(&SimInputs::default());
+            let now = sim
+                .objects
+                .get(player)
+                .unwrap()
+                .dynamics
+                .desired_rocket_yaw_offset;
+            if now != before {
+                refresh_step = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            refresh_step,
+            Some(4),
+            "rocket fire-control solution must refresh on the next four-tick boundary"
+        );
+    }
+
+    #[test]
+    fn enhanced_rocket_tracking_aims_at_fifty_five_percent_height() {
+        // Launch uses the 75%-height clearance point, but the airborne
+        // tracker must settle toward the lower 55% tracking point. A tall
+        // registered profile makes those two aim heights angularly distinct.
+        let units_per_foot = 87_381i64;
+        let (mut sim, _player) = enhanced_guidance_sim();
+        let target_id = guidance_target(&mut sim, 0, -600 * units_per_foot, 0);
+        let mut registration = test_registration(MoveFamily::GroundVehicle, None);
+        registration.collision = CollisionProfile {
+            coarse_radius: 25 * units_per_foot,
+            horizontal_radius: 25 * units_per_foot,
+            lower_extent: 0,
+            upper_extent: 100 * units_per_foot,
+        };
+        let tracking_profile = registration.collision;
+        sim.register_object_type(target_id, registration);
+        let rocket_index = fire_guided_rocket(&mut sim, Some(target_id));
+        for _ in 0..4 {
+            sim.step(&SimInputs::default());
+        }
+        let rocket = sim.objects.get_index(rocket_index).expect("rocket in flight");
+        let target = sim.objects.get(target_id).unwrap();
+        let pitch_error_for = |height_offset: i64| -> i32 {
+            let delta_x = i64::from(position_delta32(target.x, rocket.x));
+            let delta_z = i64::from(position_delta32(target.z, rocket.z));
+            let altitude_delta = i64::from(position_delta32(
+                target.alt + height_offset,
+                rocket.alt,
+            ));
+            let horizontal_distance = octagonal_hdist(delta_x, delta_z);
+            let (desired_pitch, _) = elevation32(altitude_delta, horizontal_distance);
+            (rocket.pitch as i32).wrapping_sub(desired_pitch).abs()
+        };
+        let tracking_error = pitch_error_for(tracking_profile.vertical_aim_tracking());
+        let upper_error = pitch_error_for(tracking_profile.vertical_aim_upper());
+        assert!(
+            tracking_error < upper_error,
+            "airborne tracker must be closer to the 55% point than the 75% launch point: tracking {tracking_error}, upper {upper_error}"
+        );
+    }
+
+    #[test]
+    fn enhanced_rocket_guidance_uses_soft_target_lead() {
+        // A stationary-structure test object can carry a nonzero velocity
+        // lane without integrating it. The tracker must steer toward the
+        // cheap extrapolated intercept point rather than the object's fixed
+        // current-position bearing.
+        let units_per_foot = 87_381i64;
+        let (mut sim, _player) = enhanced_guidance_sim();
+        let target_id = guidance_target(&mut sim, 0, -800 * units_per_foot, 0);
+        {
+            let target = sim.objects.get_mut(target_id).unwrap();
+            target.behavior = Behavior::Structure;
+            target.vx = 2 * units_per_foot;
+        }
+        let rocket_index = fire_guided_rocket(&mut sim, Some(target_id));
+        for _ in 0..24 {
+            sim.step(&SimInputs::default());
+        }
+        let rocket = sim.objects.get_index(rocket_index).expect("rocket in flight");
+        let target = sim.objects.get(target_id).unwrap();
+        let delta_x = i64::from(position_delta32(target.x, rocket.x));
+        let delta_z = i64::from(position_delta32(target.z, rocket.z));
+        let horizontal_distance = octagonal_hdist(delta_x, delta_z);
+        let lead_ticks = (horizontal_distance / crate::sim::ordnance::ROCKET_SOFT_LEAD_SPEED)
+            .min(crate::sim::ordnance::ROCKET_SOFT_LEAD_MAX_TICKS);
+        let pure_bearing = bearing32(delta_x, delta_z);
+        let lead_bearing = bearing32(delta_x + target.vx * lead_ticks, delta_z);
+        assert_ne!(
+            pure_bearing, lead_bearing,
+            "fixture velocity must make the soft-lead bearing distinct"
+        );
+        let yaw_error = |desired: u32| (rocket.yaw.wrapping_sub(desired) as i32).abs();
+        let pure_error = yaw_error(pure_bearing);
+        let lead_error = yaw_error(lead_bearing);
+        assert!(
+            lead_error < pure_error,
+            "guidance must track the soft-lead bearing more closely than the current-position bearing: lead {lead_error}, pure {pure_error}"
+        );
+    }
+
+    #[test]
+    fn enhanced_rocket_hits_nearly_aligned_locked_vehicle() {
+        // End-to-end smoke coverage for the enhanced package: a small
+        // in-clamp bearing error is corrected closely enough that the
+        // direct-hit rocket reaches the locked vehicle.
+        let units_per_foot = 87_381i64;
+        let (mut sim, _player) = enhanced_guidance_sim();
+        let target_id = guidance_target(&mut sim, 40 * units_per_foot, -800 * units_per_foot, 0);
+        sim.objects.get_mut(target_id).unwrap().flags |= object_flags::COLLIDABLE;
+        fire_guided_rocket(&mut sim, Some(target_id));
+        for _ in 0..180 {
+            sim.step(&SimInputs::default());
+            if sim.objects.get(target_id).map(|target| target.hull <= 0).unwrap_or(false) {
+                break;
+            }
+        }
+        assert!(
+            sim.objects.get(target_id).map(|target| target.hull <= 0).unwrap_or(false),
+            "enhanced rocket must convert a nearly aligned locked shot into a direct hit"
+        );
+    }
+
+    #[test]
+    fn enhanced_rocket_soft_lead_hits_crossing_locked_vehicle() {
+        // The same end-to-end shot against a manually integrated crossing
+        // target: the velocity lane is honest object units/tick, but the
+        // fixture moves the object itself so the test does not depend on a
+        // ground-AI behavior body.
+        let units_per_foot = 87_381i64;
+        let (mut sim, _player) = enhanced_guidance_sim();
+        let target_id = guidance_target(&mut sim, 0, -800 * units_per_foot, 0);
+        {
+            let target = sim.objects.get_mut(target_id).unwrap();
+            target.flags |= object_flags::COLLIDABLE;
+            target.vx = units_per_foot;
+        }
+        fire_guided_rocket(&mut sim, Some(target_id));
+        for _ in 0..180 {
+            if sim.objects.get(target_id).map(|target| target.hull <= 0).unwrap_or(false) {
+                break;
+            }
+            sim.objects.get_mut(target_id).unwrap().x += units_per_foot;
+            sim.step(&SimInputs::default());
+        }
+        assert!(
+            sim.objects.get(target_id).map(|target| target.hull <= 0).unwrap_or(false),
+            "soft lead must convert a crossing locked shot into a direct hit"
+        );
     }
 
     #[test]

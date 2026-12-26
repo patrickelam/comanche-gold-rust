@@ -1,13 +1,67 @@
-//! AH-1W Super Cobra cockpit profile.
+//! AH-1W Super Cobra.
 //!
-//! First-pass original composition using the airframe's 3DO canopy geometry:
-//! a narrow faceted greenhouse, paired center windscreen posts, angular side
-//! pillars, and an analog-dominant rear-cockpit panel. The two live display
-//! apertures remain part of the layout contract even though the historical
-//! aircraft was predominantly analog.
+//! Flight/armament: the power monster - best power-to-weight and top speed
+//! of the western types, worst service ceiling. Survivability is speed:
+//! small, light, thin-skinned. Wide-traverse turret. The AH-1W predates
+//! the glass era: its panel is dominated by analog instruments, which
+//! shows through in its simpler layout.
+//!
+//! Cockpit composition using the airframe's 3DO canopy geometry: a narrow
+//! faceted greenhouse, paired center windscreen posts, angular side
+//! pillars, and an analog-dominant rear-cockpit panel. The two live
+//! display apertures remain part of the layout contract even though the
+//! historical aircraft was predominantly analog.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "scobra";
+pub const DISPLAY_NAME: &str = "AH-1W Super Cobra";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "SCOBRA.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        base_hardpoints: 12,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(15),
+        // coah_bod.3do: chin-turret attachment 7, pylon pair 5/6, outers estimated.
+        gun_mount_attachment: [0, -1134732, -808120],
+        ordnance_attachments: [
+            [-409670, -168872, -738588],
+            [411848, -168872, -738588],
+            [-655472, -168872, -738588],
+            [658957, -168872, -738588],
+        ],
+        // coah_bod header lower extent: 17.3 ft - deepest of the roster.
+        gear_underside: gear_underside_for_depth(1508443),
+        gravity_bias: -1562,
+        lift_scale: scale(1.7),
+        cyclic_gain: 113050,
+        pedal_gain: 3942,
+        flapback_onset: 257274,
+        flapback_strong_onset: 277508,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(1.05),
+        ceiling_altitude: 79838577,
+        detection_scale: scale(0.88),
+        sensor_range_scale: scale(1.08),
+        gun_azimuth_min: -deg(110.0),
+        gun_azimuth_max: deg(110.0),
+        gun_elevation_min: -deg(50.0),
+        gun_elevation_max: deg(21.0),
+        store_caps: caps(750, 76, 8),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const COBRA_THEME: CockpitTheme = CockpitTheme {
     black: [4, 6, 7],
@@ -23,7 +77,7 @@ const COBRA_THEME: CockpitTheme = CockpitTheme {
     white: [220, 218, 196],
 };
 
-pub(crate) const SCOBRA_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 360,
@@ -33,60 +87,6 @@ pub(crate) const SCOBRA_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn ring(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Ring { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -288,7 +288,7 @@ fn push_side_equipment(elements: &mut Vec<CockpitElement>) {
     }
 }
 
-pub(crate) fn scobra_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(128);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -296,10 +296,10 @@ pub(crate) fn scobra_plan() -> CockpitPlan {
     push_side_equipment(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: SCOBRA_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: SCOBRA_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -307,3 +307,16 @@ pub(crate) fn scobra_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

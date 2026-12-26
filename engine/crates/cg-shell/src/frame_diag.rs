@@ -30,6 +30,7 @@ pub const STAGE_AUDIO_UPDATE: &str = "audio_update_us";
 pub const STAGE_ADVANCE: &str = "advance_us";
 pub const STAGE_MISSION_RENDER: &str = "mission_render_us";
 pub const STAGE_CONVERT_UPLOAD: &str = "convert_upload_us";
+pub const STAGE_GPU_WORLD: &str = "gpu_world_us";
 pub const STAGE_PRESENT: &str = "present_us";
 
 const STAGES: &[&str] = &[
@@ -50,6 +51,7 @@ const STAGES: &[&str] = &[
     STAGE_ADVANCE,
     STAGE_MISSION_RENDER,
     STAGE_CONVERT_UPLOAD,
+    STAGE_GPU_WORLD,
     STAGE_PRESENT,
 ];
 
@@ -96,6 +98,7 @@ pub struct ShellFrameTiming {
     pub advance: std::time::Duration,
     pub render: std::time::Duration,
     pub convert_upload: std::time::Duration,
+    pub gpu_world: std::time::Duration,
     pub present: std::time::Duration,
 }
 
@@ -457,6 +460,7 @@ pub fn finish_frame(shell: ShellFrameTiming) {
     *active.stages.entry(STAGE_ADVANCE).or_insert(0) += shell.advance.as_micros() as u64;
     *active.stages.entry(STAGE_MISSION_RENDER).or_insert(0) += shell.render.as_micros() as u64;
     *active.stages.entry(STAGE_CONVERT_UPLOAD).or_insert(0) += shell.convert_upload.as_micros() as u64;
+    *active.stages.entry(STAGE_GPU_WORLD).or_insert(0) += shell.gpu_world.as_micros() as u64;
     *active.stages.entry(STAGE_PRESENT).or_insert(0) += shell.present.as_micros() as u64;
     active.metrics.insert("quanta", i64::from(shell.quanta));
     active.metrics.insert("catchup_quanta", i64::from(shell.catchup_quanta));

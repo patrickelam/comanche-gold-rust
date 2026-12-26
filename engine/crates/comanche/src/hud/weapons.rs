@@ -375,10 +375,14 @@ pub fn boresight_world_point(
 }
 
 /// Rocket steering-cue point, oracle 004b0800 state 1 bytes
-/// 004b0a04..004b0a19. The orientation input is
+/// 004b0a04..004b0a19. The stock oracle orientation input is
 /// `DAT_00480d80 + DAT_00476d80` for pitch - airframe pitch plus the live
 /// vertical rocket launch-offset servo - exactly airframe yaw for azimuth,
-/// and zero roll. There is deliberately no horizontal convergence channel.
+/// and zero roll. Stock has no horizontal convergence channel, so the
+/// horizontal lane is always zero there. The enhanced-rocket host channel
+/// reuses that same zeroed lane for its small horizontal launch offset;
+/// adding it here makes the I-beam show the actual launch attitude while
+/// leaving the stock projection unchanged.
 pub fn rocket_sight_world_point(
     player: &Object,
     camera_position: (i64, i64, i64),
@@ -387,7 +391,10 @@ pub fn rocket_sight_world_point(
     let pitch = player
         .pitch
         .wrapping_add(player.dynamics.rocket_pitch_offset as u32);
-    oriented_sight_world_point(camera_position, distance, pitch, player.yaw)
+    let yaw = player
+        .yaw
+        .wrapping_add(player.dynamics.rocket_yaw_offset as u32);
+    oriented_sight_world_point(camera_position, distance, pitch, yaw)
 }
 
 /// Fixed pitch bias magnitude in the cannon sight projection,

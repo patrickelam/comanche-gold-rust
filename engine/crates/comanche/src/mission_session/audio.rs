@@ -293,6 +293,7 @@ impl MissionSession {
             10 => Some("TANKBOOM.WAV"),
             17 => Some("HITBYMIS.WAV"),
             12 => Some("CANNON.WAV"),
+            13 => Some("WARNTORQ.WAV"),
             14 => Some("WARNLOCK.WAV"),
             18 => Some("MISSILE.WAV"),
             19 => Some("ARTIL.WAV"),
@@ -629,6 +630,51 @@ impl MissionSession {
         }
         if let (Some(audio), Some(bytes)) =
             (self.audio.as_ref(), self.sound_assets.get("WARNLOCK.WAV"))
+        {
+            audio.play_detached(bytes.clone());
+        }
+    }
+
+    /// Cockpit torque warning: while the byte-decoded gauge warning channel
+    /// is active, WARNTORQ.WAV repeats as an independent direct voice. The
+    /// oracle's `sound_play` call site for sound 13 is not yet byte-decoded
+    /// ([OPEN] in damage-model-spec §7.3), so the trigger condition anchors
+    /// on the channel that is decoded: the `004afcae` torque gauge flashes
+    /// its warning colour while stress exceeds 0x1db, and the voice agrees
+    /// with the indication the pilot sees. The 32-tick repetition phase
+    /// borrows the warnlock cadence shape as a host choice pending byte
+    /// evidence; it is quantum-burst-safe in thin-client mode for the same
+    /// reason. Hull gating mirrors the lock warning - a wreck has no
+    /// cockpit.
+    ///
+    /// Ownship-only by construction: the inputs are the presentation
+    /// snapshot's local player object, which is the replicated own lane in
+    /// thin-client mode, so one player's overtorque can never voice on a
+    /// peer. Nothing about this warning is transmitted; the server only
+    /// replicates honest per-lane stress state.
+    pub(crate) fn update_torque_warning_audio(&mut self, mission_view: &MissionView) {
+        let Some(entry) = mission_view.player_object() else {
+            self.warntorq_cadence.reset();
+            return;
+        };
+        let object = &entry.object;
+        let eligible = audio::torque_warning_eligible(object.alive, object.hull, object.dynamics.stress);
+        let due = if let Some(clock_tick) = mission_view.presentation_clock_tick {
+            self.warntorq_cadence.voice_due(clock_tick, eligible)
+        } else {
+            self.warntorq_cadence.reset();
+            audio::warntorq_voice_due(
+                mission_view.tick,
+                object.alive,
+                object.hull,
+                object.dynamics.stress,
+            )
+        };
+        if !due {
+            return;
+        }
+        if let (Some(audio), Some(bytes)) =
+            (self.audio.as_ref(), self.sound_assets.get("WARNTORQ.WAV"))
         {
             audio.play_detached(bytes.clone());
         }

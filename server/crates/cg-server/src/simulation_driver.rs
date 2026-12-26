@@ -364,7 +364,7 @@ impl SimulationDriver {
                     }
                 }
             }
-            "manual_respawn" => {
+            _ => {
                 if sim.mp_respawn_points.is_empty()
                     && (0..sim.player_slots.len()).any(|lane| lane_dead(sim, lane))
                 {
@@ -389,24 +389,6 @@ impl SimulationDriver {
                         })
                         .unwrap_or(false);
                     if requested {
-                        self.dead_since.remove(&lane);
-                        sim.mp_respawn_player(lane);
-                    }
-                }
-            }
-            _ => {
-                if sim.mp_respawn_points.is_empty()
-                    && (0..sim.player_slots.len()).any(|lane| lane_dead(sim, lane))
-                {
-                    sim.mission_state = 3;
-                }
-                for lane in 0..sim.player_slots.len() {
-                    if !lane_dead(sim, lane) {
-                        self.dead_since.remove(&lane);
-                        continue;
-                    }
-                    let since = *self.dead_since.entry(lane).or_insert(sim.tick);
-                    if sim.tick - since >= 0xc {
                         self.dead_since.remove(&lane);
                         sim.mp_respawn_player(lane);
                     }

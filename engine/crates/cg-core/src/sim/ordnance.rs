@@ -30,9 +30,9 @@ pub(super) use gun::{
 };
 #[allow(unused_imports)]
 pub(super) use rocket::{
-    tick_projectile_object, ENHANCED_ROCKET_LAUNCH_PITCH_BIAS, ENHANCED_ROCKET_SLEW,
+    tick_projectile_object, ENHANCED_ROCKET_LAUNCH_LIMIT, ENHANCED_ROCKET_SLEW,
     ROCKET_GUIDANCE_BAND, ROCKET_GUIDANCE_SLEW, ROCKET_PITCH_BAND, ROCKET_PITCH_LIMIT,
-    ROCKET_PITCH_SLEW, ROCKET_YAW_LIMIT,
+    ROCKET_PITCH_SLEW, ROCKET_SOFT_LEAD_MAX_TICKS, ROCKET_SOFT_LEAD_SPEED,
 };
 
 /// Oracle hard altitude cap applied to integrated ordnance altitudes.

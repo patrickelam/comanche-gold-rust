@@ -296,6 +296,11 @@ pub(crate) const ENHANCED_ROCKETS_KEY: &str = "enhanced_rockets";
 /// enhancement that affects deterministic weapon behavior and therefore
 /// follows the same replay/lobby authority rules as `enhanced_rockets`.
 pub(crate) const ENHANCED_CANNON_KEY: &str = "enhanced_cannon";
+/// GPS Hellfire replacement preset: the player's selected Hellfire count is
+/// moved into the retail GPS-Hellfire/Sidewinder pool instead of granting a
+/// fixed cheat count. This is a deterministic gameplay enhancement under the
+/// same replay/lobby authority rules.
+pub(crate) const ENHANCED_HELLFIRES_KEY: &str = "enhanced_hellfires";
 
 /// Effective `enhanced_cannon` toggle from a config file. Legacy migration:
 /// the cannon toggle was `advanced_cannon` before the enhanced-family
@@ -418,6 +423,7 @@ impl GpuMsaaMode {
 pub(crate) struct EnhancementSettings {
     pub enhanced_rockets: bool,
     pub enhanced_cannon: bool,
+    pub enhanced_hellfires: bool,
     /// Terrain Distance preset level, 0 (stock) through
     /// `crate::mission_objects::RENDER_DISTANCE_LEVEL_COUNT - 1`.
     pub terrain_distance_level: u8,
@@ -443,6 +449,7 @@ impl EnhancementSettings {
         Self {
             enhanced_rockets: false,
             enhanced_cannon: false,
+            enhanced_hellfires: false,
             terrain_distance_level: 0,
             object_distance_level: 0,
             gpu_renderer: false,
@@ -476,6 +483,7 @@ impl EnhancementSettings {
         Self {
             enhanced_rockets: config.bool_or("enhancements", ENHANCED_ROCKETS_KEY, false),
             enhanced_cannon: enhanced_cannon_from_config(config),
+            enhanced_hellfires: config.bool_or("enhancements", ENHANCED_HELLFIRES_KEY, false),
             terrain_distance_level: channel(TERRAIN_DISTANCE_KEY),
             object_distance_level: channel(OBJECT_DISTANCE_KEY),
             gpu_renderer: config.bool_or("enhancements", GPU_RENDERER_KEY, false),
@@ -528,6 +536,11 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
             "enhancements".to_string(),
             ENHANCED_CANNON_KEY.to_string(),
             bool_text(settings.enhanced_cannon),
+        ),
+        (
+            "enhancements".to_string(),
+            ENHANCED_HELLFIRES_KEY.to_string(),
+            bool_text(settings.enhanced_hellfires),
         ),
         (
             "enhancements".to_string(),
@@ -584,6 +597,17 @@ pub(crate) fn persist_gpu_renderer(enabled: bool) -> io::Result<()> {
     write_config_edits(&[(
         "enhancements",
         GPU_RENDERER_KEY,
+        bool_text(enabled).as_str(),
+    )])
+}
+
+/// Persist only the enhanced-hellfires trigger changed by BAR0. The mission
+/// session owns no other enhancement-page state, so this deliberately avoids
+/// rewriting their keys.
+pub(crate) fn persist_enhanced_hellfires(enabled: bool) -> io::Result<()> {
+    write_config_edits(&[(
+        "enhancements",
+        ENHANCED_HELLFIRES_KEY,
         bool_text(enabled).as_str(),
     )])
 }
@@ -1064,11 +1088,12 @@ mod tests {
             EnhancementSettings::stock()
         );
         let config = Config::parse(
-            "[enhancements]\nenhanced_rockets = true\nenhanced_cannon = true\ngpu_renderer = true\ngpu_anti_aliasing = true\n",
+            "[enhancements]\nenhanced_rockets = true\nenhanced_cannon = true\nenhanced_hellfires = true\ngpu_renderer = true\ngpu_anti_aliasing = true\n",
         );
         let settings = EnhancementSettings::from_config(Some(&config));
         assert!(settings.enhanced_rockets);
         assert!(settings.enhanced_cannon);
+        assert!(settings.enhanced_hellfires);
         assert!(settings.gpu_renderer);
         assert_eq!(settings.gpu_msaa, GpuMsaaMode::X4);
         assert!(!settings.gpu_fxaa);
@@ -1200,6 +1225,7 @@ mod tests {
         let settings = EnhancementSettings {
             enhanced_rockets: false,
             enhanced_cannon: false,
+            enhanced_hellfires: false,
             terrain_distance_level: 0,
             object_distance_level: 4,
             gpu_renderer: false,

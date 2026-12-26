@@ -1,154 +1,68 @@
-//! Player-helicopter registry: the host half of aircraft selection.
+//! Player-helicopter registry: the host adapter over the baked roster.
 //!
-//! `helicopters.cfg` sits beside `comanche.cfg` in the ordinary config
-//! discovery locations and carries one section per flyable aircraft. Every
-//! section's behavioral values overlay the Comanche stock baseline through
-//! [`cg_core::VehicleProfile::apply_config`], so a sparse section inherits
-//! oracle flight behavior and only deviates where it says so. The RAH-66 is
-//! always present - even with no file at all - because it is the oracle
-//! airframe every fallback depends on.
+//! The roster itself lives in `cg-aircraft`: one Rust module per airframe
+//! carrying the sim profile (typed deviations over the Comanche baseline),
+//! presentation metadata, and cockpit content, all compile-time baked into
+//! the binary. Single-player, multiplayer, and the dedicated server resolve
+//! the exact same tables, so roster consistency is a compile-time fact
+//! rather than a file-distribution contract.
 //!
-//! The registry row is host metadata: the sim consumes only the embedded
-//! `VehicleProfile`, while the model asset and display name drive loading,
-//! rendering, and the preflight selection page.
-//!
-//! Single-player authority: the local files are the selection source, the
-//! same rule `[tuning]` follows. Multiplayer ignores local aircraft config
-//! entirely until per-slot selection exists in the lobby START state.
+//! This module adapts the static specs into the owned definition rows the
+//! menu runtime threads around, and carries the one client-only resolution
+//! rule (the mission type-list player-variant mapping).
 
-use crate::config_store::process_paths;
-use cg_core::{Config, VehicleProfile};
-use std::path::PathBuf;
-
-pub(crate) const HELICOPTERS_FILENAME: &str = "helicopters.cfg";
+use cg_core::VehicleProfile;
 
 /// The oracle airframe's registry id. Selection state, config values, and
 /// fallbacks all spell it lowercase.
-pub(crate) const COMANCHE_ID: &str = "comanche";
+pub(crate) const COMANCHE_ID: &str = cg_aircraft::COMANCHE_ID;
 
 /// One flyable aircraft: sim behavior plus the host metadata needed to
-/// present and load it.
+/// present and load it. Built once from the static `cg-aircraft` spec; the
+/// owned shape is what the menu runtime's selection state expects.
 pub(crate) struct HelicopterDefinition {
-    /// Config section name - the stable selection key.
+    /// The stable selection key.
     pub(crate) id: String,
-    /// Menu display label (`name` key; falls back to the id).
+    /// Menu display label.
     pub(crate) display_name: String,
-    /// Optional menu-ordering key (`sort_order`). Rows carrying it sort
-    /// ahead of unkeyed rows in ascending order; ties and unkeyed rows
-    /// fall back to alphabetical section order. The Comanche is always
-    /// row zero regardless.
+    /// Menu-ordering key. Rows carrying it sort ahead of unkeyed rows in
+    /// ascending order; the Comanche is always row zero regardless.
     pub(crate) sort_order: Option<i32>,
     /// Loadout-render camera distance as a percent of the exact fit
-    /// (`preview_zoom`; 100 frames the airframe edge-to-edge, larger
-    /// backs off). Fuselage proportions vary enough across the roster
-    /// that one margin never fits all.
+    /// (100 frames the airframe edge-to-edge, larger backs off).
     pub(crate) preview_zoom: i64,
     /// Loadout-render vertical framing shift as a percent of the fitted
-    /// radius (`preview_raise`); positive lifts the airframe in frame.
+    /// radius; positive lifts the airframe in frame.
     pub(crate) preview_raise: i64,
     /// Sim behavior plus aircraft identity (model asset, cannon sound) -
     /// the value threaded into mission construction.
     pub(crate) profile: VehicleProfile,
 }
 
-/// Resolve `helicopters.cfg` with the same executable-directory-then-
-/// working-directory discovery `comanche.cfg` uses, so portable installs
-/// and development runs both pick up the co-located file.
-fn helicopters_path() -> Option<PathBuf> {
-    // `comanche.cfg`'s resolved parent first: explicit `--config` indirection
-    // keeps its helicopters file beside it, and the ordinary discovery cases
-    // land in the same two directories checked below anyway.
-    if let Some(path) = crate::config_store::config_location()
-        .path
-        .parent()
-        .map(|parent| parent.join(HELICOPTERS_FILENAME))
-    {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let paths = process_paths();
-    for candidate in [
-        paths.executable_dir.join(HELICOPTERS_FILENAME),
-        paths.working_dir.join(HELICOPTERS_FILENAME),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn load_helicopters_config() -> Option<Config> {
-    // The on-disk file is the live tuning surface and wins when present;
-    // the compile-time embedded copy (the same document cg-core and the
-    // server build from) is the floor so a distributed binary without the
-    // external file still ships the full roster instead of silently
-    // collapsing to the Comanche alone.
-    if let Some(path) = helicopters_path() {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            return Some(Config::parse(&text));
-        }
-    }
-    Some(Config::parse(cg_core::helicopter_roster::EMBEDDED_HELICOPTERS_CFG))
-}
-
-fn definition_for(config: Option<&Config>, id: &str) -> HelicopterDefinition {
-    let mut profile = VehicleProfile::COMANCHE;
-    let mut display_name = None;
-    let mut sort_order = None;
-    let mut preview_zoom = 100;
-    let mut preview_raise = 0;
-    if let Some(config) = config {
-        profile = profile.apply_config(config, id);
-        display_name = config
-            .get(id, "name")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string);
-        sort_order = config
-            .get(id, "sort_order")
-            .and_then(|raw| raw.trim().parse::<i32>().ok());
-        preview_zoom = config
-            .get(id, "preview_zoom")
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(100);
-        preview_raise = config
-            .get(id, "preview_raise")
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-    }
+fn definition_for(spec: &cg_aircraft::AircraftSpec) -> HelicopterDefinition {
     HelicopterDefinition {
-        id: id.to_string(),
-        display_name: display_name.unwrap_or_else(|| id.to_string()),
-        sort_order,
-        preview_zoom,
-        preview_raise,
-        profile,
+        id: spec.id.to_string(),
+        display_name: spec.display_name.to_string(),
+        sort_order: spec.sort_order,
+        preview_zoom: spec.preview_zoom,
+        preview_raise: spec.preview_raise,
+        profile: (spec.profile)(),
     }
 }
 
-/// Load the aircraft registry. The Comanche is always row zero; additional
-/// sections follow in `sort_order`-then-alphabetical order (keyed rows
-/// first, ascending). A `[comanche]` section may carry overrides like any
-/// other, though the stock baseline already matches it.
+/// The aircraft registry in menu order: the Comanche family first (row
+/// zero is always the stock airframe), then the rest of the roster. One
+/// constructor serves both single-player and multiplayer — the baked
+/// roster is the single source of truth for both.
 pub(crate) fn load_helicopter_registry() -> Vec<HelicopterDefinition> {
-    let config = load_helicopters_config();
-    let mut rows = vec![definition_for(config.as_ref(), COMANCHE_ID)];
-    if let Some(config) = config.as_ref() {
-        let mut rest: Vec<HelicopterDefinition> = config
-            .section_names()
-            .into_iter()
-            .filter(|section| !section.eq_ignore_ascii_case(COMANCHE_ID))
-            .map(|section| definition_for(Some(config), section))
-            .collect();
-        rest.sort_by(|a, b| {
-            (a.sort_order.unwrap_or(i32::MAX), a.id.to_ascii_lowercase())
-                .cmp(&(b.sort_order.unwrap_or(i32::MAX), b.id.to_ascii_lowercase()))
-        });
-        rows.extend(rest);
-    }
-    rows
+    cg_aircraft::ROSTER.iter().map(definition_for).collect()
+}
+
+/// The multiplayer aircraft registry. Identical to the single-player
+/// registry now that the roster is baked: every peer and the server
+/// compile the same tables.
+pub(crate) fn embedded_multiplayer_registry() -> Vec<HelicopterDefinition> {
+    load_helicopter_registry()
 }
 
 /// Map a mission type-list slot-0 record name to its registry id. The
@@ -180,26 +94,10 @@ pub(crate) fn resolve_helicopter<'a>(
         .unwrap_or(&registry[0])
 }
 
-/// The multiplayer aircraft registry: parsed from the embedded shared
-/// roster (`cg_core::helicopter_roster`) rather than the user-editable
-/// file, so the lobby selection page offers exactly the ids the server
-/// resolves - no local modded section can be selected into a rejection,
-/// and every peer presents the same rows.
-pub(crate) fn embedded_multiplayer_registry() -> Vec<HelicopterDefinition> {
-    let config = Config::parse(cg_core::helicopter_roster::EMBEDDED_HELICOPTERS_CFG);
-    let mut rows = vec![definition_for(Some(&config), COMANCHE_ID)];
-    let mut rest: Vec<HelicopterDefinition> = config
-        .section_names()
-        .into_iter()
-        .filter(|section| !section.eq_ignore_ascii_case(COMANCHE_ID))
-        .map(|section| definition_for(Some(&config), section))
-        .collect();
-    rest.sort_by(|a, b| {
-        (a.sort_order.unwrap_or(i32::MAX), a.id.to_ascii_lowercase())
-            .cmp(&(b.sort_order.unwrap_or(i32::MAX), b.id.to_ascii_lowercase()))
-    });
-    rows.extend(rest);
-    rows
+/// Shared-roster display label for a lobby aircraft id. Unknown ids
+/// resolve through the same Comanche fallback as selection itself.
+pub(crate) fn embedded_multiplayer_display_name(id: &str) -> &'static str {
+    cg_aircraft::resolve_or_comanche(id).display_name
 }
 
 #[cfg(test)]
@@ -207,13 +105,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_yields_comanche_only() {
-        // The test host has no helicopters.cfg in the binary directory; even
-        // if one exists in the working copy, the registry must always carry
-        // the Comanche at row zero.
+    fn comanche_is_row_zero_with_stock_profile() {
         let registry = load_helicopter_registry();
         assert_eq!(registry[0].id, COMANCHE_ID);
         assert_eq!(registry[0].profile, VehicleProfile::COMANCHE);
+    }
+
+    #[test]
+    fn registry_covers_the_full_baked_roster() {
+        let registry = load_helicopter_registry();
+        assert_eq!(registry.len(), cg_aircraft::ROSTER.len());
+        for spec in cg_aircraft::ROSTER {
+            let row = resolve_helicopter(&registry, spec.id);
+            assert_eq!(row.id, spec.id);
+            assert_eq!(row.profile, (spec.profile)());
+        }
     }
 
     #[test]
@@ -234,76 +140,9 @@ mod tests {
     }
 
     #[test]
-    fn sparse_section_inherits_stock_baseline() {
-        let config = Config::parse("[apache]\nname = AH-64D\nmodel = APACHE.AI\nefams_capable = false\n");
-        let row = definition_for(Some(&config), "apache");
-        assert_eq!(row.display_name, "AH-64D");
-        assert_eq!(row.profile.model_asset, "APACHE.AI");
-        assert!(!row.profile.efams_capable);
-        assert!(row.profile.retractable_gear, "unmentioned flags stay stock");
-        assert_eq!(row.profile.cyclic_gain, VehicleProfile::COMANCHE.cyclic_gain);
+    fn display_name_resolution_uses_the_baked_roster() {
+        assert_eq!(embedded_multiplayer_display_name("apache"), "AH-64D Apache Longbow");
+        assert_eq!(embedded_multiplayer_display_name("HIND"), "Mi-24 Hind");
+        assert_eq!(embedded_multiplayer_display_name("bogus"), "RAH-66 Comanche");
     }
-
-    #[test]
-    fn shipped_helicopters_cfg_sections_all_parse_into_valid_rows() {
-        // The shipped file is compile-time included so the test validates
-        // the real artifact: every section must produce a row whose model
-        // asset is set, whose geometry keys parsed into non-zero attachment
-        // positions where the section carries them, and whose hardpoint
-        // geometry stays inside the widened tables.
-        let config = Config::parse(include_str!("../../../helicopters.cfg"));
-        let mut sections = config.section_names();
-        sections.sort();
-        assert!(
-            sections.len() >= 10,
-            "the shipped roster covers the attack helicopters, transports, and Comanche variants: {sections:?}"
-        );
-        for section in &sections {
-            let row = definition_for(Some(&config), section);
-            assert!(!row.profile.model_asset.is_empty(), "{section} carries a model asset");
-            assert!(row.profile.hardpoint_count >= 1, "{section} hardpoint count");
-            assert!(
-                row.profile.gun_mount_attachment.iter().any(|&component| component != 0),
-                "{section} gun mount parsed into a non-origin triple"
-            );
-            assert!(
-                row.profile.ordnance_attachments[0].iter().any(|&component| component != 0),
-                "{section} first ordnance station parsed into a non-origin triple"
-            );
-        }
-        // The mined-geometry spot check: the Apache's inner-left pylon is
-        // apah_bod attachment 6 verbatim.
-        let apache = definition_for(Some(&config), "apache");
-        assert_eq!(apache.profile.ordnance_attachments[0], [-492537, -122335, -555431]);
-        assert_eq!(apache.profile.gun_mount_attachment, [-1, -534537, -633015]);
-        // The Werewolf's semi-rigid right-side gun: trainable inside its
-        // narrow symmetric window, mounted off-center right.
-        let werewolf = definition_for(Some(&config), "werewolf");
-        assert!(werewolf.profile.trainable_cannon);
-        assert!(werewolf.profile.gun_azimuth_min < 0 && werewolf.profile.gun_azimuth_max > 0);
-        assert_eq!(werewolf.profile.gun_mount_attachment[0], 205612);
-        // The Blackhawk door gunner: a right-side asymmetric window
-        // entirely off boresight, one round per tracer.
-        let blackhawk = definition_for(Some(&config), "blackhawk");
-        assert!(blackhawk.profile.trainable_cannon);
-        assert!(blackhawk.profile.gun_azimuth_max < 0, "right-side window is negative");
-        assert_eq!(blackhawk.profile.cannon_rounds_per_shot, 1);
-        assert!(blackhawk.profile.cannon_rof_scale > cg_core::vehicle::FIXED_ONE);
-        // Per-aircraft gear contact: the mined depths deviate every attack
-        // airframe from the Comanche's oracle 9-foot fuselage constant,
-        // while the Comanche itself keeps stock exactly.
-        assert_eq!(
-            rows_gear_underside(&config, "comanche"),
-            cg_core::VehicleProfile::COMANCHE.gear_underside,
-        );
-        assert!(
-            rows_gear_underside(&config, "scobra") > rows_gear_underside(&config, "gazelle"),
-            "the deep-bellied Cobra sits farther off the ground than the Gazelle"
-        );
-    }
-}
-
-#[cfg(test)]
-fn rows_gear_underside(config: &Config, section: &str) -> i32 {
-    definition_for(Some(config), section).profile.gear_underside
 }

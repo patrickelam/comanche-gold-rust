@@ -902,6 +902,34 @@ pub trait FrameSource {
     ) -> bool {
         false
     }
+
+    /// CPU-side stage durations for the presented frame that just finished.
+    /// Sources may surface these in diagnostic overlays; the default ignores
+    /// them. `present` includes `gpu_world`: the hook encodes inside the
+    /// present closure, and the remainder of `present` is overlay encode,
+    /// submit, and the swapchain present call. All values are CPU time in
+    /// the named call, not GPU execution or scanout time.
+    fn note_frame_timing(&mut self, _timing: PresentedFrameTiming) {}
+}
+
+/// CPU-side per-stage durations of one presented frame, measured by the
+/// shell and reported through [`FrameSource::note_frame_timing`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PresentedFrameTiming {
+    /// Fixed-step simulation advance across all quanta of this frame.
+    pub advance: std::time::Duration,
+    /// Host indexed-frame render (`FrameSource::render`).
+    pub render: std::time::Duration,
+    /// GPU world encode hook (`FrameSource::render_gpu_world`), a CPU-side
+    /// subset of `present`.
+    pub gpu_world: std::time::Duration,
+    /// Indexed-frame conversion/texture upload.
+    pub convert_upload: std::time::Duration,
+    /// Whole present closure including `gpu_world`, overlay encode, submit,
+    /// and the swapchain present call.
+    pub present: std::time::Duration,
+    /// Whole presented frame from loop start to present completion.
+    pub total: std::time::Duration,
 }
 
 struct App<S: FrameSource> {
@@ -1974,6 +2002,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 let render_elapsed = render_start.elapsed();
                 let mut convert_elapsed = std::time::Duration::ZERO;
                 let mut present_elapsed = std::time::Duration::ZERO;
+                let mut gpu_world_elapsed = std::time::Duration::ZERO;
                 if let (Some(pixels), Some(renderer)) =
                     (self.pixels.as_mut(), self.renderer.as_mut())
                 {
@@ -2008,6 +2037,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                                 {
                                     let inset_viewport =
                                         gpu_world_viewport(renderer, inset_source_viewport);
+                                    let gpu_world_start = std::time::Instant::now();
                                     gpu_world_drawn = self.source.render_gpu_world(
                                         pixels.device(),
                                         pixels.queue(),
@@ -2018,6 +2048,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                                         inset_viewport,
                                         &palette,
                                     );
+                                    gpu_world_elapsed = gpu_world_start.elapsed();
                                 }
                             }
                             renderer.render(encoder, render_target, !gpu_world_drawn);
@@ -2030,6 +2061,15 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     }
                     present_elapsed = present_start.elapsed();
                 }
+                let frame_timing = PresentedFrameTiming {
+                    advance: advance_elapsed,
+                    render: render_elapsed,
+                    gpu_world: gpu_world_elapsed,
+                    convert_upload: convert_elapsed,
+                    present: present_elapsed,
+                    total: now.elapsed(),
+                };
+                self.source.note_frame_timing(frame_timing);
                 if self.source.take_presentation_time_pause() {
                     // The requested backend-transition pause covers the GPU
                     // upload/present interval only. Advancing the timebase by
@@ -2059,6 +2099,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     advance: advance_elapsed,
                     render: render_elapsed,
                     convert_upload: convert_elapsed,
+                    gpu_world: gpu_world_elapsed,
                     present: present_elapsed,
                 });
             }

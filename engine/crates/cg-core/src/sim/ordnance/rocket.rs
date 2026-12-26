@@ -13,34 +13,32 @@ use cg_mission::{
 pub(in crate::sim) const ROCKET_PITCH_LIMIT: i32 = degrees(30);
 pub(in crate::sim) const ROCKET_PITCH_BAND: i32 = degrees(1);
 pub(in crate::sim) const ROCKET_PITCH_SLEW: i32 = degree_fraction(7, 10);
-/// Enhanced-rocket (`Sim::enhanced_rockets`) horizontal launch-offset
-/// channel - a host enhancement with no oracle counterpart. The command
-/// clamp reuses the stock pitch channel's ±30° bound so left/right launch
-/// aim is symmetric with the existing up/down aim, and the servo slew is
-/// ~1.3x the stock pitch rate so the two-axis solution settles promptly.
-/// Both rocket aim servos (pitch and yaw) use the faster slew while the
-/// option is enabled; disabled, every constant above is used unchanged.
-pub(in crate::sim) const ROCKET_YAW_LIMIT: i32 = ROCKET_PITCH_LIMIT;
+/// Enhanced-rocket (`Sim::enhanced_rockets`) launch-aim channel - a host
+/// enhancement with no oracle counterpart. Launch corrections are clamped
+/// to ±5° on both axes so aircraft alignment still matters, while the servo
+/// slew is ~1.3x the stock pitch rate so the two-axis solution settles
+/// promptly. Disabled, the vertical channel keeps the oracle ±30° bound and
+/// every oracle constant above is used unchanged.
+pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_LIMIT: i32 = degrees(5);
 pub(in crate::sim) const ENHANCED_ROCKET_SLEW: i32 = ROCKET_PITCH_SLEW * 13 / 10;
-/// Enhanced-rocket launch loft bias - a fixed ~2° nose-up pitch added to
-/// the bare fire-gate attitude at spawn (half the guided-missile spawn
-/// bias) so the rocket arcs up out of the launch envelope before the
-/// tracker settles it onto the lock. Enhanced-only; stock rockets keep
-/// the oracle offset channel.
-pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_PITCH_BIAS: i32 = degrees(2);
 /// Enhanced-rocket in-flight tracking (`Sim::rocket_guidance`) - a host
-/// enhancement with no oracle counterpart. Pure pursuit of the launch-lock
-/// identity with a bounded per-tick slew of ~0.83° on each axis, applied
-/// every tick - just above the Stinger guidance law's ~0.75°/tick average.
-/// Rockets launch on the nose attitude plus the small loft bias (the
-/// fire-control aim offsets are not consumed at spawn), so the tracker
-/// owns nearly the whole correction; the faster slew keeps it
-/// authoritative without becoming a proxy missile. Thrust, gravity, drag,
-/// collision, damage, and lifetime are untouched.
-pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715;
+/// enhancement with no oracle counterpart. The tracker uses a bounded
+/// per-tick slew of ~1.08° on each axis (1.3x the original enhancement's
+/// ~0.83°/tick), applied every tick. Launch now consumes the small
+/// fire-control aim offsets, so tracking owns only the residual correction;
+/// thrust, gravity, drag, collision, damage, and lifetime are untouched.
+pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715 * 13 / 10;
 /// Proportional band for the tracking servo - equal to the slew so the
 /// halving correction inside the band never exceeds the saturated rate.
 pub(in crate::sim) const ROCKET_GUIDANCE_BAND: i32 = ROCKET_GUIDANCE_SLEW;
+/// Rough constant-speed estimate for enhanced rocket soft lead. Rocket speed
+/// rises through the burn rather than holding a closure solution; ten feet
+/// per tick is deliberately only an average powered-flight approximation.
+pub(in crate::sim) const ROCKET_SOFT_LEAD_SPEED: i64 = feet(10);
+/// Cap the cheap lead extrapolation at the powered-burn horizon. Long-range
+/// shots still lead, but a fast crossing target cannot pull the aim point
+/// arbitrarily far ahead while the rocket is unable to curve.
+pub(in crate::sim) const ROCKET_SOFT_LEAD_MAX_TICKS: i64 = 120;
 
 /// Object-loop implementation for `Behavior::Projectile`. This is a free
 /// function rather than a `Sim` method because the ascending object loop
@@ -56,7 +54,17 @@ pub(in crate::sim) fn tick_projectile_object(
     ordnance_owners: &std::collections::HashMap<u64, u32>,
     ordnance_type_profiles: &std::collections::HashMap<u32, CollisionProfile>,
     flight: &Option<FlightServices>,
-    rocket_live_target: Option<(u32, i64, i64, i64, crate::object::Behavior, u32)>,
+    rocket_live_target: Option<(
+        u32,
+        i64,
+        i64,
+        i64,
+        crate::object::Behavior,
+        u32,
+        i64,
+        i64,
+        i64,
+    )>,
     projectile_hits: &mut Vec<ProjectileHit>,
     ground_impacts: &mut Vec<GroundImpact>,
     smoke_spawns: &mut Vec<(u32, crate::object::Object)>,
@@ -69,30 +77,51 @@ pub(in crate::sim) fn tick_projectile_object(
     // test run every tick.
     object.age += 1;
     let age = object.age;
-    // Enhanced-rocket launch lock: weak in-flight pursuit of the exact
-    // object captured at launch. The caller resolves the rocket's
+    // Enhanced-rocket launch lock: soft lead pursuit of the exact object
+    // captured at launch. The caller resolves the rocket's
     // (index, generation) guidance entry against the live arena each tick;
     // `None` - no lock, dead target, reused slot, or untargetable occupant -
     // leaves the rocket ballistic with no reacquisition. The bounded slew
     // is deliberately far below the guided-missile laws; thrust, gravity,
     // drag, collision, damage, and lifetime are untouched.
     if object.has_live_flags_byte() {
-        if let Some((target_index, target_x, target_z, target_alt, target_behavior, _)) =
-            rocket_live_target
+        if let Some((
+            target_index,
+            target_x,
+            target_z,
+            target_alt,
+            target_behavior,
+            _,
+            target_vx,
+            target_vz,
+            target_vy,
+        )) = rocket_live_target
         {
-            // The tracker is itself the enhancement, so it aims at the
-            // raised 75%-height point rather than the oracle centre -
-            // matching the launch-offset channel's raised solution and
-            // keeping the rocket off the deck on shallow shots.
+            // Launch aims at the raised 75%-height point; once airborne the
+            // tracker tightens to a 55%-height point, slightly above centre
+            // mass. This keeps shallow shots off the deck without carrying
+            // the high launch aim all the way into the target.
             let target_profile = ordnance_type_profiles
                 .get(&target_index)
                 .copied()
                 .unwrap_or_else(|| CollisionProfile::fallback(target_behavior));
-            let target_centre_offset = target_profile.vertical_aim_upper();
-            let delta_x = i64::from(position_delta32(target_x, object.x));
-            let delta_z = i64::from(position_delta32(target_z, object.z));
+            let target_centre_offset = target_profile.vertical_aim_tracking();
+            let base_delta_x = i64::from(position_delta32(target_x, object.x));
+            let base_delta_z = i64::from(position_delta32(target_z, object.z));
+            let base_horizontal_distance = octagonal_hdist(base_delta_x, base_delta_z);
+            // Soft lead: extrapolate the target's current velocity for a
+            // rough powered-flight time estimate. There is no iterative
+            // intercept solve or closure feedback; small errors are accepted
+            // deliberately in exchange for cheap deterministic arithmetic.
+            let lead_ticks = (base_horizontal_distance / ROCKET_SOFT_LEAD_SPEED)
+                .min(ROCKET_SOFT_LEAD_MAX_TICKS);
+            let delta_x = base_delta_x + target_vx * lead_ticks;
+            let delta_z = base_delta_z + target_vz * lead_ticks;
             let desired_yaw = bearing32(delta_x, delta_z);
-            let altitude_delta = i64::from(position_delta32(target_alt + target_centre_offset, object.alt));
+            let altitude_delta = i64::from(position_delta32(
+                target_alt + target_centre_offset + target_vy * lead_ticks,
+                object.alt,
+            ));
             let horizontal_distance = octagonal_hdist(delta_x, delta_z);
             let (desired_pitch, _) = elevation32(altitude_delta, horizontal_distance);
             object.yaw = steer_angle(

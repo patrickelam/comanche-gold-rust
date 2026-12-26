@@ -121,9 +121,9 @@ impl GameApp {
     }
 
     pub(crate) fn enter_preflight_for_token(&mut self, token: &str, return_record: Option<String>) {
-        // Reload the aircraft registry on every preflight entry:
-        // helicopters.cfg is the tuning surface for aircraft values, so
-        // edits between missions must not require a shell restart.
+        // Reload the aircraft registry on every preflight entry: the
+        // baked roster is immutable, but rebuilding the owned rows keeps
+        // the flow independent of whatever a previous screen threaded.
         self.helicopters = crate::helicopters::load_helicopter_registry();
         self.preflight = load_preflight(&mut self.assets, token);
         let ord_record = self
@@ -343,6 +343,8 @@ impl GameApp {
                         attitude,
                         zoom,
                         raise,
+                        0,
+                        false,
                     )
                     .map(|rendered| MapArt {
                         width: rendered.width,

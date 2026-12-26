@@ -413,17 +413,14 @@ impl Sim {
                         // tick. The player dispatch at 004abcb9 does not clear
                         // 00476d80; the clearing call at 0045abca belongs to an
                         // AI gun emplacement, not PLYR.
-                        // Enhanced rockets drop both aim offsets and launch on
-                        // the nose attitude plus a small fixed loft bias; the
-                        // launch-lock tracker owns the correction in flight.
-                        let (pitch_offset, yaw_offset) = if self.enhanced_rockets {
-                            (ENHANCED_ROCKET_LAUNCH_PITCH_BIAS, 0)
-                        } else {
-                            (
-                                player.dynamics.rocket_pitch_offset,
-                                player.dynamics.rocket_yaw_offset,
-                            )
-                        };
+                        // Enhanced rockets consume the same live fire-control
+                        // offsets as stock, now bounded to ±5° on both axes;
+                        // the launch-lock tracker owns only the residual
+                        // correction in flight.
+                        let (pitch_offset, yaw_offset) = (
+                            player.dynamics.rocket_pitch_offset,
+                            player.dynamics.rocket_yaw_offset,
+                        );
                         projectile_spawn = Some((crate::object::Object {
                             generation: 0,
                             alive: true,
@@ -522,20 +519,14 @@ impl Sim {
             // captured by fire processing above.
             if projectile.behavior == crate::object::Behavior::Projectile && self.flight.is_some() {
                 if let Some(player) = player_id.and_then(|id| self.objects.get(id)) {
-                    // Enhanced rockets keep the fire-gate nose attitude plus
-                    // the fixed loft bias; the launch-lock tracker corrects
-                    // in flight instead of the fire-control aim offsets. The
-                    // option is read at the same tick the spawn consumed it,
-                    // so stock rockets keep the oracle offset channel
-                    // bit-identical.
-                    let (pitch_offset, yaw_offset) = if self.enhanced_rockets {
-                        (ENHANCED_ROCKET_LAUNCH_PITCH_BIAS, 0)
-                    } else {
-                        (
-                            player.dynamics.rocket_pitch_offset,
-                            player.dynamics.rocket_yaw_offset,
-                        )
-                    };
+                    // Enhanced and stock rockets both refresh to fire-gate
+                    // attitude plus the live fire-control offsets. Enhanced
+                    // offsets are tightly bounded; stock keeps the oracle
+                    // vertical-only channel bit-identical.
+                    let (pitch_offset, yaw_offset) = (
+                        player.dynamics.rocket_pitch_offset,
+                        player.dynamics.rocket_yaw_offset,
+                    );
                     projectile.pitch = player
                         .dynamics
                         .fire_gate_pitch

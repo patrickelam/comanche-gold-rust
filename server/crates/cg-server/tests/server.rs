@@ -214,6 +214,14 @@ fn create_custom_mission(http: &mut Http, stem: &str, title: &str) -> String {
     serde_json::from_str::<Value>(&response.body).unwrap()["id"].as_str().unwrap().to_string()
 }
 
+fn set_custom_mission_type(http: &mut Http, mission_id: &str, mission_type: i32) {
+    let response = http.post_json(
+        &format!("/api/missions/{mission_id}/ops"),
+        &json!({"op": "set_mission_meta", "mission_type": mission_type}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
 fn create_http_lobby(http: &mut Http, name: &str, mission_ref: &str, min_players: u8) -> u32 {
     let response = http.post_json("/api/lobbies", &json!({
         "name": name,
@@ -622,6 +630,7 @@ impl Bot {
             &[
                 "enhanced_rockets".to_string(),
                 "enhanced_cannon".to_string(),
+                "enhanced_hellfires".to_string(),
                 proto::CAPABILITY_MISSION_SYNC.to_string(),
                 proto::CAPABILITY_MULTIPLAYER.to_string(),
                 proto::CAPABILITY_JOIN_AUTH.to_string(),
@@ -895,9 +904,11 @@ fn test_lobby_spec(name: &str, min_players: u8, max_players: u8, password: Optio
         join_password: password.map(str::to_string),
         mission_ref: "custom:test".to_string(),
         mission_bytes: b"PK\x03\x04fake-bundle".to_vec(),
+        mission_type: 0,
         modifiers: proto::Modifiers::default(),
         enhanced_rockets: false,
         enhanced_cannon: false,
+        enhanced_hellfires: false,
         allow_enhanced_render_distance: false,
         allow_aircraft_selection: false,
         gameplay_tuning: None,
@@ -1206,6 +1217,7 @@ async fn lobby_rest_and_mission_sync() {
         capabilities: vec![
             proto::CAPABILITY_ENHANCED_ROCKETS.to_string(),
             proto::CAPABILITY_ENHANCED_CANNON.to_string(),
+            proto::CAPABILITY_ENHANCED_HELLFIRES.to_string(),
             proto::CAPABILITY_MISSION_SYNC.to_string(),
             proto::CAPABILITY_MULTIPLAYER.to_string(),
         ],
@@ -1280,12 +1292,29 @@ fn modifiers_death_policy_defaults_and_roundtrips() {
     let missing_fields: proto::Modifiers = serde_json::from_str("{}").unwrap();
     assert_eq!(missing_fields.death_policy, "manual_respawn");
 
-    // Known co-op survival policies serialize verbatim.
+    // Known co-op survival policies serialize verbatim; removed/unknown
+    // values are rejected at lobby write boundaries rather than silently
+    // selecting a behavior.
     for policy in proto::DEATH_POLICIES {
         let parsed: proto::Modifiers =
             serde_json::from_str(&format!(r#"{{"death_policy":"{policy}"}}"#)).unwrap();
         assert_eq!(parsed.death_policy, *policy);
+        assert!(proto::validate_death_policy(policy).is_ok());
     }
+    assert!(proto::validate_death_policy(proto::LEGACY_ORACLE_DEATH_POLICY).is_err());
+    assert!(proto::validate_death_policy("bogus").is_err());
+}
+
+#[test]
+fn legacy_oracle_respawn_default_migrates_to_manual_respawn() {
+    let data_dir = temp_data_dir("legacy-death-policy");
+    std::fs::write(
+        data_dir.join("server.json"),
+        r#"{"lobby_defaults":{"modifiers":{"death_policy":"oracle_respawn"}}}"#,
+    )
+    .unwrap();
+    let data = cg_server::ServerData::load(&data_dir);
+    assert_eq!(data.lobby_defaults.modifiers.death_policy, "manual_respawn");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1403,6 +1432,121 @@ async fn start_request_gate_requires_everyone_ready() {
 // ---- enhancement lobby settings -----------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lobby_mode_must_match_mission_type_for_create_update_and_mcp() {
+    let state = test_state("modecompat");
+    let (_host, mut http) = admin_http(state.clone()).await;
+    let coop_id = create_custom_mission(&mut http, "COOP01", "Co-op Mission");
+    let melee_id = create_custom_mission(&mut http, "MELEE1", "Melee Mission");
+    set_custom_mission_type(&mut http, &melee_id, 1);
+    let coop_ref = format!("custom:{coop_id}");
+    let melee_ref = format!("custom:{melee_id}");
+
+    // Mission listings carry the header type the web picker needs for filtering.
+    let response = http.get("/api/missions");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let missions: Value = serde_json::from_str(&response.body).unwrap();
+    let custom = missions["custom"].as_array().unwrap();
+    assert_eq!(
+        custom.iter().find(|mission| mission["id"] == coop_id).unwrap()["mission_type"],
+        0
+    );
+    assert_eq!(
+        custom.iter().find(|mission| mission["id"] == melee_id).unwrap()["mission_type"],
+        1
+    );
+
+    // REST creation rejects both unknown modes and known-but-incompatible ones.
+    let response = http.post_json("/api/lobbies", &json!({
+        "name": "bad-mode",
+        "mode": "deathmatch",
+        "mission": coop_ref,
+    }));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("mode must be"), "{}", response.body);
+    let response = http.post_json("/api/lobbies", &json!({
+        "name": "mismatched-create",
+        "mode": "melee",
+        "mission": format!("custom:{coop_id}"),
+    }));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("requires mode"), "{}", response.body);
+
+    // MCP creation goes through the same compatibility rule.
+    let response = http.post_json("/api/tokens", &json!({"label": "lobby-admin", "scopes": ["lobby:admin"]}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let token = serde_json::from_str::<Value>(&response.body).unwrap()["token"].as_str().unwrap().to_string();
+    let denied = http.mcp(&token, &rpc_tool(90, "create_lobby", json!({
+        "name": "mcp-mismatch",
+        "mode": "melee",
+        "mission": format!("custom:{coop_id}"),
+    })));
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(
+        denied["result"]["content"][0]["text"].as_str().unwrap().contains("requires mode"),
+        "{denied}"
+    );
+
+    let response = http.post_json("/api/lobbies", &json!({
+        "name": "matching-create",
+        "mode": "melee",
+        "mission": melee_ref,
+    }));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let lobby_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"].as_u64().unwrap() as u32;
+
+    // A mode-only flip or a mission-only swap would transiently disagree with
+    // the mission header, so both forms are rejected atomically.
+    let response = http.put_json(&format!("/api/lobbies/{lobby_id}"), &json!({"mode": "coop"}));
+    assert_eq!(response.status, 400, "{}", response.body);
+    let response = http.put_json(
+        &format!("/api/lobbies/{lobby_id}"),
+        &json!({"mission": format!("custom:{coop_id}")}),
+    );
+    assert_eq!(response.status, 400, "{}", response.body);
+    let lobby = state.lobbies.get(lobby_id).unwrap();
+    assert_eq!(lobby.mode(), "melee");
+    assert_eq!(lobby.mission_ref(), format!("custom:{melee_id}"));
+
+    // Supplying the compatible pair in one update is the supported admin edit.
+    let response = http.put_json(&format!("/api/lobbies/{lobby_id}"), &json!({
+        "mode": "coop",
+        "mission": format!("custom:{coop_id}"),
+    }));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let snap: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(snap["mode"], "coop", "{snap}");
+    assert_eq!(snap["mission_ref"], format!("custom:{coop_id}"), "{snap}");
+
+    // MCP updates expose the same atomic edit: a mode-only mismatch is an
+    // error, while the compatible mode+mission pair applies.
+    let denied = http.mcp(&token, &rpc_tool(91, "update_lobby", json!({
+        "id": lobby_id,
+        "mode": "melee",
+    })));
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let updated = http.mcp(&token, &rpc_tool(92, "update_lobby", json!({
+        "id": lobby_id,
+        "mode": "melee",
+        "mission": format!("custom:{melee_id}"),
+    })));
+    assert_ne!(updated["result"]["isError"], true, "{updated}");
+    let updated_json = tool_json(&updated);
+    assert_eq!(updated_json["mode"], "melee", "{updated_json}");
+    assert_eq!(updated_json["mission"], format!("custom:{melee_id}"), "{updated_json}");
+
+    // Editing the custom document does not retroactively invalidate the
+    // bundle already locked into the lobby. Restarting is the point where
+    // that edited document becomes the servable bundle, so the constrained
+    // lobby mode follows its new header type rather than going inconsistent.
+    set_custom_mission_type(&mut http, &melee_id, 0);
+    let response = http.put_json(&format!("/api/lobbies/{lobby_id}"), &json!({"mode": "melee"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = http.post_empty(&format!("/api/lobbies/{lobby_id}/restart"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(state.lobbies.get(lobby_id).unwrap().mode(), "coop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lobby_defaults_persist_last_used_gameplay_settings() {
     let data_dir = temp_data_dir("lobby-defaults");
     let state = AppState::init(ServerConfig {
@@ -1415,6 +1559,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
     });
     let (_host, mut http) = admin_http(state.clone()).await;
     let mission_id = create_custom_mission(&mut http, "defaults", "Defaults");
+    set_custom_mission_type(&mut http, &mission_id, 1);
     let mission_ref = format!("custom:{mission_id}");
     let profile = json!({
         "player": {"health": 200, "range": 100, "ammo": 100, "weapons": []},
@@ -1433,10 +1578,11 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
             "ammo_multiplier": 2.0,
             "infinite_ammo": true,
             "invulnerable_players": true,
-            "death_policy": "oracle_respawn",
+            "death_policy": "spectate_until_wipe",
         },
         "enhanced_rockets": true,
         "enhanced_cannon": true,
+        "enhanced_hellfires": true,
         "allow_enhanced_render_distance": true,
         "gameplay_tuning": profile,
         "sync_mode": "modern",
@@ -1452,16 +1598,18 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
     assert_eq!(response.status, 200, "{}", response.body);
     let inherited_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"].as_u64().unwrap() as u32;
     let inherited = state.lobbies.get(inherited_id).unwrap();
-    assert_eq!(inherited.mode, "melee");
+    assert_eq!(inherited.mode(), "melee");
     assert_eq!((inherited.min_players, inherited.max_players), (2, 6));
     assert_eq!(inherited.sync_mode(), "modern");
     assert!(inherited.enhanced_rockets());
     assert!(inherited.enhanced_cannon());
+    assert!(inherited.enhanced_hellfires());
     assert!(inherited.allow_enhanced_render_distance());
-    assert!(inherited.modifiers.infinite_ammo);
-    assert!(inherited.modifiers.invulnerable_players);
-    assert_eq!(inherited.modifiers.death_policy, "oracle_respawn");
-    assert_eq!(inherited.modifiers.ammo_multiplier, 2.0);
+    let inherited_modifiers = inherited.modifiers();
+    assert!(inherited_modifiers.infinite_ammo);
+    assert!(inherited_modifiers.invulnerable_players);
+    assert_eq!(inherited_modifiers.death_policy, "spectate_until_wipe");
+    assert_eq!(inherited_modifiers.ammo_multiplier, 2.0);
     let tuning = inherited.gameplay_tuning().expect("inherited non-stock tuning");
     assert_eq!(tuning.player.health_percent, 200);
     assert_eq!(tuning.enemies.ammo_percent, 0);
@@ -1490,11 +1638,12 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
     assert_eq!(defaults.sync_mode, "modern");
     assert!(!defaults.enhanced_rockets);
     assert!(defaults.enhanced_cannon);
+    assert!(defaults.enhanced_hellfires);
     assert!(defaults.allow_enhanced_render_distance);
     assert!(defaults.gameplay_tuning.is_none());
     assert!(defaults.modifiers.infinite_ammo);
     assert!(defaults.modifiers.invulnerable_players);
-    assert_eq!(defaults.modifiers.death_policy, "oracle_respawn");
+    assert_eq!(defaults.modifiers.death_policy, "spectate_until_wipe");
     assert_eq!(defaults.modifiers.ammo_multiplier, 2.0);
 }
 
@@ -1505,6 +1654,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     let mut spec = test_lobby_spec("enhanced", 1, 10, None);
     spec.enhanced_rockets = true;
     spec.enhanced_cannon = true;
+    spec.enhanced_hellfires = true;
     spec.allow_enhanced_render_distance = true;
     mgr.create(spec).unwrap();
 
@@ -1529,8 +1679,25 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     let reason = rocket_only.err().unwrap();
     assert!(reason.contains("enhanced_cannon"), "{reason}");
 
-    // A capable client joins; JOIN_ACCEPT mirrors both flags and the
-    // modifiers payload already carries the injected custom flag.
+    // Rocket and cannon capability together are still insufficient for the
+    // independent GPS-Hellfire loadout replacement.
+    let rocket_cannon_only = Bot::join_caps(
+        &addr,
+        1,
+        "rocket-cannon-only",
+        "",
+        &[
+            "enhanced_rockets".to_string(),
+            "enhanced_cannon".to_string(),
+        ],
+    )
+    .await;
+    assert!(rocket_cannon_only.is_err(), "hellfire-incapable joiner must be rejected");
+    let reason = rocket_cannon_only.err().unwrap();
+    assert!(reason.contains("enhanced_hellfires"), "{reason}");
+
+    // A capable client joins; JOIN_ACCEPT mirrors the flags and the
+    // modifiers payload already carries the injected custom flags.
     let mut bot = Bot::join(&addr, 1, "capable", "").await.expect("capable join");
     bot.ready().await;
     bot.request_start().await;
@@ -1538,6 +1705,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], true, "{start_json}");
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], true, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_hellfires"], true, "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], true, "{start_json}");
 }
 
@@ -1570,6 +1738,7 @@ async fn stock_lobby_defaults_and_start_shape() {
     // the same value; the render permission defaults to denied.
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], false, "{start_json}");
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], false, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_hellfires"], false, "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], false, "{start_json}");
 }
 
@@ -1593,12 +1762,56 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     assert_eq!(response.status, 200, "{}", response.body);
     let lobby_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"].as_u64().unwrap() as u32;
 
+    // Death policy is a waiting-lobby gameplay edit: the removed Oracle
+    // value and unknown values are rejected, while a valid value is exposed
+    // in the lobby snapshot and carried into START unchanged.
+    for legacy_or_unknown in [proto::LEGACY_ORACLE_DEATH_POLICY, "bogus"] {
+        let response = http.request(
+            "PUT",
+            &format!("/api/lobbies/{lobby_id}"),
+            Some(("application/json".into(), json!({"death_policy": legacy_or_unknown}).to_string().into_bytes())),
+            None,
+        );
+        assert_eq!(response.status, 400, "{}", response.body);
+    }
+    let response = http.request(
+        "PUT",
+        &format!("/api/lobbies/{lobby_id}"),
+        Some(("application/json".into(), json!({"death_policy": "spectate_until_wipe"}).to_string().into_bytes())),
+        None,
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let snap: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(snap["death_policy"], "spectate_until_wipe", "{snap}");
+
     // Enhancement-incapable bot sits in the lobby; enabling rockets must refuse.
     let mission_caps = [
         proto::CAPABILITY_MISSION_SYNC.to_string(),
         proto::CAPABILITY_MULTIPLAYER.to_string(),
     ];
     let mut legacy = Bot::join_caps(&game_addr, lobby_id, "legacy", "", &mission_caps).await.expect("join");
+    legacy.ready().await;
+    assert!(legacy.wait_all_ready(2000).await, "roster never all-ready");
+    let response = http.request(
+        "PUT",
+        &format!("/api/lobbies/{lobby_id}"),
+        Some(("application/json".into(), json!({"death_policy": "manual_respawn"}).to_string().into_bytes())),
+        None,
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let snap: Value = serde_json::from_str(&response.body).unwrap();
+    assert!(
+        snap["roster"].as_array().unwrap().iter().all(|entry| entry["ready"] == false),
+        "death-policy edit must clear ready flags: {snap}"
+    );
+    let response = http.request(
+        "PUT",
+        &format!("/api/lobbies/{lobby_id}"),
+        Some(("application/json".into(), json!({"death_policy": "spectate_until_wipe"}).to_string().into_bytes())),
+        None,
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+
     let response = http.request(
         "PUT",
         &format!("/api/lobbies/{lobby_id}"),
@@ -1615,6 +1828,14 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     );
     assert_eq!(response.status, 409, "{}", response.body);
     assert!(response.body.contains("enhanced_cannon"), "{}", response.body);
+    let response = http.request(
+        "PUT",
+        &format!("/api/lobbies/{lobby_id}"),
+        Some(("application/json".into(), json!({"enhanced_hellfires": true}).to_string().into_bytes())),
+        None,
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(response.body.contains("enhanced_hellfires"), "{}", response.body);
 
     // The visual permission toggles freely.
     let response = http.request(
@@ -1628,6 +1849,7 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     assert_eq!(snap["allow_enhanced_render_distance"], true, "{snap}");
     assert_eq!(snap["enhanced_rockets"], false, "{snap}");
     assert_eq!(snap["enhanced_cannon"], false, "{snap}");
+    assert_eq!(snap["enhanced_hellfires"], false, "{snap}");
 
     // Once the incapable player leaves, the gameplay option can enable —
     // and a fresh START carries it.
@@ -1642,7 +1864,7 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
         &format!("/api/lobbies/{lobby_id}"),
         Some((
             "application/json".into(),
-            json!({"enhanced_rockets": true, "enhanced_cannon": true}).to_string().into_bytes(),
+            json!({"enhanced_rockets": true, "enhanced_cannon": true, "enhanced_hellfires": true}).to_string().into_bytes(),
         )),
         None,
     );
@@ -1656,6 +1878,8 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_rockets"], true, "{start_json}");
     assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_cannon"], true, "{start_json}");
+    assert_eq!(start_json["modifiers"]["custom_flags"]["enhanced_hellfires"], true, "{start_json}");
+    assert_eq!(start_json["modifiers"]["death_policy"], "spectate_until_wipe", "{start_json}");
     assert_eq!(start_json["allow_enhanced_render_distance"], true, "{start_json}");
     let response = http.request(
         "PUT",
@@ -1707,6 +1931,7 @@ async fn gameplay_tuning_lobby_edit_gate_start_and_freeze() {
     let caps = vec![
         proto::CAPABILITY_ENHANCED_ROCKETS.to_string(),
         proto::CAPABILITY_ENHANCED_CANNON.to_string(),
+        proto::CAPABILITY_ENHANCED_HELLFIRES.to_string(),
         proto::CAPABILITY_GAMEPLAY_TUNING.to_string(),
         proto::CAPABILITY_MISSION_SYNC.to_string(),
         proto::CAPABILITY_MULTIPLAYER.to_string(),

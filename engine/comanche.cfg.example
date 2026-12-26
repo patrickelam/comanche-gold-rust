@@ -133,10 +133,11 @@ invert_yaw = false
 # Host enhancements - every key defaults to stock oracle behavior. These are
 # not retail features. Oracle replays and mapped-field comparisons run stock
 # unless enhancement behavior is explicitly requested for that replay.
-# enhanced_rockets: adds a bounded ±30° left/right rocket launch-aim offset,
-# slews both rocket aim servos faster, applies the yaw offset at launch, and
-# weakly tracks the exact object locked at launch. Stingers and Hellfires
-# are unchanged.
+# enhanced_rockets: adds a bounded ±5° pitch/yaw rocket launch-aim offset
+# refreshed every four ticks, launches on that fire-control solution, and
+# weakly tracks the exact object locked at launch using a 55%-height aim
+# point plus a cheap constant-velocity lead. Stingers and Hellfires are
+# unchanged.
 enhanced_rockets = false
 # advanced_cannon: leads the locked target by its velocity relative to the
 # halved launcher velocity inherited by cannon rounds, in both azimuth and

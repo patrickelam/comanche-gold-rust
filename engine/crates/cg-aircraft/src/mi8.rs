@@ -1,15 +1,88 @@
-//! Mil Mi-8 Hip cockpit profile.
+//! Mi-8MTV Hip.
 //!
-//! Original composition from cockpit reference photography: an angular
-//! faceted greenhouse of flat glass panels with heavy frame members, a
-//! center divider post, dense Soviet analog gauge clusters per pilot seat,
-//! and a wide overhead switch panel. The commander flies from the LEFT
-//! seat, so the primary gauge cluster sits dead ahead and the shared center
+//! Flight/armament: the rocket truck. Slowest and heaviest of the roster,
+//! underpowered at gross weight, but carries the volume fit of history -
+//! six UB-32 pods were 192 S-5 rockets, and forty-eight stations reach the
+//! 192-round cap exactly. No fire-and-forget ATGM class: the real Hip's
+//! Sagger was hand-guided, so this airframe brawls with rockets and the
+//! nose gun.
+//!
+//! The gunship-cannon fit: a deliberate quarter-rate cadence (a window
+//! every 32 ticks - about two rounds a second) with a heavy 15-payload
+//! round - the 105mm-howitzer fantasy rather than the literal A-10 round
+//! (the oracle's type-7 template is stock payload 3 for every gun in the
+//! game, so this deliberately departs from it). Each hit is devastating:
+//! two rounds kill most vehicles outright. The report is TANKBOOM.WAV, the
+//! deep 11025 Hz boom the M109 fires with. The flexible nose mount keeps a
+//! few degrees of fine aim rather than training like a chin turret.
+//!
+//! Cockpit composition from reference photography: an angular faceted
+//! greenhouse of flat glass panels with heavy frame members, a center
+//! divider post, dense Soviet analog gauge clusters per pilot seat, and a
+//! wide overhead switch panel. The commander flies from the LEFT seat, so
+//! the primary gauge cluster sits dead ahead and the shared center
 //! pedestal leans right of screen center. The theme carries the iconic
 //! Soviet turquoise cockpit enamel.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
+use cg_core::sim::weapon_toggle;
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "mi8";
+pub const DISPLAY_NAME: &str = "Mi-8MTV Hip";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "MI8.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        // Side-by-side cockpit, commander in the LEFT seat - negative is left.
+        seat_lateral_offset: -165000,
+        base_hardpoints: 48,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        hull_override: Some(40),
+        trainable_cannon: false,
+        cannon_fixed_arc: deg(3.0),
+        disabled_weapons: weapon_toggle::HELLFIRES,
+        // hpbh_bod.3do: nose attachment 7, stores pylon pair 5/6, outers estimated.
+        gun_mount_attachment: [-4696, -938817, -495961],
+        ordnance_attachments: [
+            [-427225, -66282, -517143],
+            [422876, -66282, -517143],
+            [-683560, -66282, -517143],
+            [676602, -66282, -517143],
+        ],
+        // hpbh_bod header lower extent: 11.8 ft.
+        gear_underside: gear_underside_for_depth(1033558),
+        gravity_bias: -2483,
+        lift_scale: scale(1.3),
+        cyclic_gain: 68813,
+        attitude_spring_rate: 7,
+        pedal_gain: 2822,
+        flapback_onset: 182736,
+        flapback_strong_onset: 197109,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.6),
+        turbulence_scale: scale(0.65),
+        ceiling_altitude: 108422758,
+        detection_scale: scale(1.28),
+        // Same flying-barn floor as the Hind: the Hip never masks below 400 ft.
+        stealth_floor: stealth_floor_feet(400.0),
+        sensor_range_scale: scale(0.84),
+        cannon_payload: 15,
+        cannon_sound: "TANKBOOM.WAV",
+        cannon_rof_scale: scale(0.25),
+        store_caps: caps(1200, 192, 0),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const HIP_THEME: CockpitTheme = CockpitTheme {
     black: [5, 8, 9],
@@ -25,7 +98,7 @@ const HIP_THEME: CockpitTheme = CockpitTheme {
     white: [226, 228, 214],
 };
 
-pub(crate) const MI8_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 330,
@@ -35,56 +108,6 @@ pub(crate) const MI8_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -252,7 +275,7 @@ fn push_side_panels(elements: &mut Vec<CockpitElement>) {
     }
 }
 
-pub(crate) fn mi8_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(224);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -261,10 +284,10 @@ pub(crate) fn mi8_plan() -> CockpitPlan {
     push_side_panels(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: MI8_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: MI8_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -272,3 +295,16 @@ pub(crate) fn mi8_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

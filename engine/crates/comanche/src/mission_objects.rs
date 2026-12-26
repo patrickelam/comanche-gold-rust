@@ -186,6 +186,7 @@ fn render_coma_ownship(
     efams: bool,
     pcam: &cg_render::poly::PolyCamera,
     fog_row: Option<(&[u8], u8)>,
+    draw_rotors: bool,
 ) {
     let root = cg_mission::TransformEntry {
         pitch: player.pitch,
@@ -543,18 +544,20 @@ fn render_coma_ownship(
         roll: 0,
         yaw: 0,
     };
-    render_coma_part(
-        frame,
-        models,
-        3,
-        object_position,
-        root,
-        Some(2),
-        tail_joint,
-        pcam,
-        fog_row,
-        &anim_regs,
-    );
+    if draw_rotors {
+        render_coma_part(
+            frame,
+            models,
+            3,
+            object_position,
+            root,
+            Some(2),
+            tail_joint,
+            pcam,
+            fog_row,
+            &anim_regs,
+        );
+    }
 
     // Main rotor at attachment B: rotor angle is the yaw transform entry.
     // bl1/bl2 are the sharp/blur visual pair selected by COMA's mixed-width
@@ -569,18 +572,20 @@ fn render_coma_ownship(
         roll: 0,
         yaw: rotor_angle,
     };
-    render_coma_part(
-        frame,
-        models,
-        rotor_part,
-        object_position,
-        root,
-        Some(1),
-        main_joint,
-        pcam,
-        fog_row,
-        &anim_regs,
-    );
+    if draw_rotors {
+        render_coma_part(
+            frame,
+            models,
+            rotor_part,
+            object_position,
+            root,
+            Some(1),
+            main_joint,
+            pcam,
+            fog_row,
+            &anim_regs,
+        );
+    }
 }
 
 /// Player-facing ownship render. The oracle airframe uses the shared
@@ -603,11 +608,12 @@ pub(crate) fn render_player_ownship(
     fog_row: Option<(&[u8], u8)>,
     tick: i64,
     wind_strength: u32,
+    draw_rotors: bool,
 ) {
     match &models.kind {
         PlayerModelKind::Coma(_) => {
             let table = ComaPartTable::Player(models);
-            render_coma_ownship(frame, &table, player, stores_rail, efams, pcam, fog_row);
+            render_coma_ownship(frame, &table, player, stores_rail, efams, pcam, fog_row, draw_rotors);
         }
         PlayerModelKind::Assembly { parts, plot_verb } => {
             // Ownship articulation comes from the player object itself;
@@ -626,6 +632,7 @@ pub(crate) fn render_player_ownship(
                 wind_strength,
                 fog_row,
                 None,
+                draw_rotors,
             );
         }
     }
@@ -1429,6 +1436,7 @@ pub(super) fn render_assembly_parts(
     wind_strength: u32,
     fog_row: Option<(&[u8], u8)>,
     ground_articulation: Option<cg_core::sim::GroundAiState>,
+    draw_rotors: bool,
 ) {
     let verb_is = |name: &str| plot_verb.eq_ignore_ascii_case(name);
     let articulated = [
@@ -1506,6 +1514,16 @@ pub(super) fn render_assembly_parts(
     let mut memo: Vec<Option<PartPose>> = vec![None; parts.len()];
 
     for (part_index, part) in parts.iter().enumerate() {
+        if !draw_rotors
+            && matches!(
+                part.assembly.role,
+                cg_mission::AssemblyRole::MainRotor { .. }
+                    | cg_mission::AssemblyRole::TailRotor { .. }
+                    | cg_mission::AssemblyRole::CoaxialRotor { .. }
+            )
+        {
+            continue;
+        }
         if !cg_mission::assembly_role_visible(part.assembly.role, &state) {
             continue;
         }
@@ -1706,7 +1724,7 @@ pub(super) fn render_object_binding(
         let stores_rail = aircraft_articulation
             .map(|state| state.wing_aux_rail as u32)
             .unwrap_or(0);
-        render_coma_ownship(frame, &table, object, stores_rail, player_lane_efams, pcam, fog_row);
+        render_coma_ownship(frame, &table, object, stores_rail, player_lane_efams, pcam, fog_row, true);
         return;
     }
 
@@ -1722,6 +1740,7 @@ pub(super) fn render_object_binding(
         wind_strength,
         fog_row,
         ground_articulation,
+        true,
     );
 }
 

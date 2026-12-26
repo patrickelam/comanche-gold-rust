@@ -115,6 +115,7 @@ WebSocket broadcast and undo/redo stacks):
 - `set_player_waypoints`, `set_npc_route`
 - `add_trigger`, `update_trigger`, `delete_trigger`
 - `set_atmosphere` (weather, sky, clouds, gamma/RGB, terrain set)
+- `set_mission_meta` (stem/title plus mission type: `0` co-op, `1` melee)
 - `set_loadout_limits`, `set_briefing_text`
 - `snap_placement_to_terrain` (reads terrain elevation via `cg-asset` PCX decode)
 
@@ -269,7 +270,15 @@ join password are never remembered.
   `melee`), `min_players` (`1`..=`10`, explicitly supporting **1-player
   solo-on-server** sessions), `max_players` (`1`..=`10`), optional
   `join_password`, selected mission (`retail:<stem>` or `custom:<id>`), and
-  deterministic `Modifiers`.
+  deterministic `Modifiers`. The mission header remains the gameplay authority:
+  lobby creation and waiting-lobby edits reject a mode that disagrees with the
+  selected mission's `mission_type` (`0` co-op, `1` melee). Each lobby tracks
+  the type of the mission bundle actually locked into it, so editing a custom
+  mission document does not retroactively invalidate an existing lobby; when a
+  restart rebuilds that custom bundle, the lobby mode follows the edited
+  header. Changing modes on an existing lobby therefore happens atomically
+  with a compatible mission swap, and mission listings expose `mission_type`
+  so admin UIs can filter the picker before offering missions.
 - **Deterministic `Modifiers` struct** (locked into the lobby `START`
   packet before tick 0 so the server epoch and every client resolve
   identical values):
@@ -285,9 +294,14 @@ join password are never remembered.
     "custom_flags": {}
   }
   ```
-  `death_policy` is one of `manual_respawn` (default), `oracle_respawn`,
-  `spectate_until_wipe`, or `hardcore_wipe`; it is fixed into `START` and
-  applied by the server epoch driver after each sim step.
+  `death_policy` is one of `manual_respawn` (default; presented as
+  “Infinite Respawns”), `spectate_until_wipe`, or `hardcore_wipe`. It is
+  editable while the lobby is waiting, fixed into `START`, and applied by
+  the server epoch driver after each sim step. Creation and waiting-lobby
+  edits reject unknown values; a persisted legacy `oracle_respawn` default
+  migrates to `manual_respawn` when server configuration loads. The current
+  selection is mirrored to joined clients in `LOBBY_STATE.death_policy`
+  for the waiting-lobby display.
 - **Custom mission sync**: lobby handshake includes `mission_sha256`; clients
   lacking that bundle fetch it over the lobby channel before ready-up. Every
   client must advertise the `mission_sync` capability so pre-sync clients are

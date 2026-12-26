@@ -5,6 +5,7 @@ members = [
     "crates/cg-mission",
     "crates/cg-mission-build",
     "crates/cg-core",
+    "crates/cg-aircraft",
     "crates/cg-netproto",
     "crates/cg-render",
     "crates/cg-shell",

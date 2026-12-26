@@ -198,6 +198,12 @@ pub enum PauseCommand {
     /// session) and a second activation cancels it. The cancel edge is
     /// host-only: the oracle cheats are one-way writes.
     ToggleCheat(u8),
+    /// Host-only Enhanced Hellfires trigger. In single player it edits the
+    /// persistent next-mission preference and applies the same replacement
+    /// live to the player-owned sim; reversing the row reverses that store
+    /// move. Multiplayer rows are disabled because lobby START modifiers are
+    /// the only authority there.
+    ToggleEnhancedHellfires,
 }
 
 impl PauseCommand {
@@ -253,7 +259,8 @@ impl PauseCommand {
             | Self::ToggleFullScreen
             | Self::ToggleGpuRenderer
             | Self::ToggleFxaa
-            | Self::ToggleCheat(_) => Some(self),
+            | Self::ToggleCheat(_)
+            | Self::ToggleEnhancedHellfires => Some(self),
             _ => None,
         }
     }
@@ -326,6 +333,9 @@ pub struct OptionsState {
     pub cheat_freeze_active: bool,
     pub cheat_invisible_active: bool,
     pub cheat_mercenary_active: bool,
+    /// Persistent next-mission Enhanced Hellfires trigger shown by the CHEATS
+    /// enhancement row.
+    pub enhanced_hellfires_trigger: bool,
 }
 
 /// Runtime image of the two BAR6 video variables whose owned state is the
@@ -631,6 +641,13 @@ const CHEAT_ITEMS: &[BarItem] = &[
     item("Freeze Time", "FRZT", PauseCommand::ToggleCheat(4)),
     item("Invisible", "INVS", PauseCommand::ToggleCheat(5)),
     item("GPS Hellfires", "GPSH", PauseCommand::ApplyCheat(6)),
+    BarItem {
+        label: "Enhanced Hellfires",
+        token: "EHFR",
+        command: PauseCommand::ToggleEnhancedHellfires,
+        visible: always_visible,
+        enabled: single_player_only,
+    },
     item("Mercenary", "MERC", PauseCommand::ToggleCheat(7)),
 ];
 
@@ -1478,6 +1495,7 @@ fn option_state_text(command: PauseCommand, options: &OptionsState) -> Option<(S
                 Some((cheat_phrase_text(tag).to_string(), false))
             }
         }
+        PauseCommand::ToggleEnhancedHellfires => Some(onoff(options.enhanced_hellfires_trigger)),
         _ => None,
     }
 }
@@ -1566,6 +1584,7 @@ mod tests {
             cheat_freeze_active: false,
             cheat_invisible_active: false,
             cheat_mercenary_active: false,
+            enhanced_hellfires_trigger: false,
         }
     }
 
@@ -1969,7 +1988,7 @@ mod tests {
         );
         assert_eq!(
             overlay.item_count(),
-            39,
+            40,
             "retail X=0 hides the final BAR5 category; the host-only Cheats rows are visible"
         );
         assert_eq!(
@@ -2008,7 +2027,7 @@ mod tests {
         let enabled = PauseOverlay::new(true);
         assert_eq!(enabled.categories().len(), 7);
         assert_eq!(enabled.categories().last().unwrap().label, " Edit ");
-        assert_eq!(enabled.item_count(), 42);
+        assert_eq!(enabled.item_count(), 43);
         assert_eq!(
             enabled.dispatch.lookup("SMIS"),
             Some(&PauseCommand::SaveMissionObjects),
@@ -2085,6 +2104,7 @@ mod tests {
             ("FRZT", PauseCommand::ToggleCheat(4)),
             ("INVS", PauseCommand::ToggleCheat(5)),
             ("GPSH", PauseCommand::ApplyCheat(6)),
+            ("EHFR", PauseCommand::ToggleEnhancedHellfires),
             ("MERC", PauseCommand::ToggleCheat(7)),
         ] {
             assert_eq!(
@@ -2109,6 +2129,26 @@ mod tests {
             option_state_text(PauseCommand::ToggleCheat(4), &engaged),
             Some(("ON".to_string(), true)),
             "an engaged toggle row displays ON instead of the phrase"
+        );
+        assert_eq!(
+            option_state_text(PauseCommand::ToggleEnhancedHellfires, &options()),
+            Some(("OFF".to_string(), false))
+        );
+        let mut enhanced = options();
+        enhanced.enhanced_hellfires_trigger = true;
+        assert_eq!(
+            option_state_text(PauseCommand::ToggleEnhancedHellfires, &enhanced),
+            Some(("ON".to_string(), true))
+        );
+        assert!(
+            (CHEAT_ITEMS[6].enabled)(&options()),
+            "single-player missions may edit the construction trigger"
+        );
+        let mut mp_options = options();
+        mp_options.multiplayer = true;
+        assert!(
+            !(CHEAT_ITEMS[6].enabled)(&mp_options),
+            "lobby START state is server-authoritative in multiplayer"
         );
     }
 
@@ -2148,6 +2188,7 @@ mod tests {
             cheat_freeze_active: false,
             cheat_invisible_active: false,
             cheat_mercenary_active: false,
+            enhanced_hellfires_trigger: false,
         };
         assert_eq!(
             option_state_text(PauseCommand::ToggleFlightModel, &options),

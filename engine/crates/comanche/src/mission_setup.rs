@@ -1106,6 +1106,15 @@ pub(crate) fn start_modifier_enhanced_cannon(
     start_modifier_custom_flag_bool(modifiers, "enhanced_cannon")
 }
 
+/// Effective `enhanced_hellfires` from a lobby `START` modifier set. The
+/// server injects the authoritative custom flag before tick 0; every peer
+/// then replaces the same player loadout Hellfire counts with GPS Hellfires.
+pub(crate) fn start_modifier_enhanced_hellfires(
+    modifiers: &crate::net_client::LobbyModifiers,
+) -> bool {
+    start_modifier_custom_flag_bool(modifiers, "enhanced_hellfires")
+}
+
 fn start_modifier_custom_flag_bool(
     modifiers: &crate::net_client::LobbyModifiers,
     key: &str,
@@ -1164,6 +1173,7 @@ pub(crate) fn build_mission_session_sized_with_loadout(
         0,
         None,
         None,
+        None,
         vehicle,
         Vec::new(),
     )
@@ -1173,6 +1183,8 @@ pub(crate) fn build_mission_session_sized_with_loadout(
 /// but the gameplay-tuning profile is resolved from `tuning` instead of
 /// `comanche.cfg` - replay callers pass `GameplayTuning::stock()` for oracle
 /// comparisons or an explicit `--gameplay-tuning` profile for opt-in runs.
+/// `enhanced_hellfires` is likewise explicit so local enhancement config
+/// never contaminates oracle comparisons.
 pub(crate) fn build_mission_session_with_tuning(
     assets: &mut dyn AssetSource,
     stem: &str,
@@ -1180,6 +1192,7 @@ pub(crate) fn build_mission_session_with_tuning(
     height: usize,
     preflight_stores: Option<cg_mission::LoadoutStores>,
     tuning: cg_core::sim::GameplayTuning,
+    enhanced_hellfires: bool,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     build_mission_session_inner(
         assets,
@@ -1191,6 +1204,7 @@ pub(crate) fn build_mission_session_with_tuning(
         0,
         None,
         Some(tuning),
+        Some(enhanced_hellfires),
         // Replay/harness construction always flies the oracle airframe;
         // aircraft selection is an interactive single-player input only.
         cg_core::VehicleProfile::COMANCHE,
@@ -1234,8 +1248,8 @@ pub(crate) fn build_mission_session_multiplayer(
 /// each entry the roster aircraft id (embedded shared roster) or `None`
 /// for the oracle Comanche. Unresolvable ids fall back to the Comanche -
 /// the server validates selections at locking time, so this is defense in
-/// depth against a truncated/migrated roster. Local helicopters.cfg is
-/// never authority here.
+/// depth against a truncated/migrated roster. The baked shared roster is
+/// the only authority here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_mission_session_multiplayer_with_aircraft(
     assets: &mut dyn AssetSource,
@@ -1254,7 +1268,7 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
             lane_aircraft
                 .get(lane)
                 .and_then(|id| id.as_deref())
-                .and_then(cg_core::helicopter_roster::resolve_multiplayer_profile)
+                .and_then(cg_aircraft::resolve_profile)
                 .unwrap_or(cg_core::VehicleProfile::COMANCHE)
         })
         .collect();
@@ -1274,6 +1288,7 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
         lanes,
         local_slot,
         Some(modifiers),
+        None,
         None,
         local_vehicle,
         slot_vehicles,
@@ -1300,6 +1315,7 @@ fn build_mission_session_inner(
     local_slot: usize,
     mp_modifiers: Option<&crate::net_client::LobbyModifiers>,
     tuning_override: Option<cg_core::sim::GameplayTuning>,
+    enhanced_hellfires_override: Option<bool>,
     vehicle: cg_core::VehicleProfile,
     slot_vehicles: Vec<cg_core::VehicleProfile>,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
@@ -1334,10 +1350,10 @@ fn build_mission_session_inner(
     // honors `[enhancements]` in comanche.cfg; multiplayer ignores local
     // config entirely - the lobby START modifiers are the deterministic
     // authority every peer resolves identically (see
-    // `start_modifier_enhanced_rockets`). Replay runners override the fields
-    // explicitly after construction so oracle comparisons always run stock
-    // unless the replay itself opts in.
-    let (gameplay_tuning, sim_modifiers, ammo_multiplier, enhanced_rockets, enhanced_cannon) =
+    // `start_modifier_enhanced_rockets`). Replay runners pass explicit
+    // enhancement overrides so oracle comparisons always run stock unless the
+    // replay itself opts in.
+    let (gameplay_tuning, sim_modifiers, ammo_multiplier, enhanced_rockets, enhanced_cannon, enhanced_hellfires) =
         match mp_modifiers {
             Some(modifiers) => (
                 modifiers.gameplay_tuning.clone(),
@@ -1350,6 +1366,7 @@ fn build_mission_session_inner(
                 modifiers.ammo_multiplier,
                 start_modifier_enhanced_rockets(modifiers),
                 start_modifier_enhanced_cannon(modifiers),
+                start_modifier_enhanced_hellfires(modifiers),
             ),
             None => (
                 Some(tuning_override.unwrap_or_else(|| {
@@ -1362,6 +1379,15 @@ fn build_mission_session_inner(
                 }),
                 config.as_ref().is_some_and(|config| {
                     config_store::enhanced_cannon_from_config(config)
+                }),
+                enhanced_hellfires_override.unwrap_or_else(|| {
+                    config.as_ref().is_some_and(|config| {
+                        config.bool_or(
+                            "enhancements",
+                            config_store::ENHANCED_HELLFIRES_KEY,
+                            false,
+                        )
+                    })
                 }),
             ),
         };
@@ -1394,6 +1420,7 @@ fn build_mission_session_inner(
         ammo_multiplier,
         enhanced_rockets,
         enhanced_cannon,
+        enhanced_hellfires,
         preflight_stores,
         collisions_enabled,
         // The interactive menu launch path resolves the player's configured
@@ -1471,6 +1498,14 @@ fn build_mission_session_inner(
     let (mut object_models, dead_object_templates) =
         mission_object_render_bindings(assets, mission.as_ref(), &palette, &spawns);
     let player_model = load_player_model(assets, mission.as_ref(), &palette, vehicle.model_asset);
+    let player_damage_diagram = player_model.as_ref().and_then(|model| {
+        match &model.kind {
+            crate::mission_objects::PlayerModelKind::Coma(_) => None,
+            crate::mission_objects::PlayerModelKind::Assembly { .. } => {
+                crate::damage_diagram::build_player_damage_diagram(model)
+            }
+        }
+    });
 
     // Remote players render through the same articulated assembly as a
     // mission WINGMAN object, so every pilot sees the other helicopters
@@ -1640,6 +1675,7 @@ fn build_mission_session_inner(
             "CANNON.WAV",
             "MISSILE.WAV",
             "WARNLOCK.WAV",
+            "WARNTORQ.WAV",
             "ARTIL.WAV",
             "WATEREXP.WAV",
             "CPLT029.WAV",
@@ -1985,6 +2021,7 @@ fn build_mission_session_inner(
             .map(|mission| mission.header.line_of_sight_byte != 0)
             .unwrap_or(false),
         player_model,
+        player_damage_diagram,
         player_world: (0, 0, 0),
         inf: inf_resources,
         message: None,
@@ -2005,6 +2042,7 @@ fn build_mission_session_inner(
         end_mission_command_pending: false,
         mp_respawn_requested: false,
         mp_death_noticed: false,
+        mp_spectator_camera_restore_mode: None,
         mp_weapon_slot: None,
         mp_tm_memory_mode: None,
         mp_tm_priority_mode: None,
@@ -2033,6 +2071,7 @@ fn build_mission_session_inner(
         diag_prev_camera_pose: None,
         fire_feedback: crate::mission_session::FireFeedback::default(),
         warnlock_cadence: crate::mission_session::WarnlockCadence::default(),
+        warntorq_cadence: crate::mission_session::WarnlockCadence::default(),
         pause: None,
         edit_menu_enabled: false,
         mission_type_byte: mission
@@ -2092,6 +2131,8 @@ fn build_mission_session_inner(
         gpu_renderer_config_dirty: false,
         anti_aliasing_config_dirty: false,
         render_distance_config_dirty: false,
+        enhanced_hellfires_trigger: enhanced_hellfires,
+        enhanced_hellfires_config_dirty: false,
         sound_volume_index: 5,
         in_game_music_index: 2,
         menu_music_index: 3,
@@ -2128,6 +2169,7 @@ fn build_mission_session_inner(
         fps_window_start: std::time::Instant::now(),
         fps_frames: 0,
         fps_value: 0,
+        frame_timing: crate::mission_session::FrameTimingAccum::default(),
         renderer_mode: crate::cli_config::RendererMode::Cpu,
         gpu_msaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_msaa,
         gpu_fxaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_fxaa,

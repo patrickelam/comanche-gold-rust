@@ -1,13 +1,77 @@
-//! Apache-inspired attack-helicopter cockpit profile.
+//! AH-64D Apache Longbow.
 //!
-//! This module contains only declarative composition data. Rendering,
-//! resolution scaling, display-hole extraction, lighting-zone assignment, and
-//! panel tokenization live in the reusable cockpit-plan pipeline.
+//! Flight/armament: heavy puncher. Power-to-weight nearly matches the
+//! Comanche but a third heavier; slower top end, high ceiling. The M230
+//! chain gun trains wide and depresses deep, hits hard, but fires slower
+//! than the XM301 class and carries a deep magazine.
+//!
+//! Cockpit composition from reference photography: green-tinted attack
+//! panel, narrow windscreen pillars, dual CRT bezels.
 
-use crate::cockpit_canvas::{CockpitTheme, Paint};
-use crate::cockpit_plan::{
-    CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension,
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "apache";
+pub const DISPLAY_NAME: &str = "AH-64D Apache Longbow";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "APACHE.AI",
+        // The Apache's gear is fixed, it has no internal weapons bay, and it
+        // cannot carry the EFAMS external rail kit.
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        // Four stub-wing pylons with quad-rail launchers: sixteen
+        // always-present hardpoint slots, no EFAMS boundary. The fire
+        // alternation walks four pylons instead of the Comanche's two bays.
+        base_hardpoints: 16,
+        efams_hardpoints: 0,
+        hardpoint_count: 4,
+        // Geometry mined from apah_bod.3do's attachment table. The chin-gun
+        // pivot is attachment 7 (centerline, under the nose); the inner
+        // pylons are attachments 5/6 verbatim, and the outer pair is those
+        // positions scaled outward 1.6x as an estimate until someone
+        // measures the real spacing.
+        gun_mount_attachment: [-1, -534537, -633015],
+        ordnance_attachments: [
+            [-492537, -122335, -555431],
+            [487179, -122335, -555431],
+            [-788059, -122335, -555431],
+            [779486, -122335, -555431],
+        ],
+        // apah_bod header lower extent, scaled: 11.6 ft of gear/underside depth.
+        gear_underside: gear_underside_for_depth(1010743),
+        hull_override: Some(25),
+        gravity_bias: -1940,
+        lift_scale: scale(1.4),
+        attitude_spring_rate: 6,
+        flapback_onset: 218802,
+        flapback_strong_onset: 236012,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        wind_scale: scale(0.85),
+        turbulence_scale: scale(0.85),
+        ceiling_altitude: 137992602,
+        detection_scale: scale(0.96),
+        sensor_range_scale: scale(1.4),
+        gun_azimuth_min: -deg(86.0),
+        gun_azimuth_max: deg(86.0),
+        gun_elevation_min: -deg(60.0),
+        gun_elevation_max: deg(11.0),
+        cannon_payload: 5,
+        cannon_rof_scale: scale(0.8),
+        // 30mm-class guns report with the heavier GUN.WAV; 20mm and under
+        // keep the stock CANNON.WAV.
+        cannon_sound: "GUN.WAV",
+        store_caps: caps(1200, 76, 16),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const ATTACK_GREEN_THEME: CockpitTheme = CockpitTheme {
     black: [5, 7, 8],
@@ -23,7 +87,7 @@ const ATTACK_GREEN_THEME: CockpitTheme = CockpitTheme {
     white: [220, 218, 196],
 };
 
-pub(crate) const APACHE_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 370,
@@ -33,60 +97,6 @@ pub(crate) const APACHE_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn ring(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Ring { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -326,10 +336,10 @@ fn push_side_equipment(elements: &mut Vec<CockpitElement>) {
     ]);
 }
 
-/// Build the Apache-profile decorative plan. The two display rectangles are
-/// referenced from `APACHE_LAYOUT`, keeping the visible bezel construction
+/// Build the Apache decorative plan. The two display rectangles are
+/// referenced from `COCKPIT_LAYOUT`, keeping the visible bezel construction
 /// pinned to the live-MFD contract instead of duplicating coordinates.
-pub(crate) fn apache_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(128);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -337,10 +347,10 @@ pub(crate) fn apache_plan() -> CockpitPlan {
     push_side_equipment(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: APACHE_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: APACHE_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
         CockpitElement::StaticText {
             center_x: 395,
@@ -366,3 +376,16 @@ pub(crate) fn apache_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 130,
+    preview_raise: 12,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

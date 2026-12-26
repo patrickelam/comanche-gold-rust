@@ -49,6 +49,8 @@ pub struct MissionInfo {
     pub stem: String,
     pub title: String,
     pub placements: usize,
+    /// 0 = co-op, 1 = melee.
+    pub mission_type: i32,
     /// `true` once loose bundle files exist on disk (after `save`).
     pub saved: bool,
 }
@@ -137,6 +139,7 @@ impl MissionStore {
                 stem: doc.stem.clone(),
                 title: doc.title.clone(),
                 placements: doc.placements.len(),
+                mission_type: doc.header.mission_type,
                 saved: self.saved.contains(store_id),
             })
             .collect()

@@ -301,7 +301,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
         "the pause is a fixed-timestep timebase adjustment, not a dropped menu quantum"
     );
     let flags = session.take_config_persistence_flags();
-    assert_eq!(flags, (false, false, false, true, false, false));
+    assert_eq!(flags, (false, false, false, true, false, false, false));
     assert!(
         FrameSource::take_presentation_time_pause(&mut session),
         "the shell consumes the one-shot transition pause request"
@@ -343,7 +343,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::X4);
     assert!(session.anti_aliasing_config_dirty);
     let flags = session.take_config_persistence_flags();
-    assert_eq!(flags, (false, false, false, true, true, false));
+    assert_eq!(flags, (false, false, false, true, true, false, false));
     assert!(session.advance(&key_edge_input(Key::Enter)));
     assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::Off);
     let _ = session.take_config_persistence_flags();
@@ -354,7 +354,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     assert!(session.gpu_fxaa);
     assert!(session.anti_aliasing_config_dirty);
     let flags = session.take_config_persistence_flags();
-    assert_eq!(flags, (false, false, false, false, true, false));
+    assert_eq!(flags, (false, false, false, false, true, false, false));
 
     // The host-only distance rows sit immediately below FXAA. They
     // cycle live presentation state in both directions and raise the host's
@@ -373,7 +373,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     assert_eq!(session.object_distance_level, 1);
     assert!(session.render_distance_config_dirty);
     let flags = session.take_config_persistence_flags();
-    assert_eq!(flags, (false, false, false, false, false, true));
+    assert_eq!(flags, (false, false, false, false, false, true, false));
 }
 
 #[test]
@@ -431,6 +431,30 @@ fn escape_menu_cheats_rows_apply_oracle_tags_with_counter_and_feedback() {
         session.message.as_ref().map(|(text, _)| text.as_str()),
         Some("Cheat - GPS Hellfires!")
     );
+
+    // The next row is the persistent Enhanced Hellfires trigger. It is not
+    // a cheat application - the counter and feedback are untouched - but
+    // single player does replace the live Hellfire count with GPS Hellfires,
+    // and the reverse move happens when toggled back off.
+    assert!(!session.sim.enhanced_hellfires);
+    assert!(session.advance(&key_edge_input(Key::ArrowDown)));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert!(session.enhanced_hellfires_trigger);
+    assert!(session.sim.enhanced_hellfires);
+    assert!(session.enhanced_hellfires_config_dirty);
+    assert_eq!(session.sim.weapons.sidewinders, 4);
+    assert_eq!(session.sim.weapon_capacity.sidewinders, 5);
+    assert_eq!(session.sim.weapons.hellfires, 0);
+    assert_eq!(session.sim.weapon_capacity.hellfires, 0);
+    assert_eq!(session.cheat_counter, 2);
+    assert!(session.pause_open());
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert!(!session.enhanced_hellfires_trigger);
+    assert!(!session.sim.enhanced_hellfires);
+    assert_eq!(session.sim.weapons.hellfires, 4);
+    assert_eq!(session.sim.weapon_capacity.hellfires, 5);
+    assert_eq!(session.sim.weapons.sidewinders, 0);
+    assert_eq!(session.sim.weapon_capacity.sidewinders, 0);
 
     // Escape closes the overlay back to ordinary play.
     assert!(session.advance(&key_edge_input(Key::Escape)));

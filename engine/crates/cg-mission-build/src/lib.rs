@@ -72,6 +72,8 @@ pub struct MissionBuildOptions {
     pub enhanced_rockets: bool,
     /// `modifiers.custom_flags["enhanced_cannon"]` resolved value.
     pub enhanced_cannon: bool,
+    /// `modifiers.custom_flags["enhanced_hellfires"]` resolved value.
+    pub enhanced_hellfires: bool,
     /// Mission-header stores are the defaults in multiplayer; this stays
     /// `None` exactly as mission launch passes it.
     pub preflight_stores: Option<cg_mission::LoadoutStores>,
@@ -102,6 +104,7 @@ impl Default for MissionBuildOptions {
             ammo_multiplier: 1.0,
             enhanced_rockets: false,
             enhanced_cannon: false,
+            enhanced_hellfires: false,
             preflight_stores: None,
             collisions_enabled: true,
             vehicle: cg_core::VehicleProfile::COMANCHE,
@@ -142,6 +145,25 @@ pub struct MissionBuild {
     pub stem: String,
 }
 
+/// Final construction-time cannon count for one airframe: lobby ammunition
+/// scaling first, gameplay tuning second, and the airframe cap last. This
+/// is the same ordering the other expendable lanes receive in the main
+/// construction block; centralizing it keeps mixed-aircraft multiplayer
+/// lanes bit-identical to the single-player workspace lane.
+fn airframe_cannon_rounds(
+    base_rounds: i64,
+    ammo_multiplier: f64,
+    player_tuning: cg_core::sim::GroupTuning,
+    vehicle: cg_core::VehicleProfile,
+) -> i64 {
+    let scaled = (base_rounds as f64 * ammo_multiplier).round().max(0.0) as i64;
+    let tuned = player_tuning.scale_ammo_store(scaled, false);
+    vehicle
+        .store_caps
+        .map(|caps| tuned.min(caps.cannon))
+        .unwrap_or(tuned)
+}
+
 /// Build the deterministic mission `Sim` and its spawn metadata from an
 /// asset source plus explicit options. This is the single construction
 /// implementation shared by the interactive client and the dedicated
@@ -168,6 +190,7 @@ pub fn build_mission(
     }
     sim.enhanced_rockets = options.enhanced_rockets;
     sim.enhanced_cannon = options.enhanced_cannon;
+    sim.enhanced_hellfires = options.enhanced_hellfires;
     // The player vehicle profile must be installed before player spawn:
     // the spawn path reads it for the hull override.
     sim.player_vehicle = options.vehicle;
@@ -252,28 +275,44 @@ pub fn build_mission(
             sim.weapon_capacity.apply_store_caps(&caps);
             sim.weapons.apply_store_caps(&caps);
         }
+        // The mission header's cannon count is authored for the oracle
+        // Comanche. An airframe default replaces that source count, then
+        // receives exactly the same multiplier/tuning/cap pipeline.
+        let base_cannon_rounds = options
+            .vehicle
+            .default_cannon_rounds
+            .unwrap_or(i64::from(mission.header.cannon_rounds));
+        let cannon_rounds = airframe_cannon_rounds(
+            base_cannon_rounds,
+            options.ammo_multiplier,
+            player_tuning,
+            options.vehicle,
+        );
+        sim.weapon_capacity.cannon = cannon_rounds;
+        sim.weapons.cannon = cannon_rounds;
+        if options.enhanced_hellfires {
+            // The enhancement replaces the selected Hellfire loadout with
+            // the same count in the retail GPS-Hellfire/Sidewinder pool. It
+            // runs after every scaling and airframe-cap factor so the moved
+            // count is the player's actual construction loadout.
+            cg_core::weapons::move_hellfires_to_gps_hellfires(
+                &mut sim.weapon_capacity,
+                &mut sim.weapons,
+            );
+        }
         // Oracle init `004acd60`: initial selection is the first nonzero
         // mission-loadout availability dword in cannon→rockets→Stinger→Hellfire
         // order, even when that dword's low-byte runtime pool truncated to zero.
         // An airframe-disabled class is never a valid initial selection even
         // when the mission stocks it; the scan advances in the same fixed
         // order past it.
-        sim.selected_weapon = sim.weapon_capacity.oracle_initial_selection();
-        if sim.selected_weapon.disabled_by(options.vehicle.disabled_weapons) {
-            use cg_core::WeaponSlot;
-            sim.selected_weapon = [
-                WeaponSlot::Cannon,
-                WeaponSlot::Rockets,
-                WeaponSlot::Stingers,
-                WeaponSlot::Hellfires,
-            ]
-            .into_iter()
-            .find(|slot| {
-                sim.weapon_capacity.ammunition(*slot) > 0
-                    && !slot.disabled_by(options.vehicle.disabled_weapons)
-            })
-            .unwrap_or(WeaponSlot::Artillery);
-        }
+        sim.selected_weapon = if options.enhanced_hellfires {
+            sim.weapon_capacity
+                .gps_hellfire_replacement_initial_selection(options.vehicle.disabled_weapons)
+        } else {
+            sim.weapon_capacity
+                .oracle_initial_selection_for_vehicle(options.vehicle.disabled_weapons)
+        };
         // Script waypoint coordinates are whole-cell torus values,
         // converted exactly as the oracle parser does: <<19 into
         // object-position units (position-units-spec). Trigger distance
@@ -316,6 +355,26 @@ pub fn build_mission(
         scale,
         &options.slot_vehicles,
     );
+
+    // Multiplayer lanes begin as copies of the workspace loadout. Mixed
+    // aircraft selection makes that insufficient for cannon: every lane
+    // re-resolves its own airframe's default (or the mission baseline for
+    // airframes without one) through the same deterministic scaling chain.
+    if let Some(mission) = mission.as_ref() {
+        for slot in 0..sim.player_slots.len() {
+            let vehicle = sim.player_slots[slot].vehicle;
+            let base_rounds = vehicle
+                .default_cannon_rounds
+                .unwrap_or(i64::from(mission.header.cannon_rounds));
+            let rounds = airframe_cannon_rounds(
+                base_rounds,
+                options.ammo_multiplier,
+                sim.tuning.player,
+                vehicle,
+            );
+            sim.set_player_slot_cannon_rounds(slot, rounds);
+        }
+    }
 
     let sampler_terrain = terrain.clone();
     let avoidance_terrain = terrain.clone();
@@ -405,4 +464,40 @@ pub fn build_mission(
         player_slot_collisions: players.slot_collisions,
         stem: stem.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cannon_cap_vehicle(cap: i64) -> cg_core::VehicleProfile {
+        cg_core::VehicleProfile {
+            store_caps: Some(cg_core::WeaponStores {
+                cannon: cap,
+                rockets: i64::MAX,
+                stingers: i64::MAX,
+                hellfires: i64::MAX,
+                artillery: i64::MAX,
+                wingmen: i64::MAX,
+                sidewinders: i64::MAX,
+            }),
+            ..cg_core::VehicleProfile::COMANCHE
+        }
+    }
+
+    #[test]
+    fn airframe_cannon_rounds_scale_tune_and_cap_in_construction_order() {
+        let mut tuning = cg_core::sim::GroupTuning::stock();
+        tuning.ammo_percent = 150;
+        assert_eq!(
+            airframe_cannon_rounds(1000, 1.5, tuning, cannon_cap_vehicle(2500)),
+            2250,
+            "lobby scaling composes before player ammo tuning"
+        );
+        assert_eq!(
+            airframe_cannon_rounds(1000, 1.5, tuning, cannon_cap_vehicle(2000)),
+            2000,
+            "the airframe cap is the final word"
+        );
+    }
 }

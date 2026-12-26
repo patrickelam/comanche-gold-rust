@@ -1,14 +1,103 @@
-//! SA-342 Gazelle cockpit profile.
+//! SA-342 Gazelle.
 //!
-//! Original composition from cockpit reference photography. The Gazelle is a
-//! small bubble-canopy helicopter: nearly uninterrupted curved glass all
-//! around, thin arcing canopy frames, and a narrow central instrument
-//! pedestal shared between the two front seats. The pilot flies from the
-//! RIGHT seat, so the composition is biased: the pedestal sits left of screen
-//! center and the right-forward quarter stays open glass.
+//! Flight/armament: the light scout mosquito - a quarter of the Comanche's
+//! weight class, single engine, fragile, but tiny and nimble. Small stores
+//! fit: a handful of HOT-class ATGMs or light rockets. The M621 20mm cannon
+//! is a fixed right-fuselage mount with a few degrees of fire-control
+//! articulation rather than a chin turret, fed at the M134-class profile:
+//! one damage per hit, one round per tracer, high cyclic rate, and a deep
+//! 2,000-round belt.
+//!
+//! Cockpit composition from reference photography. The Gazelle is a small
+//! bubble-canopy helicopter: nearly uninterrupted curved glass all around,
+//! thin arcing canopy frames, and a narrow central instrument pedestal
+//! shared between the two front seats. The pilot flies from the RIGHT seat,
+//! so the composition is biased: the pedestal sits left of screen center
+//! and the right-forward quarter stays open glass.
 
-use super::canvas::{CockpitTheme, Paint};
-use super::plan::{CockpitElement, CockpitLayout, CockpitPlan, DesignRect, PanelExtension};
+use crate::cockpit::{
+    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
+    CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
+};
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::sim::weapon_toggle;
+use cg_core::VehicleProfile;
+
+pub const ID: &str = "gazelle";
+pub const DISPLAY_NAME: &str = "SA-342 Gazelle";
+
+pub fn profile() -> VehicleProfile {
+    VehicleProfile {
+        model_asset: "GAZELLE.AI",
+        retractable_gear: false,
+        internal_bay: false,
+        efams_capable: false,
+        // Side-by-side cabin, pilot in the RIGHT seat (type-certificated RH
+        // seat at STA +1440mm). Attachment units, roughly 350k per meter.
+        seat_lateral_offset: 100000,
+        // Light scout: two stores stations, four slots.
+        base_hardpoints: 4,
+        efams_hardpoints: 0,
+        hardpoint_count: 2,
+        hull_override: Some(12),
+        // gzbh_bod.3do: attachment 3/4 at +232k right side matches the M621
+        // 20mm cannon's real right-fuselage mount - fixed, not a chin
+        // turret. The stores pair is attachments 5/6.
+        trainable_cannon: false,
+        // Fixed-mount fire control may steer the bore a few degrees rather
+        // than requiring perfect airframe alignment for every shot.
+        cannon_fixed_arc: deg(4.0),
+        gun_mount_attachment: [232408, -116616, -270936],
+        ordnance_attachments: [
+            [-301123, -50421, -346112],
+            [312328, -50421, -346112],
+            // Two stations only: the trailing slots inherit the Comanche
+            // baseline verbatim (inert - the two-station fire alternation
+            // never indexes them).
+            [260_653, -75_040, -498_022],
+            [-261_295, -75_040, -498_022],
+        ],
+        // gzbh_bod header lower extent: 9.9 ft - shallowest of the roster.
+        gear_underside: gear_underside_for_depth(864832),
+        // Heavier vertical pull than the Comanche makes the light scout
+        // drop decisively; the stronger rotor keeps that weight from
+        // feeling sluggish and gives a tilted airframe much harder
+        // horizontal acceleration for missile-dodging breaks.
+        gravity_bias: -2520,
+        lift_scale: scale(2.106),
+        overtorque_stress_threshold: 126,
+        overtorque_damage_threshold: 1079,
+        cyclic_gain: 184025,
+        attitude_spring_rate: 6,
+        pedal_gain: 4740,
+        flapback_onset: 331811,
+        flapback_strong_onset: 357908,
+        flapback_bias: -5965232,
+        flapback_bias_strong: -23860928,
+        // The light scout is meant to sideslip freely: the stock
+        // weathervane gain (-20) constantly pulls the nose back onto the
+        // velocity vector, so a quarter-strength restoring force preserves
+        // some stability without fighting sideways flight.
+        weathervane_gain: -5,
+        wind_scale: scale(1.3),
+        turbulence_scale: scale(1.2),
+        ceiling_altitude: 108422758,
+        // Tiny airframe geometry plus the roster-wide low-altitude
+        // signature reduction makes the Gazelle very hard to spot close to
+        // the ground. Its fixed gear and external stores keep the
+        // Comanche's stealth advantage clear.
+        detection_scale: scale(0.88),
+        sensor_range_scale: scale(0.75),
+        cannon_payload: 1,
+        cannon_rof_scale: scale(4.0),
+        cannon_rounds_per_shot: 1,
+        default_cannon_rounds: Some(2000),
+        // No Hellfires for non-American airframes - rockets and Stingers only.
+        disabled_weapons: weapon_toggle::HELLFIRES,
+        store_caps: caps(2000, 24, 0),
+        ..VehicleProfile::COMANCHE
+    }
+}
 
 const GAZELLE_THEME: CockpitTheme = CockpitTheme {
     black: [6, 7, 8],
@@ -24,7 +113,7 @@ const GAZELLE_THEME: CockpitTheme = CockpitTheme {
     white: [222, 220, 204],
 };
 
-pub(crate) const GAZELLE_LAYOUT: CockpitLayout = CockpitLayout {
+pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 400,
@@ -34,56 +123,6 @@ pub(crate) const GAZELLE_LAYOUT: CockpitLayout = CockpitLayout {
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
-
-fn poly(points: &[(i32, i32)], paint: Paint) -> CockpitElement {
-    CockpitElement::FillPolygon {
-        points: points.to_vec(),
-        paint,
-    }
-}
-
-fn rect(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Rect { x0, y0, x1, y1, paint }
-}
-
-fn outline(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::RectOutline { x0, y0, x1, y1, paint }
-}
-
-fn line(x0: i32, y0: i32, x1: i32, y1: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Line { x0, y0, x1, y1, paint }
-}
-
-fn thick_line(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    paint: Paint,
-) -> CockpitElement {
-    CockpitElement::ThickLine {
-        x0,
-        y0,
-        x1,
-        y1,
-        thickness,
-        paint,
-    }
-}
-
-fn circle(cx: i32, cy: i32, radius: i32, paint: Paint) -> CockpitElement {
-    CockpitElement::Circle { cx, cy, radius, paint }
-}
-
-fn gauge(cx: i32, cy: i32, radius: i32, needle_angle: f32) -> CockpitElement {
-    CockpitElement::Gauge {
-        cx,
-        cy,
-        radius,
-        needle_angle,
-    }
-}
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
@@ -238,7 +277,7 @@ fn push_side_details(elements: &mut Vec<CockpitElement>) {
     ]);
 }
 
-pub(crate) fn gazelle_plan() -> CockpitPlan {
+pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(128);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
@@ -246,10 +285,10 @@ pub(crate) fn gazelle_plan() -> CockpitPlan {
     push_side_details(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
-            display: GAZELLE_LAYOUT.left_display,
+            display: COCKPIT_LAYOUT.left_display,
         },
         CockpitElement::DisplayBezel {
-            display: GAZELLE_LAYOUT.right_display,
+            display: COCKPIT_LAYOUT.right_display,
         },
     ]);
     CockpitPlan {
@@ -257,3 +296,16 @@ pub(crate) fn gazelle_plan() -> CockpitPlan {
         elements,
     }
 }
+
+pub const SPEC: AircraftSpec = AircraftSpec {
+    id: ID,
+    display_name: DISPLAY_NAME,
+    sort_order: None,
+    preview_zoom: 100,
+    preview_raise: 0,
+    profile,
+    cockpit: Some(CockpitSpec {
+        layout: COCKPIT_LAYOUT,
+        build_plan: cockpit_plan,
+    }),
+};

@@ -8,6 +8,11 @@ No game assets are included. You need `Cgold.pff` and `Resource.pff`.
 
 Mainline builds are published as [GitHub Releases](https://github.com/patrickelam/comanche-gold-rust/releases). Releases use `YYYY.M.N` versions, where `N` increments within each month. Each release carries Windows 10+ x64, experimental Windows 7 x64, Linux x64, and Apple Silicon macOS client packages containing the executable, example configuration, user documentation, license notices, and checksums.
 
+The experimental Windows 7 package targets Windows 7 SP1 x64 with two limitations:
+
+- Gamepad support is limited to XInput (Xbox-compatible) controllers. HID joysticks and HOTAS devices are not visible to this build, because the `Windows.Gaming.Input` backend used on newer Windows versions does not exist on Windows 7.
+- DirectX 12 does not exist on Windows 7, so graphics presentation relies on the remaining backends. GPU vendor drivers with OpenGL or Vulkan support are required; the drivers that ship with Windows 7 itself are not sufficient.
+
 The dedicated server is published as a Linux x86-64 Docker image at `ghcr.io/patrickelam/comanche-gold-rust/cg-server`. Each release is tagged by version, and `latest` follows the newest mainline release.
 
 The retail executable is used only as a behavior reference during development. It is not required at runtime, and no retail code is copied. Multiplayer is new protocol work: this client talks to `cg-server`, not to retail DirectPlay, NovaWorld, or the original lobby services. Compatibility with the retail game is still incomplete, especially outside the tested campaign missions.

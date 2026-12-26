@@ -105,16 +105,17 @@ pub(crate) fn build_epoch_vfs(config: &EpochAssetConfig) -> Result<(Vfs, String)
 /// Map lobby modifiers + roster loadouts onto [`MissionBuildOptions`]. Flight
 /// tuning is pinned to oracle defaults: the server is the sole tuning
 /// authority and the client applies the same profile from the protocol
-/// contract rather than its local config. `enhanced_rockets` and
-/// `enhanced_cannon` are the lobby's atomic settings. The authoritative
-/// server always installs player lanes — even a one-player lobby steps
-/// through `step_multiplayer`.
+/// contract rather than its local config. The three gameplay enhancement
+/// booleans are the lobby's atomic settings. The authoritative server always
+/// installs player lanes — even a one-player lobby steps through
+/// `step_multiplayer`.
 pub fn options_from_modifiers(
     modifiers: &crate::proto::Modifiers,
     gameplay_tuning: Option<cg_core::sim::GameplayTuning>,
     player_count: usize,
     enhanced_rockets: bool,
     enhanced_cannon: bool,
+    enhanced_hellfires: bool,
 ) -> MissionBuildOptions {
     MissionBuildOptions {
         player_count,
@@ -131,6 +132,7 @@ pub fn options_from_modifiers(
         ammo_multiplier: modifiers.ammo_multiplier,
         enhanced_rockets,
         enhanced_cannon,
+        enhanced_hellfires,
         preflight_stores: None,
         collisions_enabled: true,
         // Baseline airframe: the per-lane override vector `slot_vehicles`
@@ -140,5 +142,25 @@ pub fn options_from_modifiers(
         // bit-exactly.
         vehicle: cg_core::VehicleProfile::COMANCHE,
         slot_vehicles: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lobby_enhanced_hellfires_reaches_shared_mission_construction() {
+        let options = options_from_modifiers(
+            &crate::proto::Modifiers::default(),
+            None,
+            2,
+            false,
+            false,
+            true,
+        );
+        assert!(options.enhanced_hellfires);
+        assert!(options.install_player_lanes);
+        assert_eq!(options.player_count, 2);
     }
 }

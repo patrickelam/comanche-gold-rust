@@ -14,7 +14,10 @@
 //!
 //! Multiplayer determinism: the profile is a mission-construction input
 //! threaded through `MissionBuildOptions`; like gameplay tuning it must be
-//! identical on every peer once aircraft selection exists.
+//! identical on every peer once aircraft selection exists. The roster of
+//! per-aircraft profiles is baked into the `cg-aircraft` content crate as
+//! typed literals over this baseline - compile-time identical everywhere
+//! by construction.
 
 use cg_mission::{
     oracle_angle_degree_fraction_signed as degree_fraction, oracle_angle_degrees_signed as degrees,
@@ -123,11 +126,11 @@ pub struct VehicleProfile {
 
     /// Fuselage-underside constant of the ground-contact plane (oracle
     /// 9 feet). The deployed contact depth is this plus the gear-strut
-    /// rail term (`rail × 0x77ffd` high product). Per-aircraft tuning
-    /// sets the total depth through the `gear_contact_depth` cfg key,
-    /// which converts through the stock strut constant - the rail-transit
-    /// shape stays the Comanche's, which fixed-gear aircraft never see
-    /// because their rail is always fully deployed.
+    /// rail term (`rail × 0x77ffd` high product). Per-aircraft values are
+    /// baked into the roster as the total mined underside depth converted
+    /// through the stock strut constant - the rail-transit shape stays the
+    /// Comanche's, which fixed-gear aircraft never see because their rail
+    /// is always fully deployed.
     pub gear_underside: i32,
     // ---- damage ----
     /// Impact-velocity allowance with gear deployed before hull damage
@@ -266,6 +269,11 @@ pub struct VehicleProfile {
     /// `weapon_toggle` bits. Disabled classes cannot be selected by
     /// cycling or direct selection and never consume fire quanta.
     pub disabled_weapons: u8,
+    /// Airframe-authored default cannon load. The mission header's cannon
+    /// count is the Comanche-authored oracle baseline; a non-`None` value
+    /// replaces that count before lobby ammunition scaling, gameplay tuning,
+    /// and the airframe store cap. `None` preserves stock mission behavior.
+    pub default_cannon_rounds: Option<i64>,
     /// Per-class store caps independent of the mission loadout. `None`
     /// means the mission header counts apply uncapped (stock Comanche
     /// behavior). Caps clamp both the runtime stores and the FARP
@@ -364,270 +372,10 @@ impl VehicleProfile {
             [448_248, -75_040, -498_022],
         ],
         disabled_weapons: 0,
+        default_cannon_rounds: None,
         store_caps: None,
         seat_lateral_offset: 0,
     };
-
-
-    /// Apply one `helicopters.cfg` section's overrides on top of this
-    /// profile. Every key is optional; absent keys keep the receiver's
-    /// value, so a sparse section inherits the full Comanche stock baseline.
-    ///
-    /// Key schema (section name is the aircraft id):
-    ///
-    /// ```text
-    /// name/display/cannon_sound/model are host metadata, not read here.
-    ///
-    /// Fixed-point multipliers are decimal floats with 1.0 = stock:
-    ///   lift_scale, translational_lift_scale, sideslip_drag_scale,
-    ///   wind_scale, turbulence_scale, detection_scale, sensor_range_scale,
-    ///   cannon_rof_scale
-    ///
-    /// Raw oracle integer units:
-    ///   rotor_spool_step, gravity_bias, overtorque_stress_threshold,
-    ///   overtorque_damage_threshold, ground_effect_base, ceiling_altitude,
-    ///   ceiling_damping_shift, cyclic_gain, attitude_spring_rate,
-    ///   bank_coupling_gain, pedal_gain, yaw_damping_shift,
-    ///   collective_target_rate, flapback_onset, flapback_strong_onset,
-    ///   flapback_bias, flapback_bias_strong, weathervane_threshold,
-    ///   weathervane_gain, damping_band_low, damping_band_high,
-    ///   landing_allowance_gear_down, landing_allowance_gear_up,
-    ///   cannon_payload, hardpoint_count
-    ///
-    /// Angle keys are decimal degrees (fractional allowed), converted to
-    /// oracle full-circle units through the per-degree quantum:
-    ///   gun_azimuth_min, gun_azimuth_max, gun_elevation_min, gun_elevation_max
-    ///   (legacy `gun_azimuth_limit` sets both azimuth bounds to ±N when the
-    ///   explicit keys are absent)
-    ///
-    /// Booleans (true/yes/1/on):
-    ///   retractable_gear, internal_bay, efams_capable, trainable_cannon
-    ///
-    /// hull = N            -> hull_override Some(N); absent keeps stock None
-    /// cannon_sound = NAME -> fire-report asset; string is process-leaked so
-    ///                        the Copy profile can carry it (config loads
-    ///                        once per process)
-    /// disabled_weapons = cannon,rockets,stingers,hellfires,artillery,
-    ///                    sidewinders,ground_missiles   (comma-separated)
-    /// cap_cannon/cap_rockets/cap_stingers/cap_hellfires/cap_artillery/
-    /// cap_sidewinders = N -> store caps; any cap key builds Some(caps)
-    ///                        with unspecified classes left uncapped
-    /// ```
-    pub fn apply_config(mut self, config: &crate::Config, section: &str) -> Self {
-        let int = |key: &str, default: i32| config.int_or(section, key, default);
-        let scale = |key: &str, default: i32| {
-            config
-                .get(section, key)
-                .and_then(|raw| raw.parse::<f64>().ok())
-                .map(|value| (value * 65536.0).round() as i32)
-                .unwrap_or(default)
-        };
-        let degrees = |key: &str, default: i32| {
-            config
-                .get(section, key)
-                .and_then(|raw| raw.parse::<f64>().ok())
-                .map(|value| {
-                    (value * f64::from(cg_mission::ANGLE_UNITS_PER_DEGREE)).round() as i32
-                })
-                .unwrap_or(default)
-        };
-
-        self.rotor_spool_step = int("rotor_spool_step", self.rotor_spool_step);
-        self.gravity_bias = int("gravity_bias", self.gravity_bias);
-        self.lift_scale = scale("lift_scale", self.lift_scale);
-        self.overtorque_stress_threshold =
-            int("overtorque_stress_threshold", self.overtorque_stress_threshold);
-        self.overtorque_damage_threshold =
-            int("overtorque_damage_threshold", self.overtorque_damage_threshold);
-        self.translational_lift_scale =
-            scale("translational_lift_scale", self.translational_lift_scale);
-        self.ground_effect_base = int("ground_effect_base", self.ground_effect_base);
-        self.ceiling_altitude = int("ceiling_altitude", self.ceiling_altitude);
-        self.ceiling_damping_shift =
-            int("ceiling_damping_shift", self.ceiling_damping_shift as i32) as u32;
-
-        self.cyclic_gain = int("cyclic_gain", self.cyclic_gain);
-        self.attitude_spring_rate = int("attitude_spring_rate", self.attitude_spring_rate);
-        self.bank_coupling_gain = int("bank_coupling_gain", self.bank_coupling_gain);
-        self.pedal_gain = int("pedal_gain", self.pedal_gain);
-        self.yaw_damping_shift = int("yaw_damping_shift", self.yaw_damping_shift as i32) as u32;
-        self.collective_target_rate = int("collective_target_rate", self.collective_target_rate);
-
-        self.flapback_onset = int("flapback_onset", self.flapback_onset);
-        self.flapback_strong_onset = int("flapback_strong_onset", self.flapback_strong_onset);
-        self.flapback_bias = int("flapback_bias", self.flapback_bias);
-        self.flapback_bias_strong = int("flapback_bias_strong", self.flapback_bias_strong);
-        self.sideslip_drag_scale = scale("sideslip_drag_scale", self.sideslip_drag_scale);
-        self.weathervane_threshold = int("weathervane_threshold", self.weathervane_threshold);
-        self.weathervane_gain = int("weathervane_gain", self.weathervane_gain);
-        self.damping_band_low = int("damping_band_low", self.damping_band_low);
-        self.damping_band_high = int("damping_band_high", self.damping_band_high);
-        self.wind_scale = scale("wind_scale", self.wind_scale);
-        self.turbulence_scale = scale("turbulence_scale", self.turbulence_scale);
-
-        self.landing_allowance_gear_down =
-            int("landing_allowance_gear_down", self.landing_allowance_gear_down);
-        self.landing_allowance_gear_up =
-            int("landing_allowance_gear_up", self.landing_allowance_gear_up);
-        // Total deployed underside depth in position units, converted into
-        // the fuselage constant through the stock strut term at full rail
-        // deployment (0x50000000). Round-trips exactly: the Comanche's
-        // total depth maps back onto feet(9).
-        if let Some(raw) = config.get(section, "gear_contact_depth") {
-            if let Ok(depth) = raw.trim().parse::<i32>() {
-                let full_strut =
-                    cg_mission::unsigned_high_product(5 << 28, 491_517);
-                self.gear_underside = depth - full_strut;
-            }
-        }
-        if let Some(raw) = config.get(section, "hull") {
-            if let Ok(hull) = raw.parse::<i32>() {
-                self.hull_override = Some(hull);
-            }
-        }
-
-        self.detection_scale = scale("detection_scale", self.detection_scale);
-        self.sensor_range_scale = scale("sensor_range_scale", self.sensor_range_scale);
-        // Detection floor is authored in feet (fractional allowed) and
-        // converted to position units; zero keeps the stock no-floor lane.
-        if let Some(raw) = config.get(section, "stealth_floor") {
-            if let Ok(value) = raw.trim().parse::<f64>() {
-                self.stealth_floor = (value * feet(1) as f64).round() as i32;
-            }
-        }
-
-        self.retractable_gear = config.bool_or(section, "retractable_gear", self.retractable_gear);
-        self.internal_bay = config.bool_or(section, "internal_bay", self.internal_bay);
-        self.efams_capable = config.bool_or(section, "efams_capable", self.efams_capable);
-        self.trainable_cannon =
-            config.bool_or(section, "trainable_cannon", self.trainable_cannon);
-        // Legacy symmetric key: `gun_azimuth_limit = N` sets both bounds
-        // to ±N when the explicit min/max keys are absent.
-        if let Some(raw) = config.get(section, "gun_azimuth_limit") {
-            if let Ok(value) = raw.parse::<f64>() {
-                let units = (value * f64::from(cg_mission::ANGLE_UNITS_PER_DEGREE)).round() as i32;
-                self.gun_azimuth_min = -units;
-                self.gun_azimuth_max = units;
-            }
-        }
-        self.gun_azimuth_min = degrees("gun_azimuth_min", self.gun_azimuth_min);
-        self.gun_azimuth_max = degrees("gun_azimuth_max", self.gun_azimuth_max);
-        self.gun_elevation_min = degrees("gun_elevation_min", self.gun_elevation_min);
-        self.gun_elevation_max = degrees("gun_elevation_max", self.gun_elevation_max);
-        self.cannon_fixed_tilt = degrees("cannon_fixed_tilt", self.cannon_fixed_tilt);
-        self.cannon_fixed_arc = degrees("cannon_fixed_arc", self.cannon_fixed_arc);
-        if let Some(name) = config.get(section, "cannon_sound") {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                // Process-lifetime internment: the profile is Copy, and
-                // helicopters.cfg loads once per process, so the leak is
-                // bounded by the number of distinct configured sounds.
-                self.cannon_sound = Box::leak(trimmed.to_string().into_boxed_str());
-            }
-        }
-        if let Some(name) = config.get(section, "model") {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                self.model_asset = Box::leak(trimmed.to_string().into_boxed_str());
-            }
-        }
-        self.cannon_payload = int("cannon_payload", self.cannon_payload as i32) as i64;
-        self.cannon_rof_scale = scale("cannon_rof_scale", self.cannon_rof_scale);
-        self.cannon_rounds_per_shot = int(
-            "cannon_rounds_per_shot",
-            self.cannon_rounds_per_shot as i32,
-        ) as i64;
-        self.hardpoint_count = int("hardpoint_count", i32::from(self.hardpoint_count)) as u8;
-        self.base_hardpoints = int("base_hardpoints", i32::from(self.base_hardpoints)) as u8;
-        self.efams_hardpoints = int("efams_hardpoints", i32::from(self.efams_hardpoints)) as u8;
-        self.seat_lateral_offset = int("seat_lateral_offset", self.seat_lateral_offset);
-        // Attachment geometry: comma-separated components, semicolon-
-        // separated stations. `gun_mount = x,y,z` is one triple;
-        // `ordnance_attachments = x,y,z;x,y,z;...` and the efams variant
-        // are station triples in launch-counter order.
-        let parse_ints = |raw: &str| -> Vec<i32> {
-            raw.split(',')
-                .filter_map(|token| token.trim().parse::<i32>().ok())
-                .collect()
-        };
-        if let Some(raw) = config.get(section, "gun_mount") {
-            let values = parse_ints(raw);
-            if values.len() == 3 {
-                self.gun_mount_attachment = [values[0], values[1], values[2]];
-            }
-        }
-        if let Some(raw) = config.get(section, "ordnance_attachments") {
-            for (slot, station) in raw.split(';').take(4).enumerate() {
-                let values = parse_ints(station);
-                if values.len() == 3 {
-                    self.ordnance_attachments[slot] = [values[0], values[1], values[2]];
-                }
-            }
-        }
-        if let Some(raw) = config.get(section, "efams_attachments") {
-            for (slot, station) in raw.split(';').take(2).enumerate() {
-                let values = parse_ints(station);
-                if values.len() == 3 {
-                    self.efams_attachments[slot] = [values[0], values[1], values[2]];
-                }
-            }
-        }
-        if let Some(raw) = config.get(section, "disabled_weapons") {
-            use crate::sim::weapon_toggle as wt;
-            let mut mask = 0u8;
-            for token in raw.split(',').map(str::trim).filter(|token| !token.is_empty()) {
-                mask |= match token.to_ascii_lowercase().as_str() {
-                    "cannon" => wt::CANNON,
-                    "rockets" => wt::ROCKETS,
-                    "stingers" => wt::STINGERS,
-                    "hellfires" => wt::HELLFIRES,
-                    "artillery" => wt::ARTILLERY,
-                    "sidewinders" => wt::SIDEWINDERS,
-                    "ground_missiles" => wt::GROUND_MISSILES,
-                    _ => 0,
-                };
-            }
-            self.disabled_weapons = mask;
-        }
-        let cap = |key: &str| {
-            config
-                .get(section, key)
-                .and_then(|raw| raw.parse::<i64>().ok())
-        };
-        let caps = [
-            ("cap_cannon", 0usize),
-            ("cap_rockets", 1),
-            ("cap_stingers", 2),
-            ("cap_hellfires", 3),
-            ("cap_artillery", 4),
-            ("cap_sidewinders", 5),
-        ];
-        if caps.iter().any(|(key, _)| cap(key).is_some()) {
-            let mut stores = self.store_caps.unwrap_or(crate::weapons::WeaponStores {
-                cannon: i64::MAX,
-                rockets: i64::MAX,
-                stingers: i64::MAX,
-                hellfires: i64::MAX,
-                artillery: i64::MAX,
-                wingmen: i64::MAX,
-                sidewinders: i64::MAX,
-            });
-            for (key, index) in caps {
-                if let Some(value) = cap(key) {
-                    match index {
-                        0 => stores.cannon = value,
-                        1 => stores.rockets = value,
-                        2 => stores.stingers = value,
-                        3 => stores.hellfires = value,
-                        4 => stores.artillery = value,
-                        _ => stores.sidewinders = value,
-                    }
-                }
-            }
-            self.store_caps = Some(stores);
-        }
-        self
-    }
 }
 
 impl Default for VehicleProfile {
@@ -657,63 +405,7 @@ mod tests {
         assert_eq!(v.rotor_spool_step, 1 << 21);
         assert!(v.retractable_gear && v.internal_bay && v.efams_capable && v.trainable_cannon);
         assert_eq!(v.hull_override, None);
+        assert_eq!(v.default_cannon_rounds, None);
         assert_eq!(v.store_caps, None);
-    }
-
-    #[test]
-    fn empty_config_section_preserves_stock() {
-        let config = crate::Config::parse("[apache]\n");
-        let profile = VehicleProfile::COMANCHE.apply_config(&config, "apache");
-        assert_eq!(profile, VehicleProfile::COMANCHE);
-    }
-
-    #[test]
-    fn config_scales_parse_as_fixed_point_floats() {
-        let config = crate::Config::parse("[apache]\nlift_scale = 1.25\nwind_scale = 0.5\n");
-        let profile = VehicleProfile::COMANCHE.apply_config(&config, "apache");
-        assert_eq!(profile.lift_scale, (1.25 * 65536.0) as i32);
-        assert_eq!(profile.wind_scale, FIXED_ONE / 2);
-        // Unspecified scales keep the stock value.
-        assert_eq!(profile.turbulence_scale, FIXED_ONE);
-    }
-
-    #[test]
-    fn config_angles_parse_as_degrees() {
-        let config = crate::Config::parse("[apache]\ngun_azimuth_limit = 120\n");
-        let profile = VehicleProfile::COMANCHE.apply_config(&config, "apache");
-        let units = (120.0 * f64::from(cg_mission::ANGLE_UNITS_PER_DEGREE)).round() as i32;
-        assert_eq!(profile.gun_azimuth_min, -units);
-        assert_eq!(profile.gun_azimuth_max, units);
-    }
-
-    #[test]
-    fn config_asymmetric_azimuth_window_overrides_legacy_limit() {
-        let config = crate::Config::parse(
-            "[blackhawk]\ngun_azimuth_limit = 120\ngun_azimuth_min = 40\ngun_azimuth_max = 130\n",
-        );
-        let profile = VehicleProfile::COMANCHE.apply_config(&config, "blackhawk");
-        let unit = f64::from(cg_mission::ANGLE_UNITS_PER_DEGREE);
-        assert_eq!(profile.gun_azimuth_min, (40.0 * unit).round() as i32);
-        assert_eq!(profile.gun_azimuth_max, (130.0 * unit).round() as i32);
-    }
-
-    #[test]
-    fn config_equipment_flags_and_metadata_apply() {
-        let text = "[apache]\nretractable_gear = false\ninternal_bay = false\n\
-                    efams_capable = false\nhull = 25\ndisabled_weapons = stingers,hellfires\n\
-                    cap_hellfires = 8\nhardpoint_count = 4\n";
-        let config = crate::Config::parse(text);
-        let profile = VehicleProfile::COMANCHE.apply_config(&config, "apache");
-        assert!(!profile.retractable_gear && !profile.internal_bay && !profile.efams_capable);
-        assert!(profile.trainable_cannon, "unspecified flags inherit stock");
-        assert_eq!(profile.hull_override, Some(25));
-        assert_eq!(
-            profile.disabled_weapons,
-            crate::sim::weapon_toggle::STINGERS | crate::sim::weapon_toggle::HELLFIRES
-        );
-        let caps = profile.store_caps.expect("any cap key builds the caps struct");
-        assert_eq!(caps.hellfires, 8);
-        assert_eq!(caps.rockets, i64::MAX, "unmentioned classes stay uncapped");
-        assert_eq!(profile.hardpoint_count, 4);
     }
 }

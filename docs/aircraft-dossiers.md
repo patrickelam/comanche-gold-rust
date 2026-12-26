@@ -1,9 +1,11 @@
 # Aircraft dossiers — real-world data and flight-profile rationale
 
-Research notes and the rationale behind the `helicopters.cfg` roster
-values. The implemented values live in `engine/helicopters.cfg`; this
-document records the real-world statistics they were derived from and the
-design decisions behind them. Every value is tuned against the stock
+Research notes and the rationale behind the baked roster values. The
+implemented values live in the per-aircraft modules of
+`engine/crates/cg-aircraft/src/` — one Rust file per helicopter carrying
+its sim profile as a typed deviation literal over the Comanche baseline.
+This document records the real-world statistics they were derived from
+and the design decisions behind them. Every value is tuned against the stock
 Comanche profile, which is the oracle's own tuning rather than the real
 RAH-66's published performance. Where the real aircraft and the game
 calibration disagree, gameplay continuity with the oracle wins ties.
@@ -54,7 +56,8 @@ cap_hellfires = 14          cap_stingers = 6
   than a Hellfire missile); everything else is easier to spot. Scaled by
   size and signature treatment.
 - **sensor_range_scale** — anchored on sensor fit (Longbow FCR best-in-class).
-- **Angles** — the cfg parser reads decimal degrees. Azimuth is relative
+- **Angles** — the profile literals author decimal degrees through the
+  `deg` conversion helper. Azimuth is relative
   to the nose; negative is RIGHT of boresight in oracle units, positive
   left. The azimuth window is asymmetric-capable and the fire-control
   solution windows it in center/half-width form so the peg edge is

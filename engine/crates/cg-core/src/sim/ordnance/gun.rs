@@ -68,6 +68,21 @@ pub fn chase_player_weapon_servos(
         GUN_SERVO_BAND,
         GUN_AZIMUTH_SLEW,
     );
+    // Mount one uses the same positional-servo byte model as the oracle's
+    // primary cannon. On single-cannon aircraft both lanes stay zero, so
+    // these extra chases cannot alter stock state.
+    dynamics.secondary_gun_elevation = chase_gun_servo(
+        dynamics.secondary_gun_elevation,
+        dynamics.desired_secondary_gun_elevation,
+        GUN_SERVO_BAND,
+        GUN_ELEVATION_SLEW,
+    );
+    dynamics.secondary_gun_azimuth = chase_gun_servo(
+        dynamics.secondary_gun_azimuth,
+        dynamics.desired_secondary_gun_azimuth,
+        GUN_SERVO_BAND,
+        GUN_AZIMUTH_SLEW,
+    );
     // Enhanced rockets slew both aim servos ~30% faster than the stock
     // pitch-aim rate; the stock path keeps ROCKET_PITCH_SLEW.
     let rocket_slew = if enhanced_rockets {
@@ -320,14 +335,272 @@ fn cannon_round_hits_terrain(
     false
 }
 
+/// Cannon/rocket fire-control solution for one mount. The rocket channels
+/// are computed from the same target geometry but are consumed only from the
+/// primary mount, preserving the oracle's single rocket reference solution.
+type MountFireControlSolution = (i32, i32, i32, i32);
+
+/// Rest command for one mount: trainable off-center windows park at their
+/// azimuth center, while the stock symmetric window parks at the oracle's
+/// exact zero. Elevation and rocket channels park at zero before fixed-bore
+/// clamping.
+fn cannon_mount_rest_solution(
+    mount: &crate::vehicle::CannonMountProfile,
+) -> MountFireControlSolution {
+    let rest_azimuth =
+        ((i64::from(mount.azimuth_min) + i64::from(mount.azimuth_max)) / 2) as i32;
+    (rest_azimuth, 0, 0, 0)
+}
+
+/// Apply the trainable/fixed-mount command clamp exactly as the scalar
+/// oracle-compatible primary path did.
+fn clamp_cannon_mount_solution(
+    mount: &crate::vehicle::CannonMountProfile,
+    desired_azimuth: i32,
+    desired_elevation: i32,
+) -> (i32, i32) {
+    let clamped_azimuth = if mount.trainable {
+        desired_azimuth
+    } else {
+        desired_azimuth.clamp(-mount.fixed_arc, mount.fixed_arc)
+    };
+    let clamped_elevation = if mount.trainable {
+        desired_elevation
+    } else {
+        mount.fixed_tilt + desired_elevation.clamp(-mount.fixed_arc, mount.fixed_arc)
+    };
+    (clamped_azimuth, clamped_elevation)
+}
+
+/// Solve the oracle cannon/rocket fire-control geometry against one cannon
+/// mount position. Moving the origin into data is behavior-neutral for the
+/// primary mount and gives wing/side mounts their own parallax, lead, drop,
+/// and training-limit solution.
+#[allow(clippy::too_many_arguments)]
+fn solve_mount_fire_control(
+    mount: &crate::vehicle::CannonMountProfile,
+    mount_position: (i64, i64, i64),
+    target_x: i64,
+    target_z: i64,
+    target_alt: i64,
+    profile: CollisionProfile,
+    target_vx: i64,
+    target_vz: i64,
+    target_vy: i64,
+    player_alt: i64,
+    player_pitch: u32,
+    player_yaw: u32,
+    player_roll: u32,
+    player_vx: i64,
+    player_vz: i64,
+    player_vy: i64,
+    gear_offset: i64,
+    rocket_class: bool,
+    cannon_selected: bool,
+    enhanced_cannon: bool,
+    enhanced_rockets: bool,
+    flight: Option<&FlightServices>,
+) -> MountFireControlSolution {
+    let (gun_x, gun_z, gun_alt) = mount_position;
+    // Byte decode at LAB_004ab274: the horizontal fire-control
+    // origin is always the cached cannon mount aa190/aa1b8. The
+    // vertical origin is the cannon mount aa1e0 for non-rockets,
+    // but the rocket branch uses airframe y + gear/underside
+    // offset aa348. That lower rocket origin is part of the live
+    // launch solution and is especially visible on close shots.
+    let base_dx = i64::from(position_delta32(target_x, gun_x));
+    let base_dz = i64::from(position_delta32(target_z, gun_z));
+    let mut delta_x = base_dx;
+    let mut delta_z = base_dz;
+    let mut horizontal_distance = octagonal_hdist(delta_x, delta_z);
+    let mut flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
+    let mut vertical_lead = 0i64;
+
+    // Advanced-cannon host lead: the stock solution aims at the
+    // lock's current centre and compensates only gravity drop.
+    // Cannon rounds also inherit exactly half the launcher's
+    // velocity at construction, so the intercept correction uses
+    // target velocity relative to that inherited half. The first
+    // stock-range time estimate produces a lead point, then two
+    // deterministic fixed-point refinements re-estimate range and
+    // time to the lead point. Rockets keep the oracle direct
+    // line-of-sight channel and never consume this correction.
+    if enhanced_cannon && !rocket_class {
+        let relative_vx = target_vx - (player_vx >> 1);
+        let relative_vz = target_vz - (player_vz >> 1);
+        let relative_vy = target_vy - (player_vy >> 1);
+        delta_x += relative_vx * flight_ticks;
+        delta_z += relative_vz * flight_ticks;
+        horizontal_distance = octagonal_hdist(delta_x, delta_z);
+        flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
+        delta_x = base_dx + relative_vx * flight_ticks;
+        delta_z = base_dz + relative_vz * flight_ticks;
+        horizontal_distance = octagonal_hdist(delta_x, delta_z);
+        flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
+        vertical_lead = relative_vy * flight_ticks;
+    }
+
+    // Cannon training limits come from the mount profile - the Comanche
+    // values are the oracle's ±60° azimuth and -50°/+22° elevation
+    // verbatim. The azimuth window is asymmetric-capable so off-center
+    // mounts (a door gunner) train inside a shifted arc.
+    let gun_azimuth_min = mount.azimuth_min;
+    let gun_azimuth_max = mount.azimuth_max;
+    let gun_elevation_min = mount.elevation_min;
+    let gun_elevation_max = mount.elevation_max;
+    let bearing = bearing32(delta_x, delta_z);
+    let azimuth = bearing.wrapping_sub(player_yaw) as i32;
+    // Angular windowing in center/half-width form: measuring
+    // the solution as a wrapped offset from the window center
+    // makes the peg edge continuous across the anti-meridian,
+    // which a linear min/max clamp cannot represent for
+    // off-center windows (a door gunner's rear-arc targets
+    // must peg the aft edge, not the forward one). For the
+    // stock symmetric window the center is zero and the
+    // result is bit-identical to the plain clamp.
+    let azimuth_center =
+        ((i64::from(gun_azimuth_min) + i64::from(gun_azimuth_max)) / 2) as i32;
+    let azimuth_half =
+        ((i64::from(gun_azimuth_max) - i64::from(gun_azimuth_min)) / 2) as i32;
+    let azimuth_offset = azimuth.wrapping_sub(azimuth_center);
+    let desired_azimuth = azimuth_center
+        .wrapping_add(azimuth_offset.clamp(-azimuth_half, azimuth_half));
+
+    // Oracle ballistic lead: t = horizontal/0xd5552, then
+    // ((t²+t)*gravity*-3)>>4. Because oracle gravity is negative
+    // this is a positive/upward compensation equal in magnitude
+    // to the tracer's discrete gravity drop over t ticks. The
+    // oracle applies it only when the selected weapon class is
+    // not rockets; the rocket branch uses the direct line of
+    // sight because rockets have no launch/gravity drop in the
+    // age-1..239 flight phase.
+    let ballistic_lead =
+        ((flight_ticks * flight_ticks + flight_ticks) * ORACLE_GRAVITY * -3) >> 4;
+    let ballistic_lead = if rocket_class { 0 } else { ballistic_lead };
+    let vertical_origin = if rocket_class {
+        player_alt + gear_offset
+    } else {
+        gun_alt
+    };
+    // Per-offset elevation solve shared by the aim-height
+    // candidates and the final command. Only the vertical
+    // channel depends on the aim offset; the horizontal
+    // solution, time of flight, and leads are unaffected.
+    let solve_elevation = |offset: i64| -> (i32, i32) {
+        let altitude_delta = i64::from(position_delta32(target_alt + offset, vertical_origin))
+            + ballistic_lead
+            + vertical_lead;
+        let (target_elevation_up, _) = elevation32(altitude_delta, horizontal_distance);
+        // Object pitch and the elevation helper share the oracle
+        // positive-up convention, so the line-of-sight solution is
+        // compared directly with airframe attitude.
+        let relative = target_elevation_up.wrapping_sub(player_pitch as i32);
+        (relative, relative.clamp(gun_elevation_min, gun_elevation_max))
+    };
+    // Host aim-height enhancements. Enhanced rockets keep the
+    // fixed 75%-height aim point and every stock channel keeps
+    // the oracle centre. The enhanced cannon instead probes the
+    // solved ballistic arc against the terrain heightfield and
+    // raises the aim point only as far as the lowest target
+    // height whose round clears the ground - the same lead idea
+    // applied to a stationary target's terrain.
+    let centre_offset = if rocket_class {
+        if enhanced_rockets {
+            profile.vertical_aim_upper()
+        } else {
+            profile.vertical_center()
+        }
+    } else if cannon_selected && enhanced_cannon {
+        match flight {
+            Some(flight) => {
+                let terrain = &*flight.terrain_height;
+                let clears = |offset: i64| -> bool {
+                    let (_, desired_elev) = solve_elevation(offset);
+                    let gun_pitch = player_pitch.wrapping_add(desired_elev as u32);
+                    let gun_yaw = player_yaw.wrapping_add(desired_azimuth as u32);
+                    !cannon_round_hits_terrain(
+                        terrain,
+                        gun_x,
+                        gun_z,
+                        gun_alt,
+                        player_vx,
+                        player_vy,
+                        player_vz,
+                        gun_pitch,
+                        gun_yaw,
+                        player_roll,
+                        horizontal_distance,
+                    )
+                };
+                let centre = profile.vertical_center();
+                let top = profile.upper_extent.max(centre);
+                if clears(centre) {
+                    centre
+                } else if !clears(top) {
+                    top
+                } else {
+                    // Binary-search the lowest aim height whose
+                    // arc clears the terrain. `hi` always holds
+                    // a verified-clearing candidate even if the
+                    // probe were non-monotone.
+                    let mut lo = centre;
+                    let mut hi = top;
+                    while hi - lo > CANNON_AIM_SEARCH_PRECISION {
+                        let mid = lo + (hi - lo) / 2;
+                        if clears(mid) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    hi
+                }
+            }
+            // Without flight services the BULL tick has no
+            // terrain probe and can never hit the ground, so
+            // the stock centre aim stands.
+            None => profile.vertical_center(),
+        }
+    } else {
+        profile.vertical_center()
+    };
+    let (relative_elevation, desired_elevation) = solve_elevation(centre_offset);
+    let rocket_pitch_limit = if enhanced_rockets {
+        ENHANCED_ROCKET_LAUNCH_LIMIT
+    } else {
+        ROCKET_PITCH_LIMIT
+    };
+    let desired_rocket_pitch =
+        relative_elevation.clamp(-rocket_pitch_limit, rocket_pitch_limit);
+    // Enhanced rockets consume the same relative-bearing solution
+    // the cannon azimuth channel uses, clamped with pitch to the
+    // symmetric ±5° launch-aim bound. In-flight tracking owns the
+    // residual correction. With the option off the clamp range
+    // collapses to zero so the desired lane - and therefore the
+    // launch yaw - stays bit-identical to stock.
+    let yaw_limit = if enhanced_rockets {
+        ENHANCED_ROCKET_LAUNCH_LIMIT
+    } else {
+        0
+    };
+    let desired_rocket_yaw = azimuth.clamp(-yaw_limit, yaw_limit);
+    (
+        desired_azimuth,
+        desired_elevation,
+        desired_rocket_pitch,
+        desired_rocket_yaw,
+    )
+}
+
 impl Sim {
     /// Oracle player weapon fire control. The target solution is recomputed
     /// on the object tick; cannon positional servos and the rocket elevation
     /// launch offset then chase their commands every simulation tick. The
     /// rocket channel exists so the solution is current whenever a launch is
     /// accepted - the ROCK tick never reads it after construction. With no
-    /// valid target all commands are zero, so the channels return to the
-    /// neutral boresight instead of freezing wherever they last pointed.
+    /// valid target the cannon channels return to their mounts' rest windows
+    /// (exact boresight for the stock symmetric mount) and rocket commands
+    /// return to zero instead of freezing wherever they last pointed.
     /// `write_desired` mirrors the oracle's placement of the target-solution
     /// lane writes inside the every-8 visibility-refresh block
     /// (004a7ec0:400-453): DAT_0047ad80/0047cd80/0047d480 change only on
@@ -356,8 +629,12 @@ impl Sim {
                 )
             });
         let vehicle = self.player_vehicle;
+        let primary_mount = vehicle.primary_cannon_mount();
+        let secondary_mount = vehicle.secondary_cannon_mount;
         let player_snapshot = self.objects.get(player_id).map(|player| {
             (
+                player.x,
+                player.z,
                 player.alt,
                 player.pitch,
                 player.yaw,
@@ -367,10 +644,15 @@ impl Sim {
                 player.vy,
                 player.dynamics.gear_offset as i64,
                 player.dynamics.avionics_health,
-                gun_mount_position(player, &vehicle),
+                cannon_mount_position(player, &primary_mount),
+                secondary_mount
+                    .as_ref()
+                    .map(|mount| cannon_mount_position(player, mount)),
             )
         });
         let Some((
+            player_x,
+            player_z,
             player_alt,
             player_pitch,
             player_yaw,
@@ -380,12 +662,12 @@ impl Sim {
             player_vy,
             gear_offset,
             avionics,
-            (gun_x, gun_z, gun_alt),
+            primary_mount_position,
+            secondary_mount_position,
         )) = player_snapshot
         else {
             return;
         };
-
         // Off-quantum ticks keep the parked desired lanes; only the servo
         // chase below still runs. The oracle additionally wraps the
         // solution writes in the aa4b0 avionics gate (caseD 004ab24f):
@@ -405,11 +687,8 @@ impl Sim {
         // is the azimuth window's center instead. For the stock symmetric
         // window the center is zero and the lanes are bit-identical to
         // the oracle's zeros.
-        let rest_azimuth = ((i64::from(self.player_vehicle.gun_azimuth_min)
-            + i64::from(self.player_vehicle.gun_azimuth_max))
-            / 2) as i32;
-        let rest_lanes = (rest_azimuth, 0, 0, 0);
-        let desired = write_desired
+        let rest_lanes = cannon_mount_rest_solution(&primary_mount);
+        let primary_desired = write_desired
             .then(|| {
                 if target_snapshot.is_some() && avionics <= 5 {
                     let draw = cg_mission::ai::advance_oracle_rng(&mut self.wind.rng);
@@ -418,207 +697,120 @@ impl Sim {
                         return Some(rest_lanes);
                     }
                 }
-                Some(if let Some((target_x, target_z, target_alt, profile, target_vx, target_vz, target_vy)) = target_snapshot {
-                // Byte decode at LAB_004ab274: the horizontal fire-control
-                // origin is always the cached cannon mount aa190/aa1b8. The
-                // vertical origin is the cannon mount aa1e0 for non-rockets,
-                // but the rocket branch uses airframe y + gear/underside
-                // offset aa348. That lower rocket origin is part of the live
-                // launch solution and is especially visible on close shots.
-                let base_dx = i64::from(position_delta32(target_x, gun_x));
-                let base_dz = i64::from(position_delta32(target_z, gun_z));
-                let rocket_class = self.selected_weapon == WeaponSlot::Rockets;
-                let mut delta_x = base_dx;
-                let mut delta_z = base_dz;
-                let mut horizontal_distance = octagonal_hdist(delta_x, delta_z);
-                let mut flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
-                let mut vertical_lead = 0i64;
-
-                // Advanced-cannon host lead: the stock solution aims at the
-                // lock's current centre and compensates only gravity drop.
-                // Cannon rounds also inherit exactly half the launcher's
-                // velocity at construction, so the intercept correction uses
-                // target velocity relative to that inherited half. The first
-                // stock-range time estimate produces a lead point, then two
-                // deterministic fixed-point refinements re-estimate range and
-                // time to the lead point. Rockets keep the oracle direct
-                // line-of-sight channel and never consume this correction.
-                if self.enhanced_cannon && !rocket_class {
-                    let relative_vx = target_vx - (player_vx >> 1);
-                    let relative_vz = target_vz - (player_vz >> 1);
-                    let relative_vy = target_vy - (player_vy >> 1);
-                    delta_x += relative_vx * flight_ticks;
-                    delta_z += relative_vz * flight_ticks;
-                    horizontal_distance = octagonal_hdist(delta_x, delta_z);
-                    flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
-                    delta_x = base_dx + relative_vx * flight_ticks;
-                    delta_z = base_dz + relative_vz * flight_ticks;
-                    horizontal_distance = octagonal_hdist(delta_x, delta_z);
-                    flight_ticks = horizontal_distance / i64::from(BULLET_IMPULSE);
-                    vertical_lead = relative_vy * flight_ticks;
-                }
-
-                // Cannon training limits come from the player vehicle
-                // profile - the Comanche values are the oracle's ±60°
-                // azimuth and -50°/+22° elevation verbatim. The azimuth
-                // window is asymmetric-capable so off-center mounts (a
-                // door gunner) train inside a shifted arc.
-                let gun_azimuth_min = self.player_vehicle.gun_azimuth_min;
-                let gun_azimuth_max = self.player_vehicle.gun_azimuth_max;
-                let gun_elevation_min = self.player_vehicle.gun_elevation_min;
-                let gun_elevation_max = self.player_vehicle.gun_elevation_max;
-                let bearing = bearing32(delta_x, delta_z);
-                let azimuth = bearing.wrapping_sub(player_yaw) as i32;
-                // Angular windowing in center/half-width form: measuring
-                // the solution as a wrapped offset from the window center
-                // makes the peg edge continuous across the anti-meridian,
-                // which a linear min/max clamp cannot represent for
-                // off-center windows (a door gunner's rear-arc targets
-                // must peg the aft edge, not the forward one). For the
-                // stock symmetric window the center is zero and the
-                // result is bit-identical to the plain clamp.
-                let azimuth_center =
-                    ((i64::from(gun_azimuth_min) + i64::from(gun_azimuth_max)) / 2) as i32;
-                let azimuth_half =
-                    ((i64::from(gun_azimuth_max) - i64::from(gun_azimuth_min)) / 2) as i32;
-                let azimuth_offset = azimuth.wrapping_sub(azimuth_center);
-                let desired_azimuth = azimuth_center
-                    .wrapping_add(azimuth_offset.clamp(-azimuth_half, azimuth_half));
-
-                // Oracle ballistic lead: t = horizontal/0xd5552, then
-                // ((t²+t)*gravity*-3)>>4. Because oracle gravity is negative
-                // this is a positive/upward compensation equal in magnitude
-                // to the tracer's discrete gravity drop over t ticks. The
-                // oracle applies it only when the selected weapon class is
-                // not rockets; the rocket branch uses the direct line of
-                // sight because rockets have no launch/gravity drop in the
-                // age-1..239 flight phase.
-                let ballistic_lead =
-                    ((flight_ticks * flight_ticks + flight_ticks) * ORACLE_GRAVITY * -3) >> 4;
-                let ballistic_lead = if rocket_class { 0 } else { ballistic_lead };
-                let vertical_origin = if rocket_class {
-                    player_alt + gear_offset
-                } else {
-                    gun_alt
-                };
-                // Per-offset elevation solve shared by the aim-height
-                // candidates and the final command. Only the vertical
-                // channel depends on the aim offset; the horizontal
-                // solution, time of flight, and leads are unaffected.
-                let solve_elevation = |offset: i64| -> (i32, i32) {
-                    let altitude_delta = i64::from(position_delta32(target_alt + offset, vertical_origin))
-                        + ballistic_lead
-                        + vertical_lead;
-                    let (target_elevation_up, _) = elevation32(altitude_delta, horizontal_distance);
-                    // Object pitch and the elevation helper share the oracle
-                    // positive-up convention, so the line-of-sight solution is
-                    // compared directly with airframe attitude.
-                    let relative = target_elevation_up.wrapping_sub(player_pitch as i32);
-                    (relative, relative.clamp(gun_elevation_min, gun_elevation_max))
-                };
-                // Host aim-height enhancements. Enhanced rockets keep the
-                // fixed 75%-height aim point and every stock channel keeps
-                // the oracle centre. The enhanced cannon instead probes the
-                // solved ballistic arc against the terrain heightfield and
-                // raises the aim point only as far as the lowest target
-                // height whose round clears the ground - the same lead idea
-                // applied to a stationary target's terrain.
-                let centre_offset = if rocket_class {
-                    if self.enhanced_rockets {
-                        profile.vertical_aim_upper()
+                Some(
+                    if let Some((
+                        target_x,
+                        target_z,
+                        target_alt,
+                        profile,
+                        target_vx,
+                        target_vz,
+                        target_vy,
+                    )) = target_snapshot
+                    {
+                        solve_mount_fire_control(
+                            &primary_mount,
+                            primary_mount_position,
+                            target_x,
+                            target_z,
+                            target_alt,
+                            profile,
+                            target_vx,
+                            target_vz,
+                            target_vy,
+                            player_alt,
+                            player_pitch,
+                            player_yaw,
+                            player_roll,
+                            player_vx,
+                            player_vz,
+                            player_vy,
+                            gear_offset,
+                            self.selected_weapon == WeaponSlot::Rockets,
+                            self.selected_weapon == WeaponSlot::Cannon,
+                            self.enhanced_cannon,
+                            self.enhanced_rockets,
+                            self.flight.as_ref(),
+                        )
                     } else {
-                        profile.vertical_center()
-                    }
-                } else if self.selected_weapon == WeaponSlot::Cannon && self.enhanced_cannon {
-                    match self.flight.as_ref() {
-                        Some(flight) => {
-                            let terrain = &*flight.terrain_height;
-                            let clears = |offset: i64| -> bool {
-                                let (_, desired_elev) = solve_elevation(offset);
-                                let gun_pitch = player_pitch.wrapping_add(desired_elev as u32);
-                                let gun_yaw = player_yaw.wrapping_add(desired_azimuth as u32);
-                                !cannon_round_hits_terrain(
-                                    terrain,
-                                    gun_x,
-                                    gun_z,
-                                    gun_alt,
-                                    player_vx,
-                                    player_vy,
-                                    player_vz,
-                                    gun_pitch,
-                                    gun_yaw,
-                                    player_roll,
-                                    horizontal_distance,
-                                )
-                            };
-                            let centre = profile.vertical_center();
-                            let top = profile.upper_extent.max(centre);
-                            if clears(centre) {
-                                centre
-                            } else if !clears(top) {
-                                top
-                            } else {
-                                // Binary-search the lowest aim height whose
-                                // arc clears the terrain. `hi` always holds
-                                // a verified-clearing candidate even if the
-                                // probe were non-monotone.
-                                let mut lo = centre;
-                                let mut hi = top;
-                                while hi - lo > CANNON_AIM_SEARCH_PRECISION {
-                                    let mid = lo + (hi - lo) / 2;
-                                    if clears(mid) {
-                                        hi = mid;
-                                    } else {
-                                        lo = mid;
-                                    }
-                                }
-                                hi
-                            }
-                        }
-                        // Without flight services the BULL tick has no
-                        // terrain probe and can never hit the ground, so
-                        // the stock centre aim stands.
-                        None => profile.vertical_center(),
-                    }
-                } else {
-                    profile.vertical_center()
-                };
-                let (relative_elevation, desired_elevation) = solve_elevation(centre_offset);
-                let rocket_pitch_limit = if self.enhanced_rockets {
-                    ENHANCED_ROCKET_LAUNCH_LIMIT
-                } else {
-                    ROCKET_PITCH_LIMIT
-                };
-                let desired_rocket_pitch =
-                    relative_elevation.clamp(-rocket_pitch_limit, rocket_pitch_limit);
-                // Enhanced rockets consume the same relative-bearing solution
-                // the cannon azimuth channel uses, clamped with pitch to the
-                // symmetric ±5° launch-aim bound. In-flight tracking owns the
-                // residual correction. With the option off the clamp range
-                // collapses to zero so the desired lane - and therefore the
-                // launch yaw - stays bit-identical to stock.
-                let yaw_limit = if self.enhanced_rockets {
-                    ENHANCED_ROCKET_LAUNCH_LIMIT
-                } else {
-                    0
-                };
-                let desired_rocket_yaw = azimuth.clamp(-yaw_limit, yaw_limit);
-                (desired_azimuth, desired_elevation, desired_rocket_pitch, desired_rocket_yaw)
-            } else {
-                // LAB_004ab374 fall-through: an unresolved source releases
-                // a stale link (dead/unflagged target or dangling id).
-                self.current_target = None;
-                rest_lanes
-            })
+                        // LAB_004ab374 fall-through: an unresolved source releases
+                        // a stale link (dead/unflagged target or dangling id).
+                        self.current_target = None;
+                        rest_lanes
+                    },
+                )
             })
             .flatten();
 
-        let trainable_cannon = self.player_vehicle.trainable_cannon;
-        let fixed_tilt = self.player_vehicle.cannon_fixed_tilt;
-        let fixed_arc = self.player_vehicle.cannon_fixed_arc;
+        // Mount one receives the same every-8 command quantum. Independent
+        // mounts solve from their own attachment position; slaved mounts copy
+        // the primary cannon solution before the final per-mount clamp below.
+        // Rocket channels are deliberately not taken from this tuple - they
+        // remain the primary/reference solution everywhere.
+        let secondary_desired = write_desired
+            .then(|| {
+                let mount = secondary_mount?;
+                let mount_position = secondary_mount_position?;
+                let solution = if self.current_target.is_none() {
+                    cannon_mount_rest_solution(&mount)
+                } else if let Some((target_x, target_z, target_alt, profile, target_vx, target_vz, target_vy)) = target_snapshot {
+                    if mount.aim == crate::vehicle::CannonMountAim::SlaveToPrimary {
+                        primary_desired
+                            .map(|(azimuth, elevation, _, _)| (azimuth, elevation, 0, 0))
+                            .unwrap_or_else(|| cannon_mount_rest_solution(&mount))
+                    } else {
+                        solve_mount_fire_control(
+                            &mount,
+                            mount_position,
+                            target_x,
+                            target_z,
+                            target_alt,
+                            profile,
+                            target_vx,
+                            target_vz,
+                            target_vy,
+                            player_alt,
+                            player_pitch,
+                            player_yaw,
+                            player_roll,
+                            player_vx,
+                            player_vz,
+                            player_vy,
+                            gear_offset,
+                            self.selected_weapon == WeaponSlot::Rockets,
+                            self.selected_weapon == WeaponSlot::Cannon,
+                            self.enhanced_cannon,
+                            self.enhanced_rockets,
+                            self.flight.as_ref(),
+                        )
+                    }
+                } else {
+                    cannon_mount_rest_solution(&mount)
+                };
+                Some(solution)
+            })
+            .flatten();
+        let active_side_mount = if write_desired
+            && vehicle.cannon_battery_mode == crate::vehicle::CannonBatteryMode::SideExclusive
+            && vehicle.cannon_mount_count() > 1
+            && self.current_target.is_some()
+        {
+            target_snapshot.map(|(target_x, target_z, _, _, _, _, _)| {
+                let delta_x = i64::from(position_delta32(target_x, player_x));
+                let delta_z = i64::from(position_delta32(target_z, player_z));
+                let bearing = bearing32(delta_x, delta_z).wrapping_sub(player_yaw) as i32;
+                // Negative oracle azimuth is right of the nose. The primary
+                // mount is the right-side mount on side-exclusive batteries;
+                // exact boresight defaults right as well.
+                if bearing <= 0 { 0 } else { 1 }
+            })
+        } else {
+            None
+        };
+
         if let Some(player) = self.objects.get_mut(player_id) {
             let dynamics = &mut player.dynamics;
-            if let Some((desired_azimuth, desired_elevation, desired_rocket_pitch, desired_rocket_yaw)) = desired {
+            if let Some((desired_azimuth, desired_elevation, desired_rocket_pitch, desired_rocket_yaw)) = primary_desired {
                 // Fixed-gun airframes clamp both cannon servo commands to
                 // the bore: the positional chase then converges the gun to
                 // zero azimuth articulation, with any configured fixed
@@ -630,18 +822,30 @@ impl Sim {
                 // on the tilt so the rest position stays the bore exactly.
                 // Rocket aim offsets are independent of gun articulation
                 // and stay live either way.
-                dynamics.desired_gun_azimuth = if trainable_cannon {
-                    desired_azimuth
-                } else {
-                    desired_azimuth.clamp(-fixed_arc, fixed_arc)
-                };
-                dynamics.desired_gun_elevation = if trainable_cannon {
-                    desired_elevation
-                } else {
-                    fixed_tilt + desired_elevation.clamp(-fixed_arc, fixed_arc)
-                };
+                let (clamped_azimuth, clamped_elevation) = clamp_cannon_mount_solution(
+                    &primary_mount,
+                    desired_azimuth,
+                    desired_elevation,
+                );
+                dynamics.set_desired_cannon_servos(0, clamped_azimuth, clamped_elevation);
                 dynamics.desired_rocket_pitch_offset = desired_rocket_pitch;
                 dynamics.desired_rocket_yaw_offset = desired_rocket_yaw;
+            }
+            if let (Some(mount), Some((desired_azimuth, desired_elevation, _, _))) =
+                (secondary_mount, secondary_desired)
+            {
+                let (clamped_azimuth, clamped_elevation) = if mount.aim
+                    == crate::vehicle::CannonMountAim::SlaveToPrimary
+                {
+                    let primary = dynamics.cannon_servos(0);
+                    (primary.desired_azimuth, primary.desired_elevation)
+                } else {
+                    clamp_cannon_mount_solution(&mount, desired_azimuth, desired_elevation)
+                };
+                dynamics.set_desired_cannon_servos(1, clamped_azimuth, clamped_elevation);
+            }
+            if let Some(active_mount) = active_side_mount {
+                dynamics.active_cannon_mount = active_mount;
             }
             crate::sim::chase_player_weapon_servos(dynamics, self.enhanced_rockets);
         }

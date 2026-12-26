@@ -9,6 +9,49 @@ const GEAR_CHANNEL_LIMIT: i32 = 5 << 28;
 const GEAR_OFFSET_SCALE_NUMERATOR: u64 = 491_517;
 const GEAR_OFFSET_INTERCEPT: i32 = (12 << 16) - 3;
 
+/// Deterministic cadence window for one cannon mount. This is the oracle's
+/// absolute-tick phase accumulator generalized by the mount's own rate scale
+/// and phase offset. At scale 1.0 and offset zero the crossing lands exactly
+/// on the oracle's every-8-tick cannon gate.
+fn cannon_mount_cadence_window(
+    object_phase_tick: i64,
+    mount: &crate::vehicle::CannonMountProfile,
+) -> bool {
+    let rof_scale = i64::from(mount.rof_scale);
+    let cadence_period = 8 * i64::from(crate::vehicle::FIXED_ONE);
+    let phase_offset = cadence_period * i64::from(mount.cadence_phase_offset) / 256;
+    let phase_now = object_phase_tick * rof_scale + phase_offset;
+    let phase_prev = (object_phase_tick - 1) * rof_scale + phase_offset;
+    phase_now / cadence_period != phase_prev / cadence_period
+}
+
+/// Pick the single mount eligible to fire this tick. Alternating batteries
+/// normally stagger their windows by phase; if independently tuned clocks
+/// coincide, mount order is the deterministic tiebreak. Side-exclusive
+/// batteries consult only the fire-control-selected active side.
+fn eligible_cannon_mount(
+    vehicle: &crate::vehicle::VehicleProfile,
+    active_mount: usize,
+    object_phase_tick: i64,
+) -> Option<(usize, crate::vehicle::CannonMountProfile)> {
+    let mount_count = vehicle.cannon_mount_count();
+    if vehicle.cannon_battery_mode == crate::vehicle::CannonBatteryMode::SideExclusive {
+        let index = active_mount.min(mount_count - 1);
+        return vehicle
+            .cannon_mount(index)
+            .filter(|mount| cannon_mount_cadence_window(object_phase_tick, mount))
+            .map(|mount| (index, mount));
+    }
+    (0..mount_count)
+        .filter_map(|index| {
+            vehicle
+                .cannon_mount(index)
+                .filter(|mount| cannon_mount_cadence_window(object_phase_tick, mount))
+                .map(|mount| (index, mount))
+        })
+        .next()
+}
+
 impl Sim {
     /// Player weapon dispatch at the player object's position in the
     /// ascending object scan. Oracle `sim_frame_step` invokes the PLYR tick
@@ -39,6 +82,9 @@ impl Sim {
         // ObjectId (index + generation) captured at acceptance. `None` for
         // every other class and whenever `enhanced_rockets` is off.
         Option<ObjectId>,
+        // Cannon mount index carried temporarily to dispatch-time attitude
+        // correction. Non-cannon classes always carry `None`.
+        Option<u8>,
     )> {
         // ---- Oracle fire-input processing (weapon-fire-spec §4).
         // Fire quanta accumulate modulo 16 from input EVENTS, independently
@@ -111,18 +157,21 @@ impl Sim {
         // windows, below 1 in sparser ones. At most one shot is accepted
         // per tick regardless of how many windows a very fast scale
         // crosses.
-        let rof_scale = i64::from(self.player_vehicle.cannon_rof_scale);
-        let cadence_period = 8 * i64::from(crate::vehicle::FIXED_ONE);
-        let phase_now = object_phase_tick as i64 * rof_scale;
-        let phase_prev = (object_phase_tick as i64 - 1) * rof_scale;
-        let cannon_cadence_window = phase_now / cadence_period != phase_prev / cadence_period;
+        let active_cannon_mount = player_snapshot
+            .map(|player| usize::from(player.dynamics.active_cannon_mount))
+            .unwrap_or(0);
+        let cannon_fire_mount = eligible_cannon_mount(
+            &self.player_vehicle,
+            active_cannon_mount,
+            object_phase_tick,
+        );
         let cannon_serviceability = player_id
             .and_then(|id| self.objects.get(id))
             .map(|player| player.dynamics.armament_health)
             .unwrap_or(0);
         if class == WeaponSlot::Cannon
             && !class_muted
-            && cannon_cadence_window
+            && cannon_fire_mount.is_some()
             && (self.fire_quanta != 0 || trigger_held)
         {
             self.fire_quanta = 0;
@@ -133,23 +182,25 @@ impl Sim {
                 // A failed serviceability/ammunition attempt ends here; the
                 // quantum clear above is the byte-visible side effect.
             } else {
+            let (cannon_mount_index, cannon_mount) = cannon_fire_mount
+                .unwrap_or((0, self.player_vehicle.primary_cannon_mount()));
             // Oracle odd-count defect: subtracting two preserves parity, so
             // odd counts never reach the zero test - mirrored exactly by
             // plain subtraction here. The `infinite_ammo` lobby modifier
-            // freezes the store without disturbing the spawn. The profile's
-            // rounds-per-shot is the oracle two for every airframe whose
-            // tracers stand for an unseen ball round; high-rate guns count
-            // one per tracer.
+            // freezes the store without disturbing the spawn. Multi-mount
+            // batteries still use one shared pool: each firing mount spends
+            // its own configured rounds-per-shot from that pool.
             if !self.infinite_ammo() {
-                self.weapons.cannon -= self.player_vehicle.cannon_rounds_per_shot;
+                self.weapons.cannon -= cannon_mount.rounds_per_shot;
             }
             let spawn_snapshot = player_snapshot.map(|player| {
+                let servos = player.dynamics.cannon_servos(cannon_mount_index);
                 let gun_pitch = player
                     .pitch
-                    .wrapping_add(player.dynamics.gun_elevation as u32);
+                    .wrapping_add(servos.elevation as u32);
                 let gun_yaw = player
                     .yaw
-                    .wrapping_add(player.dynamics.gun_azimuth as u32);
+                    .wrapping_add(servos.azimuth as u32);
                 let gun_roll = player.roll;
                 let (impulse_x, impulse_z, impulse_y) = cg_mission::rotate_roll_pitch_yaw(
                     0,
@@ -164,7 +215,7 @@ impl Sim {
                 // consumes the same position. Gun servo angles articulate only
                 // projectile attitude, never this mount position.
                 let (mount_x, mount_z, mount_alt) =
-                    gun_mount_position(player, &self.player_vehicle);
+                    cannon_mount_position(player, &cannon_mount);
                 (
                     mount_x,
                     mount_z,
@@ -178,8 +229,8 @@ impl Sim {
                     impulse_x,
                     impulse_z,
                     impulse_y,
-                    player.dynamics.gun_elevation,
-                    player.dynamics.gun_azimuth,
+                    servos.elevation,
+                    servos.azimuth,
                 )
             });
             if let Some((
@@ -232,7 +283,7 @@ impl Sim {
                     damage: 0,
                     // The player vehicle's cannon payload - oracle
                     // BULLET_PAYLOAD=3 for the Comanche verbatim.
-                    hull: self.player_vehicle.cannon_payload,
+                    hull: cannon_mount.payload,
                     age: 0,
                     vx: (launcher_vx >> 1) + i64::from(impulse_x),
                     vz: (launcher_vz >> 1) + i64::from(impulse_z),
@@ -243,7 +294,7 @@ impl Sim {
                     rotor: 0,
                     blast_radius: 0,
                     dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
-                }, None, None, None));
+                }, None, None, None, Some(cannon_mount_index as u8)));
                 // The byte-decoded player class-0 constructor has no
                 // spawn-time fire sample; do not copy the WING-only
                 // CANNON.WAV report onto this path.
@@ -464,7 +515,8 @@ impl Sim {
                             self.current_target
                         } else {
                             None
-                        }));
+                        },
+                        None));
                     } else {
                         let (guided_object, missile_state) = Self::guided_spawn(
                             player,
@@ -478,6 +530,7 @@ impl Sim {
                             guided_object,
                             Some(missile_state),
                             Some((attachment, player.x, player.z, player.alt)),
+                            None,
                             None,
                         ));
                     }
@@ -505,10 +558,11 @@ impl Sim {
             Option<MissileState>,
             Option<([i32; 3], i64, i64, i64)>,
             Option<ObjectId>,
+            Option<u8>,
         )>,
         collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     ) {
-        if let Some((mut projectile, mut missile_state, ordnance_hardpoint, rocket_lock)) =
+        if let Some((mut projectile, mut missile_state, ordnance_hardpoint, rocket_lock, cannon_mount_index)) =
             projectile_spawn
         {
             // Oracle caseD ordering integrates airframe attitude before weapon
@@ -549,12 +603,14 @@ impl Sim {
             if projectile.behavior == crate::object::Behavior::Bullet {
                 if let Some(player) = player_id.and_then(|id| self.objects.get(id)) {
                     let dynamics = &player.dynamics;
+                    let servos = dynamics
+                        .cannon_servos(cannon_mount_index.map(usize::from).unwrap_or(0));
                     let gun_pitch = dynamics
                         .fire_gate_pitch
-                        .wrapping_add(dynamics.gun_elevation as u32);
+                        .wrapping_add(servos.elevation as u32);
                     let gun_yaw = dynamics
                         .fire_gate_yaw
-                        .wrapping_add(dynamics.gun_azimuth as u32);
+                        .wrapping_add(servos.azimuth as u32);
                     let gun_roll = dynamics.fire_gate_roll;
                     // The spawn-time impulse was rotated through the
                     // pre-integration attitude; recover the halved launcher

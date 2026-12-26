@@ -67,6 +67,15 @@ pub struct CaseDObjectCollision {
     pub subject_pulse: i64,
 }
 
+/// Snapshot of one cannon mount's positional servo lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CannonServoState {
+    pub elevation: i32,
+    pub desired_elevation: i32,
+    pub azimuth: i32,
+    pub desired_azimuth: i32,
+}
+
 /// Per-object helicopter dynamics state - the oracle's parallel arrays
 /// as owned state.
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +159,20 @@ pub struct HelicopterDynamics {
     pub gun_azimuth: i32,
     /// 0047ad80 - fire-control commanded cannon azimuth.
     pub desired_gun_azimuth: i32,
+    /// Multi-cannon extension: mount one's elevation servo. Mount zero keeps
+    /// the oracle-compatible flat lanes above; single-cannon aircraft leave
+    /// every secondary lane at zero.
+    pub secondary_gun_elevation: i32,
+    /// Fire-control commanded mount-one elevation.
+    pub desired_secondary_gun_elevation: i32,
+    /// Multi-cannon extension: mount-one azimuth servo.
+    pub secondary_gun_azimuth: i32,
+    /// Fire-control commanded mount-one azimuth.
+    pub desired_secondary_gun_azimuth: i32,
+    /// Currently eligible mount for side-exclusive batteries. Zero is the
+    /// primary/right-side default; fire control updates the lane only while
+    /// a target lock resolves a side.
+    pub active_cannon_mount: u8,
     /// 00476d80 - player rocket elevation launch-offset servo, chased toward
     /// the fire-control command and added to the launcher attitude once by the
     /// ROCK constructor. It is not consumed by the in-flight ROCK tick. In
@@ -192,6 +215,61 @@ pub struct HelicopterDynamics {
     pub ground_contact_prev: bool,
 }
 
+impl HelicopterDynamics {
+    /// Uniform immutable view of one cannon mount's servo lanes. Index zero
+    /// reads the oracle-compatible flat lanes; index one reads the
+    /// multi-cannon extension lanes.
+    pub fn cannon_servos(&self, mount_index: usize) -> CannonServoState {
+        if mount_index == 1 {
+            CannonServoState {
+                elevation: self.secondary_gun_elevation,
+                desired_elevation: self.desired_secondary_gun_elevation,
+                azimuth: self.secondary_gun_azimuth,
+                desired_azimuth: self.desired_secondary_gun_azimuth,
+            }
+        } else {
+            CannonServoState {
+                elevation: self.gun_elevation,
+                desired_elevation: self.desired_gun_elevation,
+                azimuth: self.gun_azimuth,
+                desired_azimuth: self.desired_gun_azimuth,
+            }
+        }
+    }
+
+    /// Uniform mutable write of one cannon mount's servo lanes.
+    pub fn set_cannon_servos(&mut self, mount_index: usize, servos: CannonServoState) {
+        if mount_index == 1 {
+            self.secondary_gun_elevation = servos.elevation;
+            self.desired_secondary_gun_elevation = servos.desired_elevation;
+            self.secondary_gun_azimuth = servos.azimuth;
+            self.desired_secondary_gun_azimuth = servos.desired_azimuth;
+        } else {
+            self.gun_elevation = servos.elevation;
+            self.desired_gun_elevation = servos.desired_elevation;
+            self.gun_azimuth = servos.azimuth;
+            self.desired_gun_azimuth = servos.desired_azimuth;
+        }
+    }
+
+    /// Write only a mount's commanded lanes, preserving the converged
+    /// positional servos.
+    pub fn set_desired_cannon_servos(
+        &mut self,
+        mount_index: usize,
+        desired_azimuth: i32,
+        desired_elevation: i32,
+    ) {
+        if mount_index == 1 {
+            self.desired_secondary_gun_azimuth = desired_azimuth;
+            self.desired_secondary_gun_elevation = desired_elevation;
+        } else {
+            self.desired_gun_azimuth = desired_azimuth;
+            self.desired_gun_elevation = desired_elevation;
+        }
+    }
+}
+
 impl Default for HelicopterDynamics {
     fn default() -> Self {
         HelicopterDynamics {
@@ -225,6 +303,11 @@ impl Default for HelicopterDynamics {
             desired_gun_elevation: 0,
             gun_azimuth: 0,
             desired_gun_azimuth: 0,
+            secondary_gun_elevation: 0,
+            desired_secondary_gun_elevation: 0,
+            secondary_gun_azimuth: 0,
+            desired_secondary_gun_azimuth: 0,
+            active_cannon_mount: 0,
             rocket_pitch_offset: 0,
             desired_rocket_pitch_offset: 0,
             rocket_yaw_offset: 0,

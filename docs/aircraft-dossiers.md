@@ -112,12 +112,14 @@ rounds — a fifth of the Apache's supply. Heavily armored.
 | Typical load | rocket pods + 4–8 ATGMs; up to 128 S-5 rockets |
 
 The flying tank: armored against 12.7 mm fire, big and fast but ungainly.
-The game model carries the right-side gun position (the mined body
-attachment sits off-center right), so the profile follows the Mi-24P's
-fixed heavy-cannon flavor rather than the D/V chin turret — trainable
-only a little in azimuth (±10°) but generously in elevation
-(−50°/+20°), hitting at full 30 mm payload. The 128-rocket cap is the
-historical Soviet volume fit, embraced deliberately; ATGMs cap at 8.
+The game model carries paired right-side heavy cannon one above the other,
+in the Mi-24P's flavor rather than the D/V chin turret. The lower gun is
+the fire-control master, trainable only a little in azimuth (−15°/+10°)
+but generously in elevation (−50°/+20°); the upper gun copies that solution
+and impacts high only through its physical muzzle offset. The barrels
+alternate rather than fire in unison, each spending from the shared pool,
+and hit at full 30 mm payload. The 128-rocket cap is the historical Soviet
+volume fit, embraced deliberately; ATGMs cap at 8.
 
 ## EC-665 Tiger
 
@@ -202,8 +204,12 @@ off-center right exactly like the real mount.
 | Typical load | 4–6 HOT ATGMs, or 2× Mistral + cannon, or light rocket pods |
 
 The light scout/anti-tank mosquito. Tiny, nimble, fragile; single engine.
-Not a gunship — its niche is being hard to see and hard to hit. The mined
-attachment at +232k right matches the real M621's right-fuselage mount.
+Not a gunship — its niche is being hard to see and hard to hit. The creative
+fit mirrors the mined +232k right-fuselage M621 position with a left
+wing-root gun. Each cannon solves its own parallax and training limits on
+the locked target, the HUD carries both reticles, and the pair alternates
+fire from the shared belt. A mount that cannot train far enough still fires
+from its pegged limit.
 
 ## MH-60L Black Hawk — the door gunner
 
@@ -218,11 +224,13 @@ attachment at +232k right matches the real M621's right-fuselage mount.
 | Typical DAP load | 16 Hellfires, Hydra pods, chain gun, Stingers |
 
 The creative fit: instead of the DAP's forward-firing pylon cannon, the
-Blackhawk flies as a door-gunner platform. The minigun trains out the
-RIGHT side — the window spans −130°/−40° relative to the nose, centered
-just aft of the beam — so the pilot must fly tangentially to the target,
-sideways-on, exactly like working a door gun. The mined body attachment
-already sits at the off-center-right door position.
+Blackhawk flies as a door-gunner platform. Miniguns train from both doors
+in mirrored non-overlapping windows — −130°/−20° right and +20°/+130°
+left — so the pilot must fly tangentially to the target, sideways-on,
+exactly like working a door gun. Only the gun nearest the locked target's
+side is eligible to fire; the shared belt therefore keeps the original
+single-gun consumption rate. The mined body attachment already sits at the
+off-center-right door position, mirrored for the left mount.
 
 The minigun mechanics: rate of fire scaled 4× over the stock cannon
 cadence (~30 rounds/sec), one round accounted per tracer instead of the
@@ -262,13 +270,13 @@ authored hit points. No deviation from the oracle airframe otherwise.
 | Comanche | balanced baseline | 1.00 | 1.00 | ±60°, payload 3 | 14+56+6 | 20 |
 | Apache | heavy puncher | 0.91 | 1.40 | ±86°, payload 5, slow ROF | 16+76 | 25 |
 | Havoc | heavy, widest traverse | 0.98 | 1.25 | ±110°, only 250 rds | 16+80 | 25 |
-| Hind | fast armored truck | 1.02 | 0.99 | near-fixed 30mm, payload 5 | 8+128 | 30 |
+| Hind | fast armored truck | 1.02 | 0.99 | paired alternating 30mm, payload 10 | 8+128 | 30 |
 | Tiger | light modern | 0.95 | 0.88 | ±90°, payload 4 | 8+44 | 18 |
 | Rooivalk | power-rich hot-and-high | 0.94 | 1.34 | 20mm, 700 rds | 16+76 | 20 |
 | Scobra | power monster, low ceiling | 1.07 | 0.81 | ±110°, 20mm | 8+76 | 15 |
 | Werewolf | coaxial agility | 1.05 | 1.20 | ±5°/−37°, payload 5 | 12+80 | 25 |
-| Gazelle | light nimble mosquito | 0.88 | 1.10 | fixed 20mm | 6+24 | 12 |
-| Blackhawk | door gunner | 0.90 | 1.15 | −130/−40° beam window, payload 1 | 16+76 | 20 |
+| Gazelle | light nimble mosquito | 0.88 | 1.10 | twin independently trained 20mm | 6+24 | 12 |
+| Blackhawk | door gunner | 0.90 | 1.15 | side-selected ±20/±130° door guns, payload 1 | 16+76 | 20 |
 | Mi-8 | slow heavy rocket truck | 0.76 | 1.10 | fixed MG | 0+192 | 20 |
 
 ## Known soft spots

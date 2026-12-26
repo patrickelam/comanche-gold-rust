@@ -29,6 +29,73 @@ use cg_mission::{
 /// stock-profile behavior bit-identical.
 pub const FIXED_ONE: i32 = 1 << 16;
 
+/// Maximum cannon mounts modeled on one player aircraft. The oracle carries
+/// exactly one logical cannon; two covers every current multi-gun airframe
+/// without turning the deterministic state or network lanes variable-length.
+pub const CANNON_MOUNT_CAPACITY: usize = 2;
+
+/// How one cannon mount obtains its aiming command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannonMountAim {
+    /// The mount solves lead, ballistic drop, and training limits from its
+    /// own attachment position.
+    Independent,
+    /// The mount copies the primary mount's converged servo command exactly.
+    /// Any physical displacement still comes from its own attachment point.
+    SlaveToPrimary,
+}
+
+/// How the battery chooses which mount may consume a cannon cadence window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannonBatteryMode {
+    /// Every mount has an independent cadence clock. This is also the stock
+    /// single-mount behavior; staggered phase offsets make multi-mount
+    /// batteries alternate rather than fire in unison.
+    Independent,
+    /// Exactly one side-mounted gun is eligible at a time. Fire control
+    /// selects the mount on the locked target's side of the airframe.
+    SideExclusive,
+}
+
+/// Complete cannon-armament parameters for one mount. The primary mount's
+/// values remain in the legacy flat `VehicleProfile` fields because those
+/// fields are the oracle-stock compatibility surface; multi-mount behavior
+/// consumes this uniform view rather than reading the flat fields directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CannonMountProfile {
+    /// Cannon muzzle pivot: BODY attachment triple in native oracle vector
+    /// order `(x lateral, longitudinal/aft, vertical)`, pre-scale.
+    pub attachment: [i32; 3],
+    /// Whether this mount is trainable. Fixed guns clamp both fire-control
+    /// servo commands to their fixed bore and fine-aim arc.
+    pub trainable: bool,
+    /// Azimuth training window in oracle full-circle units, relative to the
+    /// nose. Windows may be asymmetric or entirely off boresight.
+    pub azimuth_min: i32,
+    /// See `azimuth_min`.
+    pub azimuth_max: i32,
+    /// Elevation lower limit in oracle full-circle units.
+    pub elevation_min: i32,
+    /// Elevation upper limit in oracle full-circle units.
+    pub elevation_max: i32,
+    /// Fixed-mount boresight tilt in oracle angle units.
+    pub fixed_tilt: i32,
+    /// Fixed-mount fine-aim arc in oracle angle units.
+    pub fixed_arc: i32,
+    /// Round damage payload for this mount.
+    pub payload: i64,
+    /// Mount-specific rate-of-fire multiplier in 16.16 fixed point.
+    pub rof_scale: i32,
+    /// Shared-pool ammunition units consumed per accepted round/tracer.
+    pub rounds_per_shot: i64,
+    /// Cadence phase offset in 1/256ths of the cannon cadence period. Zero
+    /// preserves the oracle `(tick & 7) == 0` phase at scale 1.0; 128 places
+    /// a same-rate mount halfway between the primary mount's windows.
+    pub cadence_phase_offset: u8,
+    /// Whether this mount solves its own aim or copies the primary mount.
+    pub aim: CannonMountAim,
+}
+
 /// Fixed-point multiply `value × scale ÷ 2^16`. Exact identity at
 /// `scale == FIXED_ONE` for any input that does not overflow the wide
 /// intermediate (all integrand lanes here are small).
@@ -230,6 +297,13 @@ pub struct VehicleProfile {
     /// invisible ball round between tracers. High-rate-of-fire guns
     /// (a door-gunner minigun) account one round per tracer instead.
     pub cannon_rounds_per_shot: i64,
+    /// Optional second cannon mount. Mount zero is synthesized from the
+    /// legacy flat cannon fields above so stock single-gun profiles keep
+    /// their existing oracle-compatibility authoring surface unchanged.
+    pub secondary_cannon_mount: Option<CannonMountProfile>,
+    /// Multi-mount cadence eligibility rule. Single-mount aircraft ignore
+    /// this value by construction.
+    pub cannon_battery_mode: CannonBatteryMode,
     /// Internal ordnance hardpoint count. The oracle alternates a boolean
     /// parity byte across exactly two rails; other counts become a mod-N
     /// launch counter. Counts above 2 currently alias into the two
@@ -290,6 +364,45 @@ pub struct VehicleProfile {
 }
 
 impl VehicleProfile {
+    /// Uniform mount-zero view of the legacy flat cannon fields. Every
+    /// fire-control, spawn, and cadence consumer uses this abstraction;
+    /// at stock values it is exactly the oracle's one logical cannon.
+    pub const fn primary_cannon_mount(&self) -> CannonMountProfile {
+        CannonMountProfile {
+            attachment: self.gun_mount_attachment,
+            trainable: self.trainable_cannon,
+            azimuth_min: self.gun_azimuth_min,
+            azimuth_max: self.gun_azimuth_max,
+            elevation_min: self.gun_elevation_min,
+            elevation_max: self.gun_elevation_max,
+            fixed_tilt: self.cannon_fixed_tilt,
+            fixed_arc: self.cannon_fixed_arc,
+            payload: self.cannon_payload,
+            rof_scale: self.cannon_rof_scale,
+            rounds_per_shot: self.cannon_rounds_per_shot,
+            cadence_phase_offset: 0,
+            aim: CannonMountAim::Independent,
+        }
+    }
+
+    /// Uniform immutable view of one cannon mount, if present.
+    pub const fn cannon_mount(&self, index: usize) -> Option<CannonMountProfile> {
+        match index {
+            0 => Some(self.primary_cannon_mount()),
+            1 => self.secondary_cannon_mount,
+            _ => None,
+        }
+    }
+
+    /// Number of populated cannon mounts, always at least the oracle primary.
+    pub const fn cannon_mount_count(&self) -> usize {
+        if self.secondary_cannon_mount.is_some() {
+            CANNON_MOUNT_CAPACITY
+        } else {
+            1
+        }
+    }
+
     /// Display-speed overspeed warning threshold. The oracle flashes the
     /// airspeed readout above 166 for the Comanche; the flapback onset is
     /// the profile's top-speed knob, so the warning scales with it -
@@ -357,6 +470,8 @@ impl VehicleProfile {
         cannon_payload: 3,
         cannon_rof_scale: FIXED_ONE,
         cannon_rounds_per_shot: 2,
+        secondary_cannon_mount: None,
+        cannon_battery_mode: CannonBatteryMode::Independent,
         hardpoint_count: 2,
         base_hardpoints: 6,
         efams_hardpoints: 8,

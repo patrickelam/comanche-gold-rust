@@ -2,11 +2,10 @@
 //!
 //! Flight/armament: the light scout mosquito - a quarter of the Comanche's
 //! weight class, single engine, fragile, but tiny and nimble. Small stores
-//! fit: a handful of HOT-class ATGMs or light rockets. The M621 20mm cannon
-//! is a fixed right-fuselage mount with a few degrees of fire-control
-//! articulation rather than a chin turret, fed at the M134-class profile:
-//! one damage per hit, one round per tracer, high cyclic rate, and a deep
-//! 2,000-round belt.
+//! fit: a handful of HOT-class ATGMs or light rockets. Twin M621-class 20mm
+//! cannon sit at the wing roots and train independently on the locked target,
+//! alternating fire at the M134-class profile: one damage per hit, one round
+//! per tracer, high cyclic rate, and a deep shared 2,000-round belt.
 //!
 //! Cockpit composition from reference photography. The Gazelle is a small
 //! bubble-canopy helicopter: nearly uninterrupted curved glass all around,
@@ -21,6 +20,7 @@ use crate::cockpit::{
 };
 use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
+use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "gazelle";
@@ -41,11 +41,14 @@ pub fn profile() -> VehicleProfile {
         hardpoint_count: 2,
         hull_override: Some(12),
         // gzbh_bod.3do: attachment 3/4 at +232k right side matches the M621
-        // 20mm cannon's real right-fuselage mount - fixed, not a chin
-        // turret. The stores pair is attachments 5/6.
-        trainable_cannon: false,
-        // Fixed-mount fire control may steer the bore a few degrees rather
-        // than requiring perfect airframe alignment for every shot.
+        // 20mm cannon's real right-fuselage mount. The multi-gun fit mirrors
+        // that point on the left wing root and gives each gun its own limited
+        // training solution. The stores pair is attachments 5/6.
+        trainable_cannon: true,
+        gun_azimuth_min: -deg(30.0),
+        gun_azimuth_max: deg(30.0),
+        gun_elevation_min: -deg(35.0),
+        gun_elevation_max: deg(10.0),
         cannon_fixed_arc: deg(4.0),
         gun_mount_attachment: [232408, -116616, -270936],
         ordnance_attachments: [
@@ -91,6 +94,23 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 1,
         cannon_rof_scale: scale(4.0),
         cannon_rounds_per_shot: 1,
+        // Left wing-root gun. It trains independently from the same target,
+        // so close-range parallax produces distinct left/right reticles.
+        secondary_cannon_mount: Some(CannonMountProfile {
+            attachment: [-232408, -116616, -270936],
+            trainable: true,
+            azimuth_min: -deg(30.0),
+            azimuth_max: deg(30.0),
+            elevation_min: -deg(35.0),
+            elevation_max: deg(10.0),
+            fixed_tilt: 0,
+            fixed_arc: deg(4.0),
+            payload: 1,
+            rof_scale: scale(4.0),
+            rounds_per_shot: 1,
+            cadence_phase_offset: 128,
+            aim: CannonMountAim::Independent,
+        }),
         default_cannon_rounds: Some(2000),
         // No Hellfires for non-American airframes - rockets and Stingers only.
         disabled_weapons: weapon_toggle::HELLFIRES,

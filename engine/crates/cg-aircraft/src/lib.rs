@@ -259,12 +259,30 @@ mod tests {
         assert_eq!(hind.cannon_payload, 10);
         assert_eq!(hind.cannon_rof_scale, scale(0.6));
         assert_eq!(hind.cannon_sound, "TANKBOOM.WAV");
+        let hind_upper = hind.secondary_cannon_mount.unwrap();
+        assert_eq!(hind_upper.aim, cg_core::vehicle::CannonMountAim::SlaveToPrimary);
+        assert_eq!(hind_upper.cadence_phase_offset, 128);
+        assert!(hind_upper.attachment[2] > hind.gun_mount_attachment[2]);
+        assert_eq!(hind_upper.rof_scale, scale(0.6));
 
         let gazelle = resolve_profile("gazelle").unwrap();
+        assert!(gazelle.trainable_cannon);
         assert_eq!(gazelle.default_cannon_rounds, Some(2000));
         assert_eq!(gazelle.store_caps.unwrap().cannon, 2000);
+        let gazelle_left = gazelle.secondary_cannon_mount.unwrap();
+        assert_eq!(gazelle_left.aim, cg_core::vehicle::CannonMountAim::Independent);
+        assert_eq!(gazelle_left.cadence_phase_offset, 128);
+        assert_eq!(gazelle_left.attachment[0], -gazelle.gun_mount_attachment[0]);
         let blackhawk = resolve_profile("blackhawk").unwrap();
         assert_eq!(blackhawk.default_cannon_rounds, Some(3000));
         assert_eq!(blackhawk.store_caps.unwrap().cannon, 3000);
+        assert_eq!(
+            blackhawk.cannon_battery_mode,
+            cg_core::vehicle::CannonBatteryMode::SideExclusive
+        );
+        let blackhawk_left = blackhawk.secondary_cannon_mount.unwrap();
+        assert_eq!(blackhawk_left.azimuth_min, deg(20.0));
+        assert_eq!(blackhawk_left.azimuth_max, deg(130.0));
+        assert_eq!(blackhawk_left.attachment[0], -blackhawk.gun_mount_attachment[0]);
     }
 }

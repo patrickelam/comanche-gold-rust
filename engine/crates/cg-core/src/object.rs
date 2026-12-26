@@ -652,6 +652,20 @@ impl ObjectArena {
             ] {
                 mix_i64(&mut hash, i64::from(value));
             }
+            // Multi-cannon extension lanes are hashed only when nonzero so
+            // stock single-cannon digests remain byte-identical even though
+            // the state object gained the lanes.
+            for value in [
+                dynamics.secondary_gun_elevation,
+                dynamics.desired_secondary_gun_elevation,
+                dynamics.secondary_gun_azimuth,
+                dynamics.desired_secondary_gun_azimuth,
+                i32::from(dynamics.active_cannon_mount),
+            ] {
+                if value != 0 {
+                    mix_i64(&mut hash, i64::from(value));
+                }
+            }
             for value in [
                 dynamics.rotor_angle,
                 dynamics.last_hit_bearing,

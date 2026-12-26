@@ -1,13 +1,12 @@
 //! MH-60L Black Hawk.
 //!
 //! Flight/stores: power-rich utility airframe in DAP gunship trim; an
-//! Apache-class external load but a big, draggy target. The door gunner is
-//! an M134-class minigun trained out the RIGHT side: the azimuth window
-//! spans -130..-20 degrees - centered at -75, just aft of the beam, with
-//! the forward edge reaching almost to the nose - so targets must sit off
-//! the right side, forcing tangential flight. High cyclic rate: one round
-//! per tracer, four times the stock acceptance cadence, damage a single
-//! point per hit, deep belt.
+//! Apache-class external load but a big, draggy target. Both doors carry an
+//! M134-class minigun in mirrored non-overlapping windows (-130..-20 right,
+//! +20..+130 left). Only the mount on the locked target's side fires, forcing
+//! tangential flight without doubling the gun volume. High cyclic rate: one
+//! round per tracer, four times the stock acceptance cadence, damage a single
+//! point per hit, deep shared belt.
 //!
 //! Cockpit composition from glass-cockpit reference photography: a wide
 //! continuous glareshield with drooping curved ends, a four-across display
@@ -21,6 +20,7 @@ use crate::cockpit::{
     CockpitTheme, DesignRect, Paint, PanelExtension,
 };
 use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use cg_core::vehicle::{CannonBatteryMode, CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "blackhawk";
@@ -57,6 +57,25 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 1,
         cannon_rof_scale: scale(4.0),
         cannon_rounds_per_shot: 1,
+        // Mirrored left door gun. The side-exclusive battery selects only the
+        // mount on the locked target's side, so the non-overlapping windows
+        // never fire across the nose or simultaneously.
+        secondary_cannon_mount: Some(CannonMountProfile {
+            attachment: [-183379, -1037863, -527703],
+            trainable: true,
+            azimuth_min: deg(20.0),
+            azimuth_max: deg(130.0),
+            elevation_min: -deg(60.0),
+            elevation_max: deg(30.0),
+            fixed_tilt: 0,
+            fixed_arc: 0,
+            payload: 1,
+            rof_scale: scale(4.0),
+            rounds_per_shot: 1,
+            cadence_phase_offset: 0,
+            aim: CannonMountAim::Independent,
+        }),
+        cannon_battery_mode: CannonBatteryMode::SideExclusive,
         default_cannon_rounds: Some(3000),
         gravity_bias: -2018,
         lift_scale: scale(1.45),

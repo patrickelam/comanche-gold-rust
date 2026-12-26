@@ -1,9 +1,10 @@
 //! Mi-24 Hind.
 //!
 //! Flight/armament: the flying tank. Fastest Soviet type, toughest airframe
-//! on the roster, but heavy and ungainly. The gun fit uses the Hip's heavy
-//! cannon profile - 10-payload rounds and the deep report - articulated
-//! only enough for fine aim in azimuth but generously in elevation. Rocket
+//! on the roster, but heavy and ungainly. The twin side gun fit uses the
+//! Hip's heavy cannon profile - 10-payload rounds and the deep report - with
+//! the upper barrel slaved to the lower mount's solution and alternating
+//! fire. Rocket
 //! volume is the historical Soviet loadout; ATGMs cap at the 8x AT-6 fit.
 //! Thirty-two
 //! stations of rocket volume reach the 128-round cap exactly. No Hellfires:
@@ -23,6 +24,7 @@ use crate::cockpit::{
 };
 use crate::{caps, deg, gear_underside_for_depth, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
+use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "hind";
@@ -76,6 +78,25 @@ pub fn profile() -> VehicleProfile {
         sensor_range_scale: scale(0.8),
         cannon_payload: 10,
         cannon_rof_scale: scale(0.6),
+        // Twin side-mounted cannon: the upper barrel copies the lower gun's
+        // servo exactly, so its slightly higher impact comes from physical
+        // muzzle displacement rather than a separate fire-control solution.
+        // The half-period cadence offset alternates the two barrels.
+        secondary_cannon_mount: Some(CannonMountProfile {
+            attachment: [183379, -1533043, -603080],
+            trainable: true,
+            azimuth_min: -deg(15.0),
+            azimuth_max: deg(10.0),
+            elevation_min: -deg(50.0),
+            elevation_max: deg(20.0),
+            fixed_tilt: 0,
+            fixed_arc: 0,
+            payload: 10,
+            rof_scale: scale(0.6),
+            rounds_per_shot: 2,
+            cadence_phase_offset: 128,
+            aim: CannonMountAim::SlaveToPrimary,
+        }),
         store_caps: caps(1200, 128, 0),
         ..VehicleProfile::COMANCHE
     }

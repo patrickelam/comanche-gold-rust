@@ -3851,12 +3851,18 @@ impl FrameSource for MissionSession {
             let target_visible = mission_view.owner_target_tracking.valid != 0;
             let dynamics = &player.dynamics;
             let target_in_envelope = match hud_weapon {
-                cg_core::WeaponSlot::Cannon => hud::cannon_in_envelope(
-                    dynamics.desired_gun_elevation,
-                    dynamics.desired_gun_azimuth,
-                    dynamics.gun_elevation,
-                    dynamics.gun_azimuth,
-                ),
+                cg_core::WeaponSlot::Cannon => {
+                    let use_secondary = self.mission_config.vehicle.cannon_battery_mode
+                        == cg_core::vehicle::CannonBatteryMode::SideExclusive
+                        && dynamics.active_cannon_mount == 1;
+                    let servos = dynamics.cannon_servos(usize::from(use_secondary));
+                    hud::cannon_in_envelope(
+                        servos.desired_elevation,
+                        servos.desired_azimuth,
+                        servos.elevation,
+                        servos.azimuth,
+                    )
+                }
                 cg_core::WeaponSlot::Rockets => {
                     // Stock rockets have no horizontal fire-control lane, so
                     // the oracle envelope borrows the cannon azimuth solution.
@@ -4121,6 +4127,23 @@ impl FrameSource for MissionSession {
             } else {
                 memory_targets
             };
+            let vehicle = self.mission_config.vehicle;
+            let cannon_reticle_mounts = if vehicle.cannon_mount_count() == 1 {
+                [true, false]
+            } else if vehicle.cannon_battery_mode
+                == cg_core::vehicle::CannonBatteryMode::SideExclusive
+            {
+                [
+                    dynamics.active_cannon_mount == 0,
+                    dynamics.active_cannon_mount == 1,
+                ]
+            } else if vehicle.secondary_cannon_mount.is_some_and(|mount| {
+                mount.aim == cg_core::vehicle::CannonMountAim::SlaveToPrimary
+            }) {
+                [true, false]
+            } else {
+                [true, true]
+            };
             let hud_input = hud::HudInput {
                 player,
                 tick: mission_view.tick,
@@ -4150,6 +4173,7 @@ impl FrameSource for MissionSession {
                 hover_hold_active,
                 landing_cue: mission_view.landing_cue,
                 selected_weapon: hud_weapon,
+                cannon_reticle_mounts,
                 optical_zoom_scalar: self.camera_system.zoom_scalar(),
                 camera_position: (self.cam.x, self.cam.z, self.cam.alt),
                 project_world: &project_hud,

@@ -77,7 +77,7 @@ pub use targeting::{
 };
 
 use geometry::{
-    efams_ordnance_attachment, gun_mount_position, internal_ordnance_attachment,
+    cannon_mount_position, efams_ordnance_attachment, internal_ordnance_attachment,
     ordnance_hardpoint_position, spawn_mount_displacement,
 };
 #[cfg(test)]
@@ -2632,6 +2632,8 @@ impl Sim {
                 player.dynamics.desired_rocket_pitch_offset = 0;
                 player.dynamics.desired_rocket_yaw_offset = 0;
                 player.dynamics.desired_gun_azimuth = 0;
+                player.dynamics.desired_secondary_gun_elevation = 0;
+                player.dynamics.desired_secondary_gun_azimuth = 0;
             }
         }
         self.current_target = None;

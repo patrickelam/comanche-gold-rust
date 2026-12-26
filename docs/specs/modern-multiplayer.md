@@ -53,7 +53,7 @@ predict only their own airframe.
   client to verify. `MODERN_CODEC_VERSION` is also carried in every modern
   state message; a post-negotiation decode mismatch is corrupt or hostile
   traffic rather than a supported peer configuration. The current version
-  is 6; version 6 lane entries add the per-player active-waypoint cursor.
+  is 7; version 7 lane entries add multi-cannon servo command/state lanes.
 - `PROTO_VERSION` has one shared definition in `cg-netproto`; client and
   server do not maintain independent copies.
 - Epochs use the existing lobby epoch counter. Entity identity is always

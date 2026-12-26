@@ -409,16 +409,18 @@ pub const CANNON_SIGHT_PITCH_BIAS: u32 = cg_mission::oracle_angle_degrees(1);
 /// sight bias, airframe yaw plus the actual cannon azimuth servo, and zero
 /// roll. The longitudinal reference vector uses the same roll/pitch/yaw
 /// rotation helper and `(x,z,y)` ordering as the oracle projectile spawn.
-pub fn cannon_sight_world_point(
+pub fn cannon_mount_sight_world_point(
     player: &Object,
     camera_position: (i64, i64, i64),
     distance: i64,
+    mount_index: usize,
 ) -> (i64, i64, i64) {
+    let servos = player.dynamics.cannon_servos(mount_index);
     let pitch = player
         .pitch
-        .wrapping_add(player.dynamics.gun_elevation as u32)
+        .wrapping_add(servos.elevation as u32)
         .wrapping_sub(CANNON_SIGHT_PITCH_BIAS);
-    let yaw = player.yaw.wrapping_add(player.dynamics.gun_azimuth as u32);
+    let yaw = player.yaw.wrapping_add(servos.azimuth as u32);
     let (rotated_x, rotated_z, rotated_y) = cg_mission::rotate_roll_pitch_yaw(
         0,
         -(distance as i32),
@@ -455,14 +457,20 @@ pub(crate) fn draw_weapon_sight(
 ) {
     match input.selected_weapon {
         cg_core::WeaponSlot::Cannon => {
-            let (aim_x, aim_alt, aim_z) =
-                cannon_sight_world_point(
-                    input.player,
-                    input.camera_position,
-                    i64::from(32 * cg_core::flight::CELL_UNITS),
-                );
-            if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
-                draw_cannon_sight(frame, colors, screen_x, screen_y);
+            for (mount_index, visible) in input.cannon_reticle_mounts.iter().copied().enumerate() {
+                if !visible {
+                    continue;
+                }
+                let (aim_x, aim_alt, aim_z) =
+                    cannon_mount_sight_world_point(
+                        input.player,
+                        input.camera_position,
+                        i64::from(32 * cg_core::flight::CELL_UNITS),
+                        mount_index,
+                    );
+                if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
+                    draw_cannon_sight(frame, colors, screen_x, screen_y);
+                }
             }
         }
         cg_core::WeaponSlot::Rockets => {

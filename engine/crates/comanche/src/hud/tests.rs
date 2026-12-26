@@ -6,7 +6,7 @@ use super::radar::{
 use super::systems::{mission_message_origin, targets_remaining_line, targets_remaining_origin};
 use super::targeting::{clip_td_box, td_box_half_sizes, td_box_margin_halves};
 use super::weapons::{
-    boresight_reference_metrics, boresight_world_point, cannon_sight_world_point,
+    boresight_reference_metrics, boresight_world_point, cannon_mount_sight_world_point,
     draw_boresight_reference_shape, draw_cannon_sight, draw_hellfire_engagement,
     draw_rocket_ibeam, hellfire_bar_length, hellfire_engagement_half_extents,
     rocket_sight_world_point, weapon_count_uses_primary, weapon_count_width,
@@ -665,6 +665,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
+        cannon_reticle_mounts: [true, false],
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
@@ -716,6 +717,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
             effective_radius: 200,
         }),
         selected_weapon: cg_core::WeaponSlot::Cannon,
+        cannon_reticle_mounts: [true, false],
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
@@ -820,7 +822,7 @@ fn cannon_sight_point_uses_gun_servos_and_fixed_bias() {
     player.dynamics.gun_azimuth = 0x4000_0000;
     player.dynamics.gun_elevation = 0x0100_0000;
     let camera = (player.x, player.z, player.alt);
-    let (x, y, z) = cannon_sight_world_point(&player, camera, 0x100_0000);
+    let (x, y, z) = cannon_mount_sight_world_point(&player, camera, 0x100_0000, 0);
 
     // A quarter-circle azimuth servo trains physical forward onto
     // negative x. This is the regression the old boresight-only sight
@@ -833,7 +835,7 @@ fn cannon_sight_point_uses_gun_servos_and_fixed_bias() {
     // exactly the native negative-longitudinal rotation helper result.
     player.dynamics.gun_azimuth = 0;
     player.dynamics.gun_elevation = 0;
-    let (_, biased_y, _) = cannon_sight_world_point(&player, camera, 0x100_0000);
+    let (_, biased_y, _) = cannon_mount_sight_world_point(&player, camera, 0x100_0000, 0);
     let (_, _, expected_dy) = cg_mission::rotate_roll_pitch_yaw(
         0,
         -0x100_0000,
@@ -893,6 +895,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Cannon,
+        cannon_reticle_mounts: [true, false],
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
@@ -928,6 +931,61 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         rocket_y > player.alt,
         "positive rocket pitch offset raises the aim point, y={rocket_y:x}"
     );
+}
+
+#[test]
+fn twin_cannon_reticles_project_independently() {
+    use std::cell::RefCell;
+    let mut player = test_player();
+    player.dynamics.gun_azimuth = 0x4000_0000;
+    player.dynamics.secondary_gun_azimuth = -0x4000_0000;
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    let seen = RefCell::new(Vec::new());
+    let project = |x: i64, y: i64, z: i64| {
+        seen.borrow_mut().push((x, y, z));
+        Some((160, 100))
+    };
+    let input = HudInput {
+        player: &player,
+        tick: 0,
+        next_waypoint: None,
+        next_next_waypoint: None,
+        target: None,
+        waypoint_name: None,
+        target_label: None,
+        memory_targets: [None; 6],
+        target_persistence_elapsed: false,
+        target_visible: true,
+        target_in_envelope: true,
+        target_high_priority_enemy: false,
+        target_mission_tracked: false,
+        detail: 3,
+        hellfire_range_bar: None,
+        hover_hold_active: false,
+        landing_cue: None,
+        selected_weapon: cg_core::WeaponSlot::Cannon,
+        cannon_reticle_mounts: [true, true],
+        optical_zoom_scalar: 0x4000_0000,
+        camera_position: (player.x, player.z, player.alt),
+        project_world: &project,
+        project_rotated: None,
+        alt_rate_marker: 0,
+        radar: None,
+        overspeed_threshold: 166,
+    };
+    let mut frame = Frame::new(320, 200);
+
+    draw_weapon_sight(&mut frame, colors, &input, None);
+
+    let points = seen.borrow();
+    assert_eq!(points.len(), 2, "both enabled cannon mounts project a reticle");
+    assert!(points[0].0 < -0xf0_0000, "primary positive azimuth projects left: {:x}", points[0].0);
+    assert!(points[1].0 > 0xf0_0000, "secondary negative azimuth projects right: {:x}", points[1].0);
 }
 
 #[test]
@@ -1039,6 +1097,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
+        cannon_reticle_mounts: [true, false],
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,

@@ -1669,6 +1669,261 @@ fn cannon_fire_consumes_two_rounds_and_spawns_bullet() {
 }
 
 #[test]
+fn multi_cannon_alternates_mounts_and_shares_one_ammo_pool() {
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.attachment[0] = 200_000;
+    secondary.payload = 7;
+    secondary.rounds_per_shot = 1;
+    secondary.cadence_phase_offset = 128;
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        secondary_cannon_mount: Some(secondary),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    sim.selected_weapon = WeaponSlot::Cannon;
+
+    for _ in 0..8 {
+        sim.step(&SimInputs { trigger: true, ..SimInputs::default() });
+    }
+
+    let bullets: Vec<_> = sim
+        .objects
+        .iter()
+        .filter(|object| object.behavior == Behavior::Bullet)
+        .map(|object| (object.hull, object.age))
+        .collect();
+    assert_eq!(bullets.len(), 2, "half-period-staggered guns each fire once in eight ticks");
+    assert_eq!(bullets[0].0, 7, "the offset secondary mount fires first at tick four");
+    assert_eq!(bullets[1].0, 3, "the primary mount follows at tick eight");
+    assert_eq!(bullets[0].1 - bullets[1].1, 4, "equal-rate mounts alternate half a cadence apart");
+    assert_eq!(sim.weapons.cannon, 497, "secondary one-round shot plus primary two-round shot share one pool");
+}
+
+#[test]
+fn cannon_mount_rate_scales_are_independent() {
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.payload = 7;
+    secondary.rounds_per_shot = 1;
+    secondary.rof_scale = 2 * crate::vehicle::FIXED_ONE;
+    secondary.cadence_phase_offset = 128;
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        secondary_cannon_mount: Some(secondary),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    sim.selected_weapon = WeaponSlot::Cannon;
+
+    for _ in 0..8 {
+        sim.step(&SimInputs { trigger: true, ..SimInputs::default() });
+    }
+
+    let hulls: Vec<_> = sim
+        .objects
+        .iter()
+        .filter(|object| object.behavior == Behavior::Bullet)
+        .map(|object| object.hull)
+        .collect();
+    assert_eq!(
+        hulls,
+        vec![7, 7, 3],
+        "the double-rate secondary fires at ticks two and six before the stock-rate primary at tick eight"
+    );
+    assert_eq!(sim.weapons.cannon, 496);
+}
+
+#[test]
+fn independent_secondary_mount_solves_its_own_parallax() {
+    let units_per_foot = 0x15555i64;
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.attachment = [-100_000, -835_342, -515_741];
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        gun_mount_attachment: [100_000, -835_342, -515_741],
+        secondary_cannon_mount: Some(secondary),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let player = sim.player.unwrap();
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = 0;
+    target.z = -200 * units_per_foot;
+    target.alt = sim.objects.get(player).unwrap().alt;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+    sim.selected_weapon = WeaponSlot::Cannon;
+
+    sim.update_cannon_fire_control(true);
+
+    let dynamics = &sim.objects.get(player).unwrap().dynamics;
+    assert!(
+        dynamics.desired_gun_azimuth > 0,
+        "the right mount sees the dead-ahead target to its left: {}",
+        dynamics.desired_gun_azimuth
+    );
+    assert!(
+        dynamics.desired_secondary_gun_azimuth < 0,
+        "the left mount sees the same target to its right: {}",
+        dynamics.desired_secondary_gun_azimuth
+    );
+}
+
+#[test]
+fn slaved_secondary_mount_copies_primary_command() {
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.aim = crate::vehicle::CannonMountAim::SlaveToPrimary;
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        secondary_cannon_mount: Some(secondary),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let player = sim.player.unwrap();
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = 200 * 0x15555;
+    target.z = -400 * 0x15555;
+    target.alt = sim.objects.get(player).unwrap().alt + 20 * 0x15555;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+    sim.selected_weapon = WeaponSlot::Cannon;
+
+    sim.update_cannon_fire_control(true);
+
+    let dynamics = &sim.objects.get(player).unwrap().dynamics;
+    assert_eq!(dynamics.desired_secondary_gun_azimuth, dynamics.desired_gun_azimuth);
+    assert_eq!(dynamics.desired_secondary_gun_elevation, dynamics.desired_gun_elevation);
+}
+
+#[test]
+fn out_of_arc_mount_still_fires_at_its_traverse_limit() {
+    let degrees = cg_mission::oracle_angle_degrees_signed;
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.azimuth_min = -degrees(30);
+    secondary.azimuth_max = degrees(30);
+    secondary.payload = 7;
+    secondary.rounds_per_shot = 1;
+    secondary.cadence_phase_offset = 128;
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        secondary_cannon_mount: Some(secondary),
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let player = sim.player.unwrap();
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = -1_000 * 0x15555;
+    target.z = 0;
+    target.alt = sim.objects.get(player).unwrap().alt;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+    sim.selected_weapon = WeaponSlot::Cannon;
+    sim.update_cannon_fire_control(true);
+    sim.tick = 3;
+
+    sim.step(&SimInputs { trigger: true, ..SimInputs::default() });
+
+    let dynamics = &sim.objects.get(player).unwrap().dynamics;
+    assert_eq!(
+        dynamics.desired_secondary_gun_azimuth,
+        degrees(30),
+        "the left target is outside the ±30 degree mount window"
+    );
+    assert!(
+        sim.objects.iter().any(|object| object.behavior == Behavior::Bullet && object.hull == 7),
+        "the pegged secondary mount still fires"
+    );
+}
+
+#[test]
+fn side_exclusive_battery_selects_the_target_side() {
+    let degrees = cg_mission::oracle_angle_degrees_signed;
+    let units_per_foot = 0x15555i64;
+    let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+    secondary.attachment[0] = -180_000;
+    secondary.azimuth_min = degrees(20);
+    secondary.azimuth_max = degrees(130);
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        gun_mount_attachment: [180_000, -835_342, -515_741],
+        gun_azimuth_min: -degrees(130),
+        gun_azimuth_max: -degrees(20),
+        secondary_cannon_mount: Some(secondary),
+        cannon_battery_mode: crate::vehicle::CannonBatteryMode::SideExclusive,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let player = sim.player.unwrap();
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = -1_000 * units_per_foot;
+    target.z = 0;
+    target.alt = sim.objects.get(player).unwrap().alt;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+    sim.selected_weapon = WeaponSlot::Cannon;
+
+    sim.update_cannon_fire_control(true);
+    assert_eq!(sim.objects.get(player).unwrap().dynamics.active_cannon_mount, 1, "negative x is the positive-azimuth left side");
+
+    sim.objects.get_mut(target_id).unwrap().x = 1_000 * units_per_foot;
+    sim.update_cannon_fire_control(true);
+    assert_eq!(sim.objects.get(player).unwrap().dynamics.active_cannon_mount, 0, "positive x is the negative-azimuth right side");
+}
+
+#[test]
+fn side_exclusive_fire_uses_only_the_active_mount() {
+    let degrees = cg_mission::oracle_angle_degrees_signed;
+    let fire_for_active = |active: u8| -> (i64, i64) {
+        let mut secondary = crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount();
+        secondary.attachment[0] = -200_000;
+        secondary.azimuth_min = degrees(20);
+        secondary.azimuth_max = degrees(130);
+        secondary.payload = 7;
+        secondary.rounds_per_shot = 1;
+        let mut sim = Sim::new();
+        spawn_player(&mut sim);
+        sim.player_vehicle = crate::vehicle::VehicleProfile {
+            gun_mount_attachment: [200_000, -835_342, -515_741],
+            gun_azimuth_min: -degrees(130),
+            gun_azimuth_max: -degrees(20),
+            secondary_cannon_mount: Some(secondary),
+            cannon_battery_mode: crate::vehicle::CannonBatteryMode::SideExclusive,
+            ..crate::vehicle::VehicleProfile::COMANCHE
+        };
+        sim.selected_weapon = WeaponSlot::Cannon;
+        let player = sim.player.unwrap();
+        sim.objects.get_mut(player).unwrap().dynamics.active_cannon_mount = active;
+        sim.tick = 7;
+        sim.step(&SimInputs { trigger: true, ..SimInputs::default() });
+        let bullet = sim
+            .objects
+            .iter()
+            .find(|object| object.behavior == Behavior::Bullet)
+            .expect("active side mount fires");
+        (bullet.hull, bullet.x)
+    };
+
+    let (right_hull, right_x) = fire_for_active(0);
+    assert_eq!(right_hull, 3, "active zero is the right/primary mount");
+    assert!(right_x > 0, "the primary round leaves from the positive-x mount");
+    let (left_hull, left_x) = fire_for_active(1);
+    assert_eq!(left_hull, 7, "active one is the left/secondary mount");
+    assert!(left_x < 0, "the secondary round leaves from the negative-x mount");
+}
+
+#[test]
 fn cannon_recoil_subtracts_elevation_and_adds_azimuth_yaw_rate() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);
@@ -1993,9 +2248,9 @@ fn cannon_fire_control_converges_on_type_vertical_midpoint() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     let player = sim.player.unwrap();
-    let (gun_x, gun_z, gun_alt) = gun_mount_position(
+    let (gun_x, gun_z, gun_alt) = cannon_mount_position(
         sim.objects.get(player).unwrap(),
-        &crate::vehicle::VehicleProfile::COMANCHE,
+        &crate::vehicle::VehicleProfile::COMANCHE.primary_cannon_mount(),
     );
     let centre = t80_collision_profile().vertical_center();
     assert_eq!(centre, 234_069, "T80 type+0x94 byte-extracted midpoint");

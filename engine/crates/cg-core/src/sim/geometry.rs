@@ -113,9 +113,9 @@ pub(super) fn spawn_mount_displacement(
 /// gun azimuth/elevation articulate projectile attitude in the constructor,
 /// not this cached spawn point. The helper is render-trig interpolated,
 /// unlike the direct-table hardpoint helper below.
-pub(super) fn gun_mount_position(
+pub(super) fn cannon_mount_position(
     player: &crate::object::Object,
-    vehicle: &crate::vehicle::VehicleProfile,
+    mount: &crate::vehicle::CannonMountProfile,
 ) -> (i64, i64, i64) {
     let stack = [cg_mission::TransformEntry {
         pitch: player.pitch as u32,
@@ -123,7 +123,7 @@ pub(super) fn gun_mount_position(
         yaw: player.yaw as u32,
     }];
     let (x, z, y) = cg_mission::attachment_displacement(
-        vehicle.gun_mount_attachment,
+        mount.attachment,
         PLAYER_OBJECT_SCALE,
         &stack,
         stack.len(),

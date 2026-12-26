@@ -510,6 +510,9 @@ struct LaneFireControlState {
     tracking_valid: u8,
     desired_gun_azimuth: i32,
     desired_gun_elevation: i32,
+    desired_secondary_gun_azimuth: i32,
+    desired_secondary_gun_elevation: i32,
+    active_cannon_mount: u8,
     desired_rocket_pitch: i32,
     desired_rocket_yaw: i32,
 }
@@ -533,6 +536,9 @@ fn lane_fire_control_states(sim: &cg_core::Sim) -> Vec<LaneFireControlState> {
                 tracking_valid: lane.owner_target_tracking.valid,
                 desired_gun_azimuth: dynamics.desired_gun_azimuth,
                 desired_gun_elevation: dynamics.desired_gun_elevation,
+                desired_secondary_gun_azimuth: dynamics.desired_secondary_gun_azimuth,
+                desired_secondary_gun_elevation: dynamics.desired_secondary_gun_elevation,
+                active_cannon_mount: dynamics.active_cannon_mount,
                 desired_rocket_pitch: dynamics.desired_rocket_pitch_offset,
                 desired_rocket_yaw: dynamics.desired_rocket_yaw_offset,
             }

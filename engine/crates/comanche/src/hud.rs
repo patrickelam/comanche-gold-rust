@@ -492,6 +492,10 @@ pub struct HudInput<'a> {
     /// weapon-status control state: cannon 0, rockets 1, Stingers 2,
     /// Hellfires 3, artillery 4, team handoff 5, GPS/Sidewinders 6.
     pub selected_weapon: cg_core::WeaponSlot,
+    /// Cannon mounts whose reticles are visible. Mount zero is the oracle
+    /// primary; independent twin guns may enable both, while slaved or
+    /// side-exclusive batteries enable only the reference/active mount.
+    pub cannon_reticle_mounts: [bool; 2],
     /// Oracle optical zoom/projection scalar `DAT_00429882`. Hellfire
     /// engagement-rectangle geometry consumes this value directly; it is
     /// independent of target range or lock state.

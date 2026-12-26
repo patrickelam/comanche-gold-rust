@@ -33,7 +33,8 @@ pub const PROTO_VERSION: u8 = 1;
 /// the coherent twelve-tick remote interpolation stream. Version 5 adds
 /// lane-priority fragments with the same clock-preservation requirement.
 /// Version 6 adds each player lane's independent active-waypoint cursor.
-pub const CODEC_VERSION: u8 = 6;
+/// Version 7 adds multi-cannon servo command/state lanes.
+pub const CODEC_VERSION: u8 = 7;
 /// `INPUT.flags` bit marking the dense exactly-once edge sequence
 /// space. Continuous records use flag zero and their own independent newest-
 /// wins sequence space. The split is required because one input quantum can
@@ -1014,10 +1015,15 @@ pub struct HelicopterDynamics {
     pub desired_gun_elevation: i32,
     pub gun_azimuth: i32,
     pub desired_gun_azimuth: i32,
+    pub secondary_gun_elevation: i32,
+    pub desired_secondary_gun_elevation: i32,
+    pub secondary_gun_azimuth: i32,
+    pub desired_secondary_gun_azimuth: i32,
     pub rocket_pitch_offset: i32,
     pub desired_rocket_pitch_offset: i32,
     pub rocket_yaw_offset: i32,
     pub desired_rocket_yaw_offset: i32,
+    pub active_cannon_mount: u8,
     pub fire_gate_pitch: u32,
     pub fire_gate_yaw: u32,
     pub fire_gate_roll: u32,
@@ -1060,6 +1066,11 @@ impl From<cg_core::helicopter_dynamics::HelicopterDynamics> for HelicopterDynami
             desired_gun_elevation: value.desired_gun_elevation,
             gun_azimuth: value.gun_azimuth,
             desired_gun_azimuth: value.desired_gun_azimuth,
+            secondary_gun_elevation: value.secondary_gun_elevation,
+            desired_secondary_gun_elevation: value.desired_secondary_gun_elevation,
+            secondary_gun_azimuth: value.secondary_gun_azimuth,
+            desired_secondary_gun_azimuth: value.desired_secondary_gun_azimuth,
+            active_cannon_mount: value.active_cannon_mount,
             rocket_pitch_offset: value.rocket_pitch_offset,
             desired_rocket_pitch_offset: value.desired_rocket_pitch_offset,
             rocket_yaw_offset: value.rocket_yaw_offset,
@@ -1108,6 +1119,11 @@ impl From<HelicopterDynamics> for cg_core::helicopter_dynamics::HelicopterDynami
             desired_gun_elevation: value.desired_gun_elevation,
             gun_azimuth: value.gun_azimuth,
             desired_gun_azimuth: value.desired_gun_azimuth,
+            secondary_gun_elevation: value.secondary_gun_elevation,
+            desired_secondary_gun_elevation: value.desired_secondary_gun_elevation,
+            secondary_gun_azimuth: value.secondary_gun_azimuth,
+            desired_secondary_gun_azimuth: value.desired_secondary_gun_azimuth,
+            active_cannon_mount: value.active_cannon_mount,
             rocket_pitch_offset: value.rocket_pitch_offset,
             desired_rocket_pitch_offset: value.desired_rocket_pitch_offset,
             rocket_yaw_offset: value.rocket_yaw_offset,
@@ -1159,6 +1175,10 @@ fn write_dynamics(out: &mut Vec<u8>, value: &HelicopterDynamics) {
         value.desired_gun_elevation,
         value.gun_azimuth,
         value.desired_gun_azimuth,
+        value.secondary_gun_elevation,
+        value.desired_secondary_gun_elevation,
+        value.secondary_gun_azimuth,
+        value.desired_secondary_gun_azimuth,
         value.rocket_pitch_offset,
         value.desired_rocket_pitch_offset,
         value.rocket_yaw_offset,
@@ -1166,6 +1186,7 @@ fn write_dynamics(out: &mut Vec<u8>, value: &HelicopterDynamics) {
     ] {
         push_i32(out, item);
     }
+    out.push(value.active_cannon_mount);
     push_u32(out, value.fire_gate_pitch);
     push_u32(out, value.fire_gate_yaw);
     push_u32(out, value.fire_gate_roll);
@@ -1207,10 +1228,15 @@ fn read_dynamics(reader: &mut Reader<'_>) -> WireResult<HelicopterDynamics> {
         desired_gun_elevation: reader.i32()?,
         gun_azimuth: reader.i32()?,
         desired_gun_azimuth: reader.i32()?,
+        secondary_gun_elevation: reader.i32()?,
+        desired_secondary_gun_elevation: reader.i32()?,
+        secondary_gun_azimuth: reader.i32()?,
+        desired_secondary_gun_azimuth: reader.i32()?,
         rocket_pitch_offset: reader.i32()?,
         desired_rocket_pitch_offset: reader.i32()?,
         rocket_yaw_offset: reader.i32()?,
         desired_rocket_yaw_offset: reader.i32()?,
+        active_cannon_mount: reader.u8()?,
         fire_gate_pitch: reader.u32()?,
         fire_gate_yaw: reader.u32()?,
         fire_gate_roll: reader.u32()?,
@@ -1313,7 +1339,7 @@ pub struct LaneState {
     pub kill_stats: [u32; 7],
 }
 
-pub const LANE_ENTRY_LEN: usize = 473;
+pub const LANE_ENTRY_LEN: usize = 490;
 
 pub fn encode_lane_entry(lane: &LaneState, out: &mut Vec<u8>) {
     push_u64(out, lane.server_tick);
@@ -2210,7 +2236,15 @@ mod tests {
             landing_cue_valid: 1,
             landing_cue_horizontal_distance: 123,
             landing_cue_effective_radius: 456,
-            dynamics: cg_core::helicopter_dynamics::HelicopterDynamics::default().into(),
+            dynamics: {
+                let mut dynamics = cg_core::helicopter_dynamics::HelicopterDynamics::default();
+                dynamics.secondary_gun_azimuth = 1234;
+                dynamics.desired_secondary_gun_azimuth = -2345;
+                dynamics.secondary_gun_elevation = 3456;
+                dynamics.desired_secondary_gun_elevation = -4567;
+                dynamics.active_cannon_mount = 1;
+                dynamics.into()
+            },
             continuous_input_seq_applied: 11,
             edge_input_seq_applied: 9,
             kill_stats: [1, 2, 3, 4, 5, 6, 7],

@@ -1588,15 +1588,22 @@ impl Sim {
         }
         // Cannon target solution/servo chase run in the oracle object
         // behavior after target bookkeeping and before fire acceptance.
-        // The desired-lane writes ride the every-8 visibility quantum
+        // Stock desired-lane writes ride the every-8 visibility quantum
         // (frame-top tick = self.tick + 1, first landing at record 8); the
         // servo chase runs every tick regardless. Enhanced rockets refresh
-        // their launch solution every 4 ticks instead: the ±5° launch clamp
-        // makes a fresher solution useful without altering stock timing.
+        // their launch solution every 4 ticks instead: the tightly bounded
+        // launch clamp makes a fresher solution useful without altering
+        // stock timing.
+        // Custom cannon profiles may also use a shorter refresh period;
+        // non-cannon selections retain the oracle quantum so their shared
+        // rocket reference solution is not retimed accidentally.
         let fire_control_write = if self.enhanced_rockets
             && self.selected_weapon == WeaponSlot::Rockets
         {
             (self.tick + 1) & 3 == 0
+        } else if self.selected_weapon == WeaponSlot::Cannon {
+            let period = i64::from(self.player_vehicle.cannon_fire_control_refresh_period.max(1));
+            (self.tick + 1) % period == 0
         } else {
             (self.tick + 1) & 7 == 0
         };

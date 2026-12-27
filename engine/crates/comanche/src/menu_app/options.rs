@@ -38,6 +38,14 @@ impl GameApp {
     const OPTION_GPU_FXAA: usize = 22;
     const OPTION_AIRCRAFT_SELECTION: usize = 23;
     const OPTION_ENHANCED_HELLFIRES: usize = 24;
+    const OPTION_PAD_INVERT_COLLECTIVE: usize = 25;
+    const OPTION_PAD_DEADZONE: usize = 26;
+    const OPTION_PAD_SENSITIVITY: usize = 27;
+    const OPTION_PAD_PITCH_SENSITIVITY: usize = 28;
+    const OPTION_PAD_ROLL_SENSITIVITY: usize = 29;
+    const OPTION_PAD_YAW_SENSITIVITY: usize = 30;
+    const OPTION_PAD_ENDPOINT_MARGIN: usize = 31;
+    const OPTION_PAD_COLLECTIVE_RATE: usize = 32;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -173,10 +181,43 @@ impl GameApp {
                 ("Cyclic Limit".to_string(), adjust(Self::OPTION_CYCLIC_LIMIT)),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
+            // One unified control-tuning page: the shared inversion flags
+            // cover every input device, and the analog rows below them are
+            // the `[gamepad]` section's device-response tuning. There is no
+            // enable row - a written binding is the enablement.
             OptionsPage::Controls => vec![
                 ("Reverse Pitch".to_string(), adjust(Self::OPTION_INVERT_PITCH)),
                 ("Reverse Roll".to_string(), adjust(Self::OPTION_INVERT_ROLL)),
                 ("Reverse Yaw".to_string(), adjust(Self::OPTION_INVERT_YAW)),
+                (
+                    "Reverse Collective".to_string(),
+                    adjust(Self::OPTION_PAD_INVERT_COLLECTIVE),
+                ),
+                ("Deadzone".to_string(), adjust(Self::OPTION_PAD_DEADZONE)),
+                (
+                    "Sensitivity".to_string(),
+                    adjust(Self::OPTION_PAD_SENSITIVITY),
+                ),
+                (
+                    "Pitch Sensitivity".to_string(),
+                    adjust(Self::OPTION_PAD_PITCH_SENSITIVITY),
+                ),
+                (
+                    "Roll Sensitivity".to_string(),
+                    adjust(Self::OPTION_PAD_ROLL_SENSITIVITY),
+                ),
+                (
+                    "Yaw Sensitivity".to_string(),
+                    adjust(Self::OPTION_PAD_YAW_SENSITIVITY),
+                ),
+                (
+                    "Endpoint Margin".to_string(),
+                    adjust(Self::OPTION_PAD_ENDPOINT_MARGIN),
+                ),
+                (
+                    "Collective Rate".to_string(),
+                    adjust(Self::OPTION_PAD_COLLECTIVE_RATE),
+                ),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Enhancements => vec![
@@ -253,6 +294,31 @@ impl GameApp {
             Self::OPTION_INVERT_PITCH => on_off_label(self.keybinds.invert_pitch).to_string(),
             Self::OPTION_INVERT_ROLL => on_off_label(self.keybinds.invert_roll).to_string(),
             Self::OPTION_INVERT_YAW => on_off_label(self.keybinds.invert_yaw).to_string(),
+            Self::OPTION_PAD_INVERT_COLLECTIVE => {
+                on_off_label(self.gamepad_settings.invert_collective).to_string()
+            }
+            Self::OPTION_PAD_DEADZONE => {
+                format!("{}%", config_store::percent_text(self.gamepad_settings.deadzone))
+            }
+            Self::OPTION_PAD_SENSITIVITY => {
+                format!("{}%", config_store::percent_text(self.gamepad_settings.sensitivity))
+            }
+            Self::OPTION_PAD_PITCH_SENSITIVITY => {
+                format!("{}%", config_store::percent_text(self.gamepad_settings.pitch_sensitivity))
+            }
+            Self::OPTION_PAD_ROLL_SENSITIVITY => {
+                format!("{}%", config_store::percent_text(self.gamepad_settings.roll_sensitivity))
+            }
+            Self::OPTION_PAD_YAW_SENSITIVITY => {
+                format!("{}%", config_store::percent_text(self.gamepad_settings.yaw_sensitivity))
+            }
+            Self::OPTION_PAD_ENDPOINT_MARGIN => format!(
+                "{}%",
+                config_store::percent_text(self.gamepad_settings.collective_endpoint_margin)
+            ),
+            Self::OPTION_PAD_COLLECTIVE_RATE => {
+                self.gamepad_settings.collective_rate.to_string()
+            }
             Self::OPTION_ENHANCED_ROCKETS => on_off_label(self.enhancements.enhanced_rockets).to_string(),
             Self::OPTION_ENHANCED_CANNON => on_off_label(self.enhancements.enhanced_cannon).to_string(),
             Self::OPTION_ENHANCED_HELLFIRES => {
@@ -385,6 +451,26 @@ impl GameApp {
         }
     }
 
+    /// Persist the live `[gamepad]` settings after a Controls-page edit.
+    /// Missions re-read the file at setup, so the write is the whole
+    /// application contract - identical to the keybind editor's.
+    pub(crate) fn persist_gamepad(&mut self) {
+        if let Err(error) = config_store::persist_gamepad_settings(&self.gamepad_settings) {
+            self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+        } else {
+            self.notice = None;
+        }
+    }
+
+    /// Step one sensitivity value on its five-percent grid. Stepping the
+    /// grid position directly keeps every value exactly representable -
+    /// the 200% default is grid position 40.
+    fn step_sensitivity(current: f32, forward: bool) -> f32 {
+        let steps = (current * 20.0).round() as i32;
+        let next = (if forward { steps + 1 } else { steps - 1 }).clamp(1, 80);
+        next as f32 / 20.0
+    }
+
     pub(crate) fn adjust_options_row(&mut self, row: usize, forward: bool) {
         if !self.options_row_enabled(row) {
             return;
@@ -465,6 +551,51 @@ impl GameApp {
             Self::OPTION_INVERT_YAW => {
                 self.keybinds.invert_yaw = !self.keybinds.invert_yaw;
                 self.persist_host_controls();
+            }
+            Self::OPTION_PAD_INVERT_COLLECTIVE => {
+                self.gamepad_settings.invert_collective = !self.gamepad_settings.invert_collective;
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_DEADZONE => {
+                // Step the percent grid directly so float drift never
+                // strays off the quarter-percent positions; the oracle
+                // 6.25 default sits exactly on the grid.
+                let steps = (self.gamepad_settings.deadzone * 400.0).round() as i32;
+                let next = (if forward { steps + 1 } else { steps - 1 }).clamp(0, 360);
+                self.gamepad_settings.deadzone = next as f32 / 400.0;
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_SENSITIVITY => {
+                self.gamepad_settings.sensitivity =
+                    Self::step_sensitivity(self.gamepad_settings.sensitivity, forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_PITCH_SENSITIVITY => {
+                self.gamepad_settings.pitch_sensitivity =
+                    Self::step_sensitivity(self.gamepad_settings.pitch_sensitivity, forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_ROLL_SENSITIVITY => {
+                self.gamepad_settings.roll_sensitivity =
+                    Self::step_sensitivity(self.gamepad_settings.roll_sensitivity, forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_YAW_SENSITIVITY => {
+                self.gamepad_settings.yaw_sensitivity =
+                    Self::step_sensitivity(self.gamepad_settings.yaw_sensitivity, forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_ENDPOINT_MARGIN => {
+                let steps = (self.gamepad_settings.collective_endpoint_margin * 100.0).round() as i32;
+                let next = (if forward { steps + 1 } else { steps - 1 }).clamp(0, 45);
+                self.gamepad_settings.collective_endpoint_margin = next as f32 / 100.0;
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_COLLECTIVE_RATE => {
+                let rate = self.gamepad_settings.collective_rate;
+                self.gamepad_settings.collective_rate =
+                    (if forward { rate + 1 } else { rate - 1 }).clamp(1, 64);
+                self.persist_gamepad();
             }
             Self::OPTION_ENHANCED_ROCKETS => {
                 self.enhancements.enhanced_rockets = !self.enhancements.enhanced_rockets;
@@ -691,8 +822,15 @@ impl GameApp {
             .iter()
             .filter(|(_, item)| item.is_some())
             .collect();
+        // Long pages tighten the row pitch rather than clipping off the
+        // 200-line surface; short pages keep the airy 13-pixel default.
+        let pitch = if item_rows.is_empty() {
+            13
+        } else {
+            (140 / item_rows.len() as i32).min(13)
+        };
         for (screen_row, (label, item)) in item_rows.iter().enumerate() {
-            let y = 36 + screen_row as i32 * 13;
+            let y = 36 + screen_row as i32 * pitch;
             if *item == Some(self.options_selected) {
                 fill_rect(out, 320, 200, 40, y - 2, 240, 9, 2);
             }

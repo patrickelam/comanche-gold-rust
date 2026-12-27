@@ -53,10 +53,10 @@ pub(super) struct NewLobbyBody {
     /// persisted last-used lobby default.
     #[serde(default)]
     enhanced_cannon: Option<bool>,
-    /// Server-authoritative GPS-Hellfire loadout replacement locked into
-    /// START (`modifiers.custom_flags["enhanced_hellfires"]`). Joiners must
-    /// advertise the matching capability. Omitted values inherit the
-    /// persisted last-used lobby default.
+    /// Server-authoritative fire-and-forget Hellfire guidance enhancement
+    /// locked into START (`modifiers.custom_flags["enhanced_hellfires"]`).
+    /// Joiners must advertise the matching capability. Omitted values inherit
+    /// the persisted last-used lobby default.
     #[serde(default)]
     enhanced_hellfires: Option<bool>,
     /// Visual permission: clients may enable their local extended

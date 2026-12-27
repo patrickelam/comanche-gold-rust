@@ -147,10 +147,10 @@ pub struct NewLobby {
     /// START as `modifiers.custom_flags["enhanced_cannon"]` under the same
     /// capability and deterministic-resolution rules as `enhanced_rockets`.
     pub enhanced_cannon: bool,
-    /// Server-authoritative GPS-Hellfire loadout replacement, fixed into
-    /// START as `modifiers.custom_flags["enhanced_hellfires"]` under the same
-    /// capability and deterministic-resolution rules as the other gameplay
-    /// enhancements.
+    /// Server-authoritative fire-and-forget Hellfire guidance enhancement,
+    /// fixed into START as `modifiers.custom_flags["enhanced_hellfires"]`
+    /// under the same capability and deterministic-resolution rules as the
+    /// other gameplay enhancements.
     pub enhanced_hellfires: bool,
     /// Visual permission: a client may enable its local
     /// `enhanced_render_distance` preset only while this is set. Carried
@@ -501,8 +501,9 @@ impl Lobby {
             .all(|player| player.capabilities.iter().any(|cap| cap == proto::CAPABILITY_ENHANCED_CANNON))
     }
 
-    /// Every seated player must understand the GPS-Hellfire loadout
-    /// replacement for the same deterministic-resolution reason as rockets.
+    /// Every seated player must understand the fire-and-forget Hellfire
+    /// guidance enhancement for the same deterministic-resolution reason as
+    /// rockets.
     fn all_players_support_enhanced_hellfires(&self) -> bool {
         self.players
             .lock()
@@ -1155,8 +1156,8 @@ impl Lobby {
                 proto::CAPABILITY_ENHANCED_CANNON
             ));
         }
-        // Same capability gate for the deterministic GPS-Hellfire
-        // loadout replacement.
+        // Same capability gate for the deterministic fire-and-forget
+        // Hellfire guidance enhancement.
         if self.enhanced_hellfires()
             && !req
                 .capabilities

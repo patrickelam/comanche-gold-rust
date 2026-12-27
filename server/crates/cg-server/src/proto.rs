@@ -13,7 +13,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const CAPABILITY_ENHANCED_ROCKETS: &str = "enhanced_rockets";
 /// Clients parse and apply the START-locked advanced-cannon fire-control flag.
 pub const CAPABILITY_ENHANCED_CANNON: &str = "enhanced_cannon";
-/// Clients parse and apply the START-locked GPS-Hellfire loadout replacement.
+/// Clients parse and apply the START-locked fire-and-forget Hellfire
+/// guidance enhancement.
 pub const CAPABILITY_ENHANCED_HELLFIRES: &str = "enhanced_hellfires";
 /// Clients parse and apply the START-locked gameplay tuning profile.
 pub const CAPABILITY_GAMEPLAY_TUNING: &str = "gameplay_tuning";

@@ -1108,7 +1108,7 @@ pub(crate) fn start_modifier_enhanced_cannon(
 
 /// Effective `enhanced_hellfires` from a lobby `START` modifier set. The
 /// server injects the authoritative custom flag before tick 0; every peer
-/// then replaces the same player loadout Hellfire counts with GPS Hellfires.
+/// then applies the same fire-and-forget law to normal Hellfire launches.
 pub(crate) fn start_modifier_enhanced_hellfires(
     modifiers: &crate::net_client::LobbyModifiers,
 ) -> bool {
@@ -2131,8 +2131,6 @@ fn build_mission_session_inner(
         gpu_renderer_config_dirty: false,
         anti_aliasing_config_dirty: false,
         render_distance_config_dirty: false,
-        enhanced_hellfires_trigger: enhanced_hellfires,
-        enhanced_hellfires_config_dirty: false,
         sound_volume_index: 5,
         in_game_music_index: 2,
         menu_music_index: 3,

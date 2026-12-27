@@ -22,7 +22,7 @@ pub(super) use collision::ordnance_scan;
 pub(super) use effects::tick_effect_object;
 pub(in crate::sim) use fire::BAY_RAIL_LIMIT;
 pub(super) use guided::{tick_hellfire_object, tick_stinger_object};
-pub use gun::chase_player_weapon_servos;
+pub use gun::{chase_player_weapon_servos, enhanced_rocket_solution_point_from_state};
 #[allow(unused_imports)]
 pub(super) use gun::{
     bullet_impact_effect_object, chase_gun_servo, tick_bullet_object, BULLET_GRAVITY,
@@ -30,7 +30,8 @@ pub(super) use gun::{
 };
 #[allow(unused_imports)]
 pub(super) use rocket::{
-    tick_projectile_object, ENHANCED_ROCKET_LAUNCH_LIMIT, ENHANCED_ROCKET_SLEW,
+    tick_projectile_object, ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT,
+    ENHANCED_ROCKET_LAUNCH_YAW_LIMIT, ENHANCED_ROCKET_SLEW,
     ROCKET_GUIDANCE_BAND, ROCKET_GUIDANCE_SLEW, ROCKET_PITCH_BAND, ROCKET_PITCH_LIMIT,
     ROCKET_PITCH_SLEW, ROCKET_SOFT_LEAD_MAX_TICKS, ROCKET_SOFT_LEAD_SPEED,
 };

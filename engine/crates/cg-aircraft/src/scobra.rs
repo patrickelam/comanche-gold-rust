@@ -59,6 +59,7 @@ pub fn profile() -> VehicleProfile {
         gun_elevation_min: -deg(50.0),
         gun_elevation_max: deg(21.0),
         store_caps: caps(750, 76, 8),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }

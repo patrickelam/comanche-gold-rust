@@ -46,7 +46,7 @@ Your unit may differ — the probe is the authority. Windows users can cross-che
 
 ## Step 2 — write the bindings
 
-Axes live in `[gamepad]`; buttons go on the ordinary action lines next to the keyboard bindings, one line per game function:
+Axes can also be assigned in the menu instead of by hand: the five axis rows (`cyclic_pitch_axis` through `menu_axis`) sit at the end of Options → Edit Key Bindings, and capturing one records whichever axis you deflect. Hand-editing remains the way to write comma-separated alternatives or exact `sdl:` indexes the probe reported. Axes live in `[gamepad]`; buttons go on the ordinary action lines next to the keyboard bindings, one line per game function:
 
 ```ini
 [gamepad]
@@ -75,9 +75,12 @@ Notes:
 
 ## Step 3 — tune
 
-- Throttle direction backwards: `invert_collective = true`.
-- Throttle reaches the extremes early or not at all: `collective_endpoint_margin_percent = 5` saturates the outer lever travel.
-- Axis direction wrong on the cyclic or pedals: `invert_pitch` / `invert_roll` / `invert_yaw` in `[gamepad]` (or the shared `[axes]` section).
+Every tuning key below is also editable in the menu on the Options → Controls page.
+
+- Throttle direction backwards: `invert_collective = true` (the Reverse Collective row).
+- Throttle reaches the extremes early or not at all: `collective_endpoint_margin_percent = 5` saturates the outer lever travel (the Endpoint Margin row).
+- Axis direction wrong on the cyclic or pedals: flip the Reverse rows on the Options → Controls page (the shared `[axes]` section). The `[gamepad] invert_pitch` / `invert_roll` / `invert_yaw` keys remain as hand-edit overrides for hardware whose physical travel disagrees with every other input.
+- Axes too twitchy or too dull near centre: `deadzone_percent` and the sensitivity rows.
 
 ## How collective ownership works
 
@@ -86,7 +89,7 @@ A configured `collective_axis` is authoritative: every tick its position sets th
 ## Troubleshooting
 
 - **Nothing on the device works**: check the probe sees it at all (a `device N:` block with nonzero counts). If the probe prints "No gamepad is connected yet; waiting for one...", Windows/gilrs isn't seeing the stick — check `joy.cpl` and Device Manager.
-- **Probe sees it but the game doesn't**: the `device` string doesn't match, or the game wasn't restarted after editing. Also check `enabled = true` — an absent key defaults to enabled, but an explicit `enabled = false` wins.
+- **Probe sees it but the game doesn't**: the `device` string doesn't match, or the game wasn't restarted after editing.
 - **Events print in the probe but not in game, for one control**: the binding token doesn't match the probed index — `sdl:a3` is axis 3 exactly as probed, no renumbering.
 - **The probe exits before you finish**: run it with no number so it waits for `Ctrl+C`.
 - **Collective pinned at one end with the throttle centered**: a throttle bound through a gamepad-style stick element (`gamepad:right_y`) reads −1..1 and rests at centre = half lever; that's correct for a stick but wrong-feeling for a throttle. Bind the physical axis (`sdl:aN`) or use `invert_collective` / the endpoint margin to taste.

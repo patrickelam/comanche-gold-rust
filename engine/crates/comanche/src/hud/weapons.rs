@@ -474,12 +474,15 @@ pub(crate) fn draw_weapon_sight(
             }
         }
         cg_core::WeaponSlot::Rockets => {
-            let (aim_x, aim_alt, aim_z) =
+            let (aim_x, aim_alt, aim_z) = if let Some((x, z, alt)) = input.enhanced_rocket_solution_point {
+                (x, alt, z)
+            } else {
                 rocket_sight_world_point(
                     input.player,
                     input.camera_position,
                     i64::from(32 * cg_core::flight::CELL_UNITS),
-                );
+                )
+            };
             if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
                 draw_rocket_ibeam(frame, colors, screen_x, screen_y);
             }

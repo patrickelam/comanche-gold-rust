@@ -332,32 +332,6 @@ pub(super) fn fire_harness(dist_ft: i64, target_alt: i64) -> (Sim, u32) {
     (sim, target_index)
 }
 
-#[test]
-fn enhanced_hellfire_replacement_moves_loadout_count_to_gps_pool() {
-    let mut capacity = crate::WeaponStores {
-        cannon: 500,
-        rockets: 38,
-        stingers: 4,
-        hellfires: 7,
-        artillery: 0,
-        wingmen: 0,
-        sidewinders: 3,
-    };
-    let mut stores = capacity;
-    crate::weapons::move_hellfires_to_gps_hellfires(&mut capacity, &mut stores);
-
-    assert_eq!(stores.sidewinders, 7, "the player's actual Hellfire count becomes GPS Hellfires");
-    assert_eq!(capacity.sidewinders, 7, "the GPS rearm capacity follows the Hellfire capacity");
-    assert_eq!(stores.hellfires, 0, "normal Hellfires are replaced");
-    assert_eq!(capacity.hellfires, 0);
-
-    crate::weapons::move_gps_hellfires_to_hellfires(&mut capacity, &mut stores);
-    assert_eq!(stores.hellfires, 7);
-    assert_eq!(capacity.hellfires, 7);
-    assert_eq!(stores.sidewinders, 0);
-    assert_eq!(capacity.sidewinders, 0);
-}
-
 mod aircraft;
 mod collisions;
 mod destruction;

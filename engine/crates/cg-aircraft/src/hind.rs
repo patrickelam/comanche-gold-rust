@@ -71,10 +71,10 @@ pub fn profile() -> VehicleProfile {
         wind_scale: scale(0.65),
         turbulence_scale: scale(0.7),
         ceiling_altitude: 97580483,
-        detection_scale: scale(1.2),
+        detection_scale: scale(1.08),
         // The flying barn cannot hide completely: even fully masked at zero
-        // altitude the Hind stays detectable inside 400 ft.
-        stealth_floor: stealth_floor_feet(400.0),
+        // altitude the Hind stays detectable inside 360 ft.
+        stealth_floor: stealth_floor_feet(360.0),
         sensor_range_scale: scale(0.8),
         cannon_payload: 10,
         cannon_rof_scale: scale(0.6),
@@ -98,6 +98,7 @@ pub fn profile() -> VehicleProfile {
             aim: CannonMountAim::SlaveToPrimary,
         }),
         store_caps: caps(1200, 128, 0),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -141,48 +142,82 @@ fn curved_member(
     }
 }
 
+/// Trace a rounded-rectangle path as a closed point chain: straight edges
+/// joined by quarter-arc corners sampled coarsely enough to read as the
+/// cast rubber rim of the Hind's armored center glass.
+fn arc_points(
+    points: &mut Vec<(i32, i32)>,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    start_deg: f32,
+) {
+    for step in 0..=3 {
+        let angle = (start_deg + step as f32 * 30.0).to_radians();
+        points.push((
+            cx + (radius as f32 * angle.cos()) as i32,
+            cy + (radius as f32 * angle.sin()) as i32,
+        ));
+    }
+}
+
+fn rounded_rect_points(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Vec<(i32, i32)> {
+    let mut points = Vec::with_capacity(24);
+    points.push((x0 + radius, y0));
+    points.push((x1 - radius, y0));
+    arc_points(&mut points, x1 - radius, y0 + radius, radius, -90.0);
+    points.push((x1, y1 - radius));
+    arc_points(&mut points, x1 - radius, y1 - radius, radius, 0.0);
+    points.push((x0 + radius, y1));
+    arc_points(&mut points, x0 + radius, y1 - radius, radius, 90.0);
+    points.push((x0, y0 + radius));
+    arc_points(&mut points, x0 + radius, y0 + radius, radius, 180.0);
+    points
+}
+
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // The classic oval front: two heavy rounded bows arc in from the lower
-    // corners and sweep over the top, converging toward the center post.
-    // Multi-segment chains approximate the curve of the cast frames.
-    curved_member(
-        elements,
-        &[(0, 230), (14, 150), (44, 84), (96, 38), (168, 8), (240, 0)],
-        11,
-        Rubber,
-    );
-    curved_member(
-        elements,
-        &[(640, 230), (626, 150), (596, 84), (544, 38), (472, 8), (400, 0)],
-        11,
-        Rubber,
-    );
-    // Center post dividing the front panes, running down into the brow.
-    elements.push(thick_line(320, 0, 320, 262, 7, Rubber));
-    // Lower windshield corners: diagonal members closing the side panes.
-    curved_member(elements, &[(0, 320), (26, 290), (66, 272)], 8, Rubber);
-    curved_member(elements, &[(640, 320), (614, 290), (574, 272)], 8, Rubber);
-    // Windshield wiper parked vertically along the center post.
-    elements.extend([
-        line(326, 30, 326, 96, Rubber),
-        circle(322, 28, 4, Rubber),
-        circle(322, 28, 2, Edge),
-    ]);
-    // Frame bolts along the bows.
-    for (x, y) in [
-        (30, 116),
-        (70, 56),
-        (130, 22),
-        (610, 116),
-        (570, 56),
-        (510, 22),
-        (320, 60),
-        (320, 140),
-        (320, 220),
-    ] {
-        elements.push(circle(x, y, 2, Edge));
+    // The reference windscreen (hind_2): the forward view is dominated by
+    // one big round window whose rim is a ring of chunky trapezoidal frame
+    // segments bolted together. The band curves up over the top and back
+    // down the sides in a continuous horseshoe; the ring's lower arc dives
+    // behind the panel. Everything inside and outside the ring is glass.
+    let cx = 320.0f32;
+    let cy = 196.0f32;
+    let rx_outer = 216.0f32;
+    let ry_outer = 192.0f32;
+    let rx_inner = 184.0f32;
+    let ry_inner = 162.0f32;
+    let segments = 14usize;
+    // Segments overlap slightly at the joints: the bolted ring is one
+    // continuous band — the seams are thin dark seams, not open glass.
+    let gap = -0.012f32;
+    for index in 0..segments {
+        let a0 = index as f32 / segments as f32 * std::f32::consts::TAU + gap;
+        let a1 = (index + 1) as f32 / segments as f32 * std::f32::consts::TAU - gap;
+        let outer = |a: f32| (cx + rx_outer * a.cos(), cy - ry_outer * a.sin());
+        let inner = |a: f32| (cx + rx_inner * a.cos(), cy - ry_inner * a.sin());
+        let (o0, o1, i0, i1) = (outer(a0), outer(a1), inner(a0), inner(a1));
+        elements.push(CockpitElement::FillPolygon {
+            points: vec![
+                (o0.0 as i32, o0.1 as i32),
+                (o1.0 as i32, o1.1 as i32),
+                (i1.0 as i32, i1.1 as i32),
+                (i0.0 as i32, i0.1 as i32),
+            ],
+            paint: Rubber,
+        });
+        // Thin radial seam at each joint, plus fastener dots along the
+        // inner rim.
+        let seam = index as f32 / segments as f32 * std::f32::consts::TAU;
+        let (so, si) = (outer(seam), inner(seam));
+        elements.push(line(so.0 as i32, so.1 as i32, si.0 as i32, si.1 as i32, Edge));
+        let joint = inner(seam + 0.02);
+        elements.push(circle(joint.0 as i32, joint.1 as i32, 2, Edge));
     }
+    // Corner cast members sweeping down the sides.
+    curved_member(elements, &[(0, 320), (8, 220), (14, 132)], 10, Rubber);
+    curved_member(elements, &[(640, 320), (632, 220), (626, 132)], 10, Rubber);
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {

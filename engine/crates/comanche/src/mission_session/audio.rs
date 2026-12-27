@@ -673,6 +673,22 @@ impl MissionSession {
         if !due {
             return;
         }
+        // Diagnostics for the multiplayer audience investigation: the stress
+        // physics ceiling sits near 462, so any fire at all - and especially
+        // the stress value, collective, and rotor lanes observed - is the
+        // decisive evidence for whether client-predicted stress diverges
+        // from the authoritative integration.
+        eprintln!(
+            "warntorq fire: tick={} stress={} collective_eff={} rotor_out={:#x} torque_inputs obj={}/{} alive={} hull={}",
+            mission_view.tick,
+            object.dynamics.stress,
+            object.dynamics.collective_eff,
+            object.dynamics.rotor_out,
+            entry.index,
+            entry.generation,
+            object.alive,
+            object.hull,
+        );
         if let (Some(audio), Some(bytes)) =
             (self.audio.as_ref(), self.sound_assets.get("WARNTORQ.WAV"))
         {

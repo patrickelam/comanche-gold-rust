@@ -33,7 +33,7 @@ pub fn profile() -> VehicleProfile {
         internal_bay: false,
         efams_capable: false,
         // Side-by-side cockpit, pilot in command in the RIGHT seat.
-        seat_lateral_offset: 150000,
+        seat_lateral_offset: 220000,
         base_hardpoints: 16,
         efams_hardpoints: 0,
         hardpoint_count: 4,
@@ -92,6 +92,7 @@ pub fn profile() -> VehicleProfile {
         detection_scale: scale(1.08),
         sensor_range_scale: scale(0.95),
         store_caps: caps(3000, 76, 16),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -130,13 +131,19 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
         thick_line(44, 34, 110, 0, 5, Rubber),
         thick_line(640, 120, 596, 34, 6, Rubber),
         thick_line(596, 34, 530, 0, 5, Rubber),
-        thick_line(318, 0, 314, 296, 4, Rubber),
+        // No single center post: the UH-60 windshield carries two slim
+        // vertical bars at the pane thirds, with the wipers parked along
+        // them, dividing the glass into a wide center pane and two sides.
+        thick_line(236, 0, 244, 298, 5, Rubber),
+        thick_line(404, 0, 396, 298, 5, Rubber),
+        thick_line(241, 30, 246, 296, 2, Edge),
+        thick_line(399, 30, 394, 296, 2, Edge),
         rect(24, 22, 64, 40, PanelDark),
         outline(24, 22, 64, 40, Rubber),
         rect(576, 22, 616, 40, PanelDark),
         outline(576, 22, 616, 40, Rubber),
     ]);
-    for (x, y) in [(36, 60), (70, 22), (604, 60), (570, 22), (317, 60)] {
+    for (x, y) in [(36, 60), (70, 22), (604, 60), (570, 22), (240, 90), (400, 90)] {
         elements.push(circle(x, y, 2, Edge));
     }
 }
@@ -209,23 +216,25 @@ fn push_glareshield(elements: &mut Vec<CockpitElement>) {
     elements.extend([
         poly(
             &[
-                (64, 296),
-                (576, 296),
-                (606, 306),
-                (618, 322),
-                (606, 334),
-                (586, 316),
-                (566, 308),
-                (74, 308),
-                (54, 316),
-                (34, 334),
-                (22, 322),
-                (34, 306),
+                (56, 288),
+                (584, 288),
+                (612, 298),
+                (628, 318),
+                (622, 344),
+                (606, 352),
+                (592, 330),
+                (572, 314),
+                (68, 314),
+                (48, 330),
+                (34, 352),
+                (18, 344),
+                (12, 318),
+                (28, 298),
             ],
             Rubber,
         ),
         poly(
-            &[(74, 300), (566, 300), (592, 308), (600, 318), (590, 322), (570, 310), (70, 310), (50, 322), (40, 318), (48, 308)],
+            &[(68, 294), (572, 294), (598, 304), (612, 320), (606, 336), (596, 332), (580, 312), (60, 312), (44, 332), (34, 336), (28, 320), (42, 304)],
             PanelDark,
         ),
     ]);
@@ -237,25 +246,41 @@ fn push_glareshield(elements: &mut Vec<CockpitElement>) {
 fn push_outer_displays(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     // Decorative outer display pair of the four-across glass row. The live
-    // center pair are the layout contract; these are painted facsimiles.
+    // center pair are the layout contract; the outers are painted as dark
+    // glass with bezel buttons and dim symbology so all four read as MFDs.
     for base_x in [86, 486] {
         elements.extend([
             rect(base_x, 316, base_x + 92, 396, Black),
             outline(base_x, 316, base_x + 92, 396, PanelLight),
             outline(base_x - 6, 310, base_x + 98, 402, Edge),
         ]);
-        for row in 0..3 {
-            for column in 0..3 {
-                let x = base_x + 10 + column * 26;
-                let y = 328 + row * 22;
-                elements.push(circle(x + 8, y + 8, 9, PanelDark));
-                elements.push(CockpitElement::Ring {
-                    cx: x + 8,
-                    cy: y + 8,
-                    radius: 9,
-                    paint: GreenDim,
-                });
-            }
+        // Dim painted page content: horizontal symbology bars and a faint
+        // boxed region, like an MFD sitting on a sensor page.
+        for row in 0..4 {
+            let y = 330 + row * 14;
+            elements.extend([
+                rect(base_x + 12, y, base_x + 62 - row * 6, y + 4, GreenDim),
+                rect(base_x + 12, y + 7, base_x + 40 + row * 4, y + 9, PanelLight),
+            ]);
+        }
+        elements.extend([
+            outline(base_x + 56, 350, base_x + 82, 382, GreenDim),
+            rect(base_x + 60, 354, base_x + 78, 378, PanelDark),
+        ]);
+        // Bezel button rows along the bottom and right edge.
+        for column in 0..5 {
+            let x = base_x + 6 + column * 18;
+            elements.extend([
+                rect(x, 398, x + 10, 408, PanelDark),
+                outline(x, 398, x + 10, 408, PanelLight),
+            ]);
+        }
+        for row in 0..4 {
+            let y = 322 + row * 19;
+            elements.extend([
+                rect(base_x - 4, y, base_x + 4, y + 10, PanelDark),
+                rect(base_x + 88, y, base_x + 96, y + 10, PanelDark),
+            ]);
         }
     }
 }
@@ -269,15 +294,27 @@ fn push_center_pedestal(elements: &mut Vec<CockpitElement>) {
         line(240, 404, 226, 520, Edge),
         line(366, 404, 380, 520, Edge),
     ]);
-    for row in 0..5 {
-        let y = 412 + row * 24;
+    // Twin keypad blocks flanking a narrow center switch column, per the
+    // UH-60M console: dense backlit button grids rather than radio strips.
+    for base_x in [238, 314] {
         elements.extend([
-            rect(252, y, 352, y + 16, Black),
-            outline(252, y, 352, y + 16, PanelLight),
+            rect(base_x, 410, base_x + 66, 536, PanelDark),
+            outline(base_x, 410, base_x + 66, 536, Edge),
         ]);
-        for column in 0..6 {
-            elements.push(circle(262 + column * 16, y + 8, 3, if row % 2 == 0 { GreenDim } else { PanelLight }));
+        for row in 0..7 {
+            for column in 0..4 {
+                let x = base_x + 7 + column * 14;
+                let y = 417 + row * 16;
+                elements.extend([
+                    rect(x, y, x + 10, y + 11, Panel),
+                    outline(x, y, x + 10, y + 11, if (row + column) % 3 == 0 { GreenDim } else { PanelLight }),
+                ]);
+            }
         }
+    }
+    for row in 0..6 {
+        let y = 416 + row * 19;
+        elements.push(circle(309, y + 5, 4, if row % 2 == 0 { Amber } else { PanelLight }));
     }
 }
 

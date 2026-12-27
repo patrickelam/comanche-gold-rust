@@ -550,7 +550,9 @@ verified mission bundle bytes the client uses:
   damage scales, `infinite_ammo`, `invulnerable_players`,
   `gameplay_tuning`, and the `enhanced_rockets`/`enhanced_cannon`/
   `enhanced_hellfires` flags (`epoch_assets::options_from_modifiers`).
-  `enhanced_render_distance` remains
+  Enhanced Hellfires keep ammunition, capacities, selection order, and HUD
+  naming in the normal Hellfire lane; the flag changes only the guidance law
+  of player-launched Hellfire rounds. `enhanced_render_distance` remains
   a client-local visual permission and never enters the simulation.
   `FlightTuning` is pinned to `FlightTuning::oracle()` because the server is
   the sole tuning authority.

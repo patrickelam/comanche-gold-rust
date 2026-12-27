@@ -292,6 +292,11 @@ pub struct VehicleProfile {
     /// the absolute tick counter - 1.0 reproduces the oracle `(tick & 7)
     /// == 0` cadence bit-exactly.
     pub cannon_rof_scale: i32,
+    /// Cannon fire-control solution refresh period in object-phase ticks.
+    /// The oracle recomputes desired gun/rocket lanes every 8 ticks while
+    /// the positional servos chase those commands every tick. Custom
+    /// airframes may refresh more often; values below 1 behave as 1.
+    pub cannon_fire_control_refresh_period: u8,
     /// Ammunition units consumed per accepted cannon shot. The oracle
     /// decrements two per shot - the spawned tracer stands for an
     /// invisible ball round between tracers. High-rate-of-fire guns
@@ -469,6 +474,7 @@ impl VehicleProfile {
         model_asset: "PLAYER.AI",
         cannon_payload: 3,
         cannon_rof_scale: FIXED_ONE,
+        cannon_fire_control_refresh_period: 8,
         cannon_rounds_per_shot: 2,
         secondary_cannon_mount: None,
         cannon_battery_mode: CannonBatteryMode::Independent,

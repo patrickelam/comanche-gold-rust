@@ -65,6 +65,7 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 5,
         cannon_rof_scale: scale(0.9),
         store_caps: caps(250, 80, 0),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -96,51 +97,58 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Angular armored greenhouse: converging flat-pane frames with a flat
-    // center windscreen, slimmer than the Hind but similarly geometric.
+    // Angular armored greenhouse: converging flat-pane frames at the edges
+    // only. The forward view stays completely open above the HUD - the
+    // reference shows no crossbar or center post, just the wide armored
+    // side panes sweeping in.
     elements.extend([
         thick_line(20, 170, 90, 50, 8, Rubber),
         thick_line(90, 50, 170, 0, 7, Rubber),
         thick_line(620, 170, 550, 50, 8, Rubber),
         thick_line(550, 50, 470, 0, 7, Rubber),
-        thick_line(160, 110, 480, 110, 4, Rubber),
     ]);
-    for (x, y) in [(66, 92), (128, 24), (574, 92), (512, 24), (240, 110), (400, 110)] {
+    for (x, y) in [(66, 92), (128, 24), (574, 92), (512, 24)] {
         elements.push(circle(x, y, 2, Edge));
     }
 }
 
 fn push_hud_combiner(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // The signature HUD frame: a wide metal arch rising from the
-    // glareshield center with the combiner glass left transparent inside.
+    // The signature HUD combiner of the reference: a compact framed glass
+    // panel rising from the glareshield center, with the rounded cowl
+    // housing over the top. The pillars are slim, the glass wide, and the
+    // whole unit reads as cockpit equipment rather than architecture.
     elements.extend([
+        // Side pillars.
+        poly(&[(262, 330), (262, 216), (270, 186), (282, 186), (276, 218), (276, 330)], PanelDark),
+        poly(&[(378, 330), (378, 216), (370, 186), (358, 186), (364, 218), (364, 330)], PanelDark),
+        // Rounded top cowl spanning the pillars.
         poly(
             &[
-                (238, 330),
-                (238, 210),
-                (252, 178),
-                (268, 160),
-                (372, 160),
-                (388, 178),
-                (402, 210),
-                (402, 330),
-                (384, 330),
-                (384, 214),
-                (374, 190),
-                (362, 178),
-                (278, 178),
-                (266, 190),
-                (256, 214),
-                (256, 330),
+                (270, 190),
+                (284, 168),
+                (300, 158),
+                (340, 158),
+                (356, 168),
+                (370, 190),
+                (364, 196),
+                (352, 178),
+                (338, 170),
+                (302, 170),
+                (288, 178),
+                (276, 196),
             ],
-            PanelDark,
+            Rubber,
         ),
-        line(256, 214, 238, 210, Edge),
-        line(384, 214, 402, 210, Edge),
-        rect(262, 322, 378, 340, Rubber),
-        circle(250, 330, 4, Edge),
-        circle(390, 330, 4, Edge),
+        // Glass edge highlight: a hairline around the combiner pane.
+        line(276, 218, 276, 322, Edge),
+        line(364, 218, 364, 322, Edge),
+        line(278, 216, 362, 216, Edge),
+        // Projector base box on the glareshield.
+        rect(268, 322, 372, 340, Rubber),
+        outline(268, 322, 372, 340, PanelDark),
+        circle(262, 330, 3, Edge),
+        circle(378, 330, 3, Edge),
     ]);
 }
 

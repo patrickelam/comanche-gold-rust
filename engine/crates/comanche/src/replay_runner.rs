@@ -1089,8 +1089,8 @@ pub(crate) fn run_replay(options: &ReplayOptions) -> Result<(), String> {
     // Hellfire behavior regardless of the local comanche.cfg `[enhancements]`
     // settings. The `--enhanced-rockets` and `--advanced-cannon` flags are
     // the explicit opt-ins for those live behavior channels;
-    // `--enhanced-hellfires` was already passed into construction because it
-    // rewrites the initial loadout lanes.
+    // `--enhanced-hellfires` was already passed into construction as setup
+    // configuration for the normal Hellfire launch path.
     session.sim.enhanced_rockets = options.enhanced_rockets;
     session.sim.enhanced_cannon = options.enhanced_cannon;
     // Same oracle-comparison rule for the render presets: replay always

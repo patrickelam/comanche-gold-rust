@@ -652,6 +652,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
             alt: 0,
         }),
         target: None,
+        enhanced_rocket_solution_point: None,
         waypoint_name: None,
         target_label: None,
         memory_targets: [None; 6],
@@ -701,6 +702,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         next_waypoint: None,
         next_next_waypoint: None,
         target: None,
+        enhanced_rocket_solution_point: None,
         waypoint_name: None,
         target_label: None,
         memory_targets: [None; 6],
@@ -882,6 +884,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         next_waypoint: None,
         next_next_waypoint: None,
         target: None,
+        enhanced_rocket_solution_point: None,
         waypoint_name: None,
         target_label: None,
         memory_targets: [None; 6],
@@ -934,6 +937,59 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
 }
 
 #[test]
+fn enhanced_rocket_solution_point_overrides_fixed_direction_cue() {
+    use std::cell::RefCell;
+    let player = test_player();
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    let seen = RefCell::new(Vec::new());
+    let project = |x: i64, y: i64, z: i64| {
+        seen.borrow_mut().push((x, y, z));
+        Some((160, 100))
+    };
+    let input = HudInput {
+        player: &player,
+        tick: 0,
+        next_waypoint: None,
+        next_next_waypoint: None,
+        target: None,
+        enhanced_rocket_solution_point: Some((0x11111, 0x22222, 0x33333)),
+        waypoint_name: None,
+        target_label: None,
+        memory_targets: [None; 6],
+        target_persistence_elapsed: false,
+        target_visible: true,
+        target_in_envelope: true,
+        target_high_priority_enemy: false,
+        target_mission_tracked: false,
+        detail: 3,
+        hellfire_range_bar: None,
+        hover_hold_active: false,
+        landing_cue: None,
+        selected_weapon: cg_core::WeaponSlot::Rockets,
+        cannon_reticle_mounts: [true, false],
+        optical_zoom_scalar: 0x4000_0000,
+        camera_position: (player.x, player.z, player.alt),
+        project_world: &project,
+        project_rotated: None,
+        alt_rate_marker: 0,
+        radar: None,
+        overspeed_threshold: 166,
+    };
+    let mut frame = Frame::new(320, 200);
+    draw_weapon_sight(&mut frame, colors, &input, None);
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[(0x11111, 0x33333, 0x22222)],
+        "the `(x,z,alt)` solution point must project in `(x,alt,z)` order"
+    );
+}
+
+#[test]
 fn twin_cannon_reticles_project_independently() {
     use std::cell::RefCell;
     let mut player = test_player();
@@ -956,6 +1012,7 @@ fn twin_cannon_reticles_project_independently() {
         next_waypoint: None,
         next_next_waypoint: None,
         target: None,
+        enhanced_rocket_solution_point: None,
         waypoint_name: None,
         target_label: None,
         memory_targets: [None; 6],
@@ -1084,6 +1141,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         next_waypoint: None,
         next_next_waypoint: None,
         target: None, // no lock: the shape is still not target-gated
+        enhanced_rocket_solution_point: None,
         waypoint_name: None,
         target_label: None,
         memory_targets: [None; 6],

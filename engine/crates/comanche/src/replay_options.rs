@@ -35,9 +35,9 @@ pub(crate) struct ReplayOptions {
     /// recording replay runs cannon target leading.
     pub(crate) enhanced_cannon: bool,
     /// Explicit opt-in for the `enhanced_hellfires` gameplay enhancement:
-    /// the selected Hellfire loadout count is moved into the retail
-    /// GPS-Hellfire/Sidewinder pool. Replay defaults to stock regardless of
-    /// local config.
+    /// normal Hellfire-slot launches use the retail GPS/Sidewinder
+    /// fire-and-forget guidance law without changing loadout lanes. Replay
+    /// defaults to stock regardless of local config.
     pub(crate) enhanced_hellfires: bool,
     /// Explicit opt-in for the non-oracle render-distance presets.
     /// Replay defaults to the stock rendering path regardless of the local

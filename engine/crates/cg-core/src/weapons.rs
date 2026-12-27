@@ -103,28 +103,6 @@ pub struct WeaponStores {
     pub sidewinders: i64,
 }
 
-/// Replace a Hellfire loadout with the retail GPS-Hellfire weapon pool.
-/// Internally that pool occupies the Sidewinder byte lane; the HUD labels it
-/// `GPS HELLFIRES`. The move overwrites the destination lanes rather than
-/// creating ammunition, so a custom per-player loadout exactly follows its
-/// selected Hellfire count while the normal Hellfire lanes are empty.
-pub fn move_hellfires_to_gps_hellfires(capacity: &mut WeaponStores, stores: &mut WeaponStores) {
-    capacity.sidewinders = capacity.hellfires;
-    stores.sidewinders = stores.hellfires;
-    capacity.hellfires = 0;
-    stores.hellfires = 0;
-}
-
-/// Reverse [`move_hellfires_to_gps_hellfires`] for the single-player live
-/// escape-menu toggle. Any already-fired GPS rounds stay fired because the
-/// runtime count is the lane being moved back.
-pub fn move_gps_hellfires_to_hellfires(capacity: &mut WeaponStores, stores: &mut WeaponStores) {
-    capacity.hellfires = capacity.sidewinders;
-    stores.hellfires = stores.sidewinders;
-    capacity.sidewinders = 0;
-    stores.sidewinders = 0;
-}
-
 impl WeaponStores {
     /// Oracle input-mapper initial weapon selection (`004acd60`, weapon-
     /// fire-spec §2): first nonzero loadout availability in strict cannon,
@@ -162,23 +140,6 @@ impl WeaponStores {
         .into_iter()
         .find(|slot| self.ammunition(*slot) > 0 && !slot.disabled_by(disabled_weapons))
         .unwrap_or(WeaponSlot::Artillery)
-    }
-
-    /// Initial selection after Enhanced Hellfires has moved the Hellfire
-    /// loadout into the GPS-Hellfire/Sidewinder lane. The stock oracle scan
-    /// does not know that cheat-only lane; when the moved loadout was the
-    /// first otherwise-selectable weapon, preserve that construction choice
-    /// instead of falling through to the inert artillery fallback.
-    pub fn gps_hellfire_replacement_initial_selection(&self, disabled_weapons: u8) -> WeaponSlot {
-        let selection = self.oracle_initial_selection_for_vehicle(disabled_weapons);
-        if selection == WeaponSlot::Artillery
-            && self.sidewinders > 0
-            && !WeaponSlot::Sidewinders.disabled_by(disabled_weapons)
-        {
-            WeaponSlot::Sidewinders
-        } else {
-            selection
-        }
     }
 
     pub fn ammunition(&self, slot: WeaponSlot) -> i64 {
@@ -542,33 +503,6 @@ mod tests {
                     | crate::sim::weapon_toggle::HELLFIRES
             ),
             WeaponSlot::Artillery
-        );
-    }
-
-    #[test]
-    fn gps_hellfire_replacement_can_be_initial_selection() {
-        let mut stores = WeaponStores {
-            cannon: 0,
-            rockets: 0,
-            stingers: 0,
-            hellfires: 0,
-            artillery: 0,
-            wingmen: 0,
-            sidewinders: 7,
-        };
-        assert_eq!(
-            stores.gps_hellfire_replacement_initial_selection(0),
-            WeaponSlot::Sidewinders
-        );
-        assert_eq!(
-            stores.gps_hellfire_replacement_initial_selection(crate::sim::weapon_toggle::SIDEWINDERS),
-            WeaponSlot::Artillery
-        );
-        stores.rockets = 2;
-        assert_eq!(
-            stores.gps_hellfire_replacement_initial_selection(0),
-            WeaponSlot::Rockets,
-            "the replacement does not reorder GPS Hellfires ahead of the oracle's earlier classes"
         );
     }
 

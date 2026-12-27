@@ -34,7 +34,7 @@ pub fn profile() -> VehicleProfile {
         efams_capable: false,
         // Side-by-side cabin, pilot in the RIGHT seat (type-certificated RH
         // seat at STA +1440mm). Attachment units, roughly 350k per meter.
-        seat_lateral_offset: 100000,
+        seat_lateral_offset: 175000,
         // Light scout: two stores stations, four slots.
         base_hardpoints: 4,
         efams_hardpoints: 0,
@@ -45,10 +45,10 @@ pub fn profile() -> VehicleProfile {
         // that point on the left wing root and gives each gun its own limited
         // training solution. The stores pair is attachments 5/6.
         trainable_cannon: true,
-        gun_azimuth_min: -deg(30.0),
-        gun_azimuth_max: deg(30.0),
-        gun_elevation_min: -deg(35.0),
-        gun_elevation_max: deg(10.0),
+        gun_azimuth_min: -deg(3.0),
+        gun_azimuth_max: deg(3.0),
+        gun_elevation_min: -deg(3.0),
+        gun_elevation_max: deg(3.0),
         cannon_fixed_arc: deg(4.0),
         gun_mount_attachment: [232408, -116616, -270936],
         ordnance_attachments: [
@@ -93,16 +93,17 @@ pub fn profile() -> VehicleProfile {
         sensor_range_scale: scale(0.75),
         cannon_payload: 1,
         cannon_rof_scale: scale(4.0),
+        cannon_fire_control_refresh_period: 1,
         cannon_rounds_per_shot: 1,
         // Left wing-root gun. It trains independently from the same target,
         // so close-range parallax produces distinct left/right reticles.
         secondary_cannon_mount: Some(CannonMountProfile {
             attachment: [-232408, -116616, -270936],
             trainable: true,
-            azimuth_min: -deg(30.0),
-            azimuth_max: deg(30.0),
-            elevation_min: -deg(35.0),
-            elevation_max: deg(10.0),
+            azimuth_min: -deg(3.0),
+            azimuth_max: deg(3.0),
+            elevation_min: -deg(3.0),
+            elevation_max: deg(3.0),
             fixed_tilt: 0,
             fixed_arc: deg(4.0),
             payload: 1,
@@ -111,10 +112,10 @@ pub fn profile() -> VehicleProfile {
             cadence_phase_offset: 128,
             aim: CannonMountAim::Independent,
         }),
-        default_cannon_rounds: Some(2000),
+        default_cannon_rounds: Some(2400),
         // No Hellfires for non-American airframes - rockets and Stingers only.
         disabled_weapons: weapon_toggle::HELLFIRES,
-        store_caps: caps(2000, 24, 0),
+        store_caps: caps(2400, 24, 0),
         ..VehicleProfile::COMANCHE
     }
 }
@@ -137,10 +138,10 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 400,
-    left_display: DesignRect::new(196, 308, 116, 88),
-    right_display: DesignRect::new(322, 308, 116, 88),
+    left_display: DesignRect::new(196, 352, 116, 88),
+    right_display: DesignRect::new(322, 352, 116, 88),
     rotor_instrument_fill_height: true,
-    extend_aperture_to_frame_bottom: false,
+    extend_aperture_to_frame_bottom: true,
     panel_extension: PanelExtension::RepeatBottomRow,
 };
 
@@ -168,18 +169,18 @@ fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
     // Low narrow shelf biased left of center: the shared center pedestal is
     // to the pilot's left in the right seat.
     let contour = [
-        (0, 420),
-        (40, 414),
-        (90, 404),
-        (140, 392),
-        (180, 382),
-        (220, 376),
-        (420, 376),
-        (470, 382),
-        (520, 394),
-        (570, 408),
-        (610, 416),
-        (640, 420),
+        (0, 464),
+        (40, 458),
+        (90, 448),
+        (140, 436),
+        (180, 426),
+        (220, 420),
+        (420, 420),
+        (470, 426),
+        (520, 438),
+        (570, 452),
+        (610, 460),
+        (640, 464),
         (640, 540),
         (0, 540),
     ];
@@ -220,33 +221,33 @@ fn push_pedestal(elements: &mut Vec<CockpitElement>) {
     elements.extend([
         poly(
             &[
-                (176, 288),
-                (458, 288),
-                (478, 300),
-                (470, 312),
-                (448, 302),
-                (186, 302),
-                (164, 312),
-                (156, 300),
+                (176, 332),
+                (458, 332),
+                (478, 344),
+                (470, 356),
+                (448, 346),
+                (186, 346),
+                (164, 356),
+                (156, 344),
             ],
             Rubber,
         ),
         poly(
-            &[(186, 293), (448, 293), (462, 301), (454, 305), (442, 300), (198, 300), (186, 305), (178, 301)],
+            &[(186, 337), (448, 337), (462, 345), (454, 349), (442, 344), (198, 344), (186, 349), (178, 345)],
             PanelDark,
         ),
         // Pedestal body below the displays: analog gauges and radio stack.
-        poly(&[(200, 402), (434, 402), (448, 540), (186, 540)], PanelDark),
-        line(200, 402, 186, 520, Edge),
-        line(434, 402, 448, 520, Edge),
+        poly(&[(200, 446), (434, 446), (448, 540), (186, 540)], PanelDark),
+        line(200, 446, 186, 520, Edge),
+        line(434, 446, 448, 520, Edge),
     ]);
     for index in 0..4 {
-        elements.push(gauge(228 + index * 60, 428, 15, 0.8 + index as f32 * 1.1));
+        elements.push(gauge(228 + index * 60, 472, 15, 0.8 + index as f32 * 1.1));
     }
     for row in 0..3 {
         for column in 0..4 {
             let x = 232 + column * 42;
-            let y = 456 + row * 13;
+            let y = 500 + row * 13;
             elements.extend([
                 rect(x, y, x + 30, y + 9, Black),
                 outline(x, y, x + 30, y + 9, PanelLight),
@@ -255,32 +256,45 @@ fn push_pedestal(elements: &mut Vec<CockpitElement>) {
     }
     // Small moving-map box on top of the pedestal, left of the displays.
     elements.extend([
-        rect(150, 296, 190, 356, PanelDark),
-        outline(150, 296, 190, 356, Edge),
-        rect(155, 302, 185, 336, Black),
-        outline(155, 302, 185, 336, GreenDim),
+        rect(150, 340, 190, 400, PanelDark),
+        outline(150, 340, 190, 400, Edge),
+        rect(155, 346, 185, 380, Black),
+        outline(155, 346, 185, 380, GreenDim),
     ]);
+}
+
+fn push_corner_openings(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // The bubble canopy continues into the footwells: everything outside
+    // the narrow center pedestal is glass down to the floor. Erase both
+    // lower corners through the shelf and console fills, then draw the slim
+    // sill members back along the opening edges.
+    for mirror in [false, true] {
+        let flip = |x: i32| if mirror { 640 - x } else { x };
+        // The opening runs from the outer frame edge all the way in to the
+        // pedestal stem: the triangular shelf surface flanking the stem is
+        // glass too, leaving the stem as the only opaque structure below.
+        elements.push(CockpitElement::ErasePolygon {
+            points: vec![
+                (flip(0), 452),
+                (flip(56), 446),
+                (flip(128), 443),
+                (flip(198), 444),
+                (flip(182), 540),
+                (flip(0), 540),
+            ],
+        });
+        elements.extend([
+            thick_line(flip(0), 452, flip(56), 446, 4, Rubber),
+            thick_line(flip(56), 446, flip(128), 443, 5, Rubber),
+            thick_line(flip(128), 443, flip(198), 444, 5, Rubber),
+            line(flip(60), 449, flip(130), 446, Edge),
+        ]);
+    }
 }
 
 fn push_side_details(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Left door-side console strip; the right side stays sparse and low so
-    // the pilot's forward-right quarter keeps the bubble-canopy openness.
-    elements.extend([
-        poly(&[(0, 430), (60, 414), (110, 540), (0, 540)], PanelDark),
-        rect(16, 440, 76, 500, PanelDark),
-        outline(16, 440, 76, 500, Edge),
-    ]);
-    for row in 0..4 {
-        for column in 0..2 {
-            let x = 24 + column * 26;
-            let y = 448 + row * 13;
-            elements.extend([
-                rect(x, y, x + 18, y + 8, Black),
-                outline(x, y, x + 18, y + 8, PanelLight),
-            ]);
-        }
-    }
     // Cyclic stick in front of the right-seat pilot.
     elements.extend([
         circle(470, 500, 15, Black),
@@ -301,6 +315,9 @@ pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(128);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
+    // The corner erase follows the shell so the shelf fill opens up; the
+    // pedestal and stick then paint back over the center.
+    push_corner_openings(&mut elements);
     push_pedestal(&mut elements);
     push_side_details(&mut elements);
     elements.extend([

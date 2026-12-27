@@ -290,29 +290,15 @@ pub fn build_mission(
         );
         sim.weapon_capacity.cannon = cannon_rounds;
         sim.weapons.cannon = cannon_rounds;
-        if options.enhanced_hellfires {
-            // The enhancement replaces the selected Hellfire loadout with
-            // the same count in the retail GPS-Hellfire/Sidewinder pool. It
-            // runs after every scaling and airframe-cap factor so the moved
-            // count is the player's actual construction loadout.
-            cg_core::weapons::move_hellfires_to_gps_hellfires(
-                &mut sim.weapon_capacity,
-                &mut sim.weapons,
-            );
-        }
         // Oracle init `004acd60`: initial selection is the first nonzero
         // mission-loadout availability dword in cannon→rockets→Stinger→Hellfire
         // order, even when that dword's low-byte runtime pool truncated to zero.
         // An airframe-disabled class is never a valid initial selection even
         // when the mission stocks it; the scan advances in the same fixed
         // order past it.
-        sim.selected_weapon = if options.enhanced_hellfires {
-            sim.weapon_capacity
-                .gps_hellfire_replacement_initial_selection(options.vehicle.disabled_weapons)
-        } else {
-            sim.weapon_capacity
-                .oracle_initial_selection_for_vehicle(options.vehicle.disabled_weapons)
-        };
+        sim.selected_weapon = sim
+            .weapon_capacity
+            .oracle_initial_selection_for_vehicle(options.vehicle.disabled_weapons);
         // Script waypoint coordinates are whole-cell torus values,
         // converted exactly as the oracle parser does: <<19 into
         // object-position units (position-units-spec). Trigger distance

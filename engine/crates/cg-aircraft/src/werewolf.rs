@@ -68,6 +68,7 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 5,
         cannon_rof_scale: scale(0.9),
         store_caps: caps(460, 80, 0),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -90,8 +91,8 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 350,
-    left_display: DesignRect::new(180, 316, 130, 100),
-    right_display: DesignRect::new(330, 316, 130, 100),
+    left_display: DesignRect::new(108, 322, 128, 96),
+    right_display: DesignRect::new(404, 322, 128, 96),
     rotor_instrument_fill_height: true,
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
@@ -101,17 +102,37 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     // Stealthy faceted greenhouse: strong flat-plane edges converging
     // toward the brow center, zigzag pane joints, heavy lower sill angles.
+    // Ka-50-style panoramic visor: one continuous heavy rim forming a wide
+    // rounded arch — a gently curved brow across the top flowing into
+    // near-vertical side pillars at the screen edges. No center post, no
+    // converging facets; the glass is a single open pane.
+    let mut brow: Vec<(i32, i32)> = Vec::new();
+    for step in 0..=16 {
+        let t = step as f32 / 16.0;
+        let angle = std::f32::consts::PI * (1.0 - t);
+        let x = 320 + (284.0 * angle.cos()) as i32;
+        let y = 64 - (46.0 * angle.sin()) as i32;
+        brow.push((x, y));
+    }
+    for pair in brow.windows(2) {
+        elements.push(thick_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, 7, Rubber));
+    }
     elements.extend([
-        thick_line(6, 210, 100, 70, 8, Rubber),
-        thick_line(100, 70, 210, 0, 7, Rubber),
-        thick_line(634, 210, 540, 70, 8, Rubber),
-        thick_line(540, 70, 430, 0, 7, Rubber),
-        thick_line(100, 70, 320, 96, 5, Rubber),
-        thick_line(540, 70, 320, 96, 5, Rubber),
-        thick_line(319, 0, 320, 96, 5, Rubber),
+        // Side pillars curving from the brow ends down to the lower frame.
+        thick_line(36, 64, 18, 160, 8, Rubber),
+        thick_line(18, 160, 8, 300, 8, Rubber),
+        thick_line(604, 64, 622, 160, 8, Rubber),
+        thick_line(622, 160, 632, 300, 8, Rubber),
+        // Rounded corner joints where the pillars meet the brow.
+        circle(36, 64, 5, Rubber),
+        circle(604, 64, 5, Rubber),
     ]);
-    for (x, y) in [(64, 128), (150, 36), (576, 128), (490, 36), (320, 48), (210, 82), (430, 82)] {
-        elements.push(circle(x, y, 2, Edge));
+    for step in 1..8 {
+        let t = step as f32 / 8.0;
+        let angle = std::f32::consts::PI * (1.0 - t);
+        let x = 320 + (284.0 * angle.cos()) as i32;
+        let y = 64 - (46.0 * angle.sin()) as i32;
+        elements.push(circle(x, y - 2, 2, Edge));
     }
 }
 
@@ -196,25 +217,7 @@ fn push_side_panels(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     // Angled auxiliary panels canted toward the pilot on either side of
     // the displays, plus dense edge consoles.
-    elements.extend([
-        poly(&[(92, 330), (168, 322), (168, 420), (92, 440)], PanelDark),
-        outline(92, 330, 168, 420, Edge),
-        poly(&[(548, 330), (472, 322), (472, 420), (548, 440)], PanelDark),
-        outline(472, 330, 548, 420, Edge),
-    ]);
-    for row in 0..4 {
-        for column in 0..2 {
-            let lx = 104 + column * 30;
-            let rx = 484 + column * 30;
-            let y = 340 + row * 20;
-            elements.extend([
-                rect(lx, y, lx + 20, y + 11, Black),
-                outline(lx, y, lx + 20, y + 11, GreenDim),
-                rect(rx, y, rx + 20, y + 11, Black),
-                outline(rx, y, rx + 20, y + 11, GreenDim),
-            ]);
-        }
-    }
+    // Dense edge consoles flanking the outward-offset displays.
     elements.extend([
         poly(&[(0, 390), (58, 366), (100, 540), (0, 540)], PanelDark),
         poly(&[(640, 390), (582, 366), (540, 540), (640, 540)], PanelDark),

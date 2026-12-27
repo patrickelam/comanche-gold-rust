@@ -1680,7 +1680,7 @@ async fn gameplay_enhancement_lobby_rejects_incapable_joiner() {
     assert!(reason.contains("enhanced_cannon"), "{reason}");
 
     // Rocket and cannon capability together are still insufficient for the
-    // independent GPS-Hellfire loadout replacement.
+    // independent fire-and-forget Hellfire guidance enhancement.
     let rocket_cannon_only = Bot::join_caps(
         &addr,
         1,

@@ -1210,6 +1210,217 @@ use super::*;
         }
     }
 
+    /// The five analog axis assignments ride the same table as the digital
+    /// action rows: they follow `KEYBIND_SPECS` in order, the combined
+    /// count drives the navigation ring, and each axis row resolves to its
+    /// `AXIS_ROW_SPECS` entry.
+    #[test]
+    fn keybind_table_includes_the_analog_axis_rows() {
+        assert_eq!(
+            GameApp::keybind_row_count(),
+            cg_core::config::KEYBIND_SPECS.len() + input::AXIS_ROW_SPECS.len()
+        );
+        for (position, spec) in input::AXIS_ROW_SPECS.iter().enumerate() {
+            let row = cg_core::config::KEYBIND_SPECS.len() + position;
+            let resolved = GameApp::axis_row_spec(row).expect("axis row spec");
+            assert_eq!(resolved.action, spec.action);
+            assert!(
+                GameApp::axis_row_spec(position).is_none(),
+                "digital row indexes must not resolve as axis rows"
+            );
+        }
+    }
+
+    /// Capturing an analog row writes the bare axis spelling rather than
+    /// the digitized direction tokens the digital rows take, and keyboard
+    /// input is rejected with a notice instead of cancelling the capture.
+    /// Runs under the config lock because the write persists comanche.cfg.
+    #[test]
+    fn axis_row_capture_binds_bare_axis_and_rejects_keyboard() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        let original_config = std::fs::read_to_string(&cfg).ok();
+        let mut app = test_app();
+        app.keybinds = input::stock_unified_keybinds();
+        app.gamepad_settings = input::GamepadSettings::default();
+        app.screen = MenuScreen::HostKeybinds;
+        let row = cg_core::config::KEYBIND_SPECS.len()
+            + input::AXIS_ROW_SPECS
+                .iter()
+                .position(|spec| spec.action == "collective_axis")
+                .expect("collective axis row");
+        app.keybind_capture = Some(row);
+
+        // A keyboard key is not an analog source: the capture stays armed
+        // and the binding is untouched.
+        app.advance(&key_tap(Key::KeyX));
+        assert_eq!(app.keybind_capture, Some(row));
+        assert!(app.gamepad_settings.collective_axis.is_unbound());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("ANALOG AXIS ONLY - MOVE A STICK OR THROTTLE")
+        );
+
+        // Deflecting the right stick captures the bare axis token.
+        let mut stick = InputState {
+            gamepad: cg_shell::GamepadState {
+                connected: true,
+                right_stick: [0.0, 0.9],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stick.gamepad.axis_digital = cg_shell::logical_axis_digital(&stick.gamepad);
+        app.advance(&stick);
+
+        let written = std::fs::read_to_string(&cfg).ok();
+        if let Some(original) = original_config {
+            std::fs::write(&cfg, original).expect("restore pre-test comanche.cfg");
+        } else {
+            let _ = std::fs::remove_file(&cfg);
+        }
+        assert_eq!(app.screen, MenuScreen::HostKeybinds);
+        assert!(app.keybind_capture.is_none());
+        assert_eq!(
+            app.gamepad_settings.collective_axis.binding_text(),
+            "gamepad:right_y"
+        );
+        assert!(app.notice.is_none());
+        let text = written.expect("axis assignment must persist comanche.cfg");
+        assert!(
+            text.contains("collective_axis = gamepad:right_y"),
+            "{text}"
+        );
+    }
+
+    /// Options → Controls is the unified control-tuning page: the analog
+    /// rows flip the pad tuning state through the shared `[gamepad]`
+    /// persist write, there is no enable row, and no per-device inversion
+    /// keys are pinned into the file.
+    #[test]
+    fn controls_page_adjusts_pad_rows_and_persists_without_enable() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.options_page = OptionsPage::Controls;
+
+        // Reverse Collective is the first analog row, after the three
+        // shared inversion rows.
+        app.options_selected = 3;
+        app.advance(&key_tap(Key::Enter));
+        assert!(app.gamepad_settings.invert_collective);
+        let text = std::fs::read_to_string(&cfg).expect("inversion must persist");
+        assert!(text.contains("invert_collective = true"), "{text}");
+        assert!(text.contains("deadzone_percent = 6.25"), "{text}");
+        assert!(
+            !text.contains("enabled"),
+            "no enable key may be written: {text}"
+        );
+        assert!(
+            !text.contains("invert_pitch"),
+            "per-device inversions must not be pinned: {text}"
+        );
+
+        // Deadzone steps in quarter percents: one RIGHT from the 6.25
+        // stock lands exactly on 6.5 percent.
+        app.options_selected = 4;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(
+            (app.gamepad_settings.deadzone - 0.065).abs() < 1e-6,
+            "deadzone after one step: {}",
+            app.gamepad_settings.deadzone
+        );
+        let text = std::fs::read_to_string(&cfg).expect("deadzone must persist");
+        assert!(text.contains("deadzone_percent = 6.5"), "{text}");
+
+        // LEFT from an off-grid value snaps onto the grid point below the
+        // nearest rounded position.
+        app.gamepad_settings.deadzone = 0.05078125; // 5.078125 percent, off-grid
+        app.advance(&key_tap(Key::ArrowLeft));
+        assert!(
+            (app.gamepad_settings.deadzone - 0.0475).abs() < 1e-6,
+            "left-adjust must snap onto the grid: {}",
+            app.gamepad_settings.deadzone
+        );
+
+        // Collective Rate steps one 10-bit unit per tick per adjust.
+        app.options_selected = 10;
+        let stock_rate = app.gamepad_settings.collective_rate;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.gamepad_settings.collective_rate, stock_rate + 1);
+        app.advance(&key_tap(Key::ArrowLeft));
+        assert_eq!(app.gamepad_settings.collective_rate, stock_rate);
+
+        // Re-entry re-reads the file: the written state survives reload.
+        app.enter_options(Some(MenuScreen::Main));
+        assert!(app.gamepad_settings.invert_collective);
+        assert!(
+            (app.gamepad_settings.deadzone - 0.0475).abs() < 1e-6,
+            "deadzone reload: {}",
+            app.gamepad_settings.deadzone
+        );
+
+        // ESC on the Controls page returns to the hub like every section.
+        app.options_page = OptionsPage::Controls;
+        app.advance(&key_tap(Key::Escape));
+        assert_eq!(app.options_page, OptionsPage::Hub);
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    /// The deadzone, endpoint-margin, sensitivity, and rate rows clamp at
+    /// their documented ends instead of wrapping.
+    #[test]
+    fn gamepad_options_percent_rows_clamp_at_their_ranges() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.options_page = OptionsPage::Controls;
+
+        // Deadzone ceiling is 90 percent, matching the config-load clamp.
+        app.gamepad_settings.deadzone = 0.898;
+        app.options_selected = 4;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(
+            (app.gamepad_settings.deadzone - 0.9).abs() < 1e-6,
+            "deadzone must clamp at 90 percent: {}",
+            app.gamepad_settings.deadzone
+        );
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(
+            (app.gamepad_settings.deadzone - 0.9).abs() < 1e-6,
+            "deadzone must not pass 90 percent"
+        );
+
+        // Endpoint margin clamps at 45 percent so the endpoints never meet.
+        app.gamepad_settings.collective_endpoint_margin = 0.4488;
+        app.options_selected = 9;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert!(
+            (app.gamepad_settings.collective_endpoint_margin - 0.45).abs() < 1e-6,
+            "margin must clamp at 45 percent: {}",
+            app.gamepad_settings.collective_endpoint_margin
+        );
+
+        // Collective rate clamps at the 64-unit ceiling.
+        app.gamepad_settings.collective_rate = 64;
+        app.options_selected = 10;
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.gamepad_settings.collective_rate, 64);
+        app.advance(&key_tap(Key::ArrowLeft));
+        assert_eq!(app.gamepad_settings.collective_rate, 63);
+        let _ = std::fs::remove_file(&cfg);
+    }
+
     /// The injected `OPTS` row on the retail MAIN record enters the Options
     /// screen and Back returns to that same record - the script-stack
     /// contract every other record transition follows.

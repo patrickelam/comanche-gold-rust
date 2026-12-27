@@ -119,29 +119,6 @@ impl MissionSession {
             bar0::PauseCommand::ToggleCheat(tag) => {
                 self.apply_toggle_cheat(tag);
             }
-            bar0::PauseCommand::ToggleEnhancedHellfires => {
-                // Single player owns its local sim, so the row is both the
-                // persistent next-mission preference and a live replacement
-                // of the current Hellfire count with GPS Hellfires (or back).
-                // Multiplayer keeps the server's START-locked value read-only:
-                // rewriting it locally would diverge from the authoritative epoch.
-                if self.mission_config.player_slot_count == 0 {
-                    self.enhanced_hellfires_trigger = !self.enhanced_hellfires_trigger;
-                    self.sim.enhanced_hellfires = self.enhanced_hellfires_trigger;
-                    if self.enhanced_hellfires_trigger {
-                        cg_core::weapons::move_hellfires_to_gps_hellfires(
-                            &mut self.sim.weapon_capacity,
-                            &mut self.sim.weapons,
-                        );
-                    } else {
-                        cg_core::weapons::move_gps_hellfires_to_hellfires(
-                            &mut self.sim.weapon_capacity,
-                            &mut self.sim.weapons,
-                        );
-                    }
-                    self.enhanced_hellfires_config_dirty = true;
-                }
-            }
             bar0::PauseCommand::ToggleSeeBladesFromInside => {
                 // BAR2 `|Y.4`: the oracle writes the detail bit live in the
                 // process-global menu-variable bank, and camera dispatch
@@ -402,7 +379,6 @@ impl MissionSession {
             cheat_invisible_active: self.mission_config.player_slot_count == 0
                 && self.sim.signature_suppression_countdown() != 0,
             cheat_mercenary_active: self.cheat_mercenary_active,
-            enhanced_hellfires_trigger: self.enhanced_hellfires_trigger,
         };
         // Single-player reflects the live stepped-sim tuning the menu
         // writes mutate; networked sessions show the frozen mission-load

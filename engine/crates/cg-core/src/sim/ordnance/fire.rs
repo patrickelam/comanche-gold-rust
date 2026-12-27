@@ -465,9 +465,9 @@ impl Sim {
                         // 00476d80; the clearing call at 0045abca belongs to an
                         // AI gun emplacement, not PLYR.
                         // Enhanced rockets consume the same live fire-control
-                        // offsets as stock, now bounded to ±5° on both axes;
-                        // the launch-lock tracker owns only the residual
-                        // correction in flight.
+                        // offsets as stock, bounded to ±1.5° vertically and
+                        // ±0.5° horizontally; the launch-lock tracker owns
+                        // only the residual correction in flight.
                         let (pitch_offset, yaw_offset) = (
                             player.dynamics.rocket_pitch_offset,
                             player.dynamics.rocket_yaw_offset,
@@ -518,7 +518,7 @@ impl Sim {
                         },
                         None));
                     } else {
-                        let (guided_object, missile_state) = Self::guided_spawn(
+                        let (guided_object, mut missile_state) = Self::guided_spawn(
                             player,
                             spawn_position,
                             class,
@@ -526,6 +526,13 @@ impl Sim {
                             player_id.map(|id| id.index as i64).unwrap_or(-1),
                             collision_snapshot,
                         );
+                        if self.enhanced_hellfires && class == WeaponSlot::Hellfires {
+                            // Enhanced Hellfires replace the launcher-maintained
+                            // HELL guidance law with the same own-link fire-and-forget
+                            // law used by the retail GPS/Sidewinder lane, while keeping
+                            // the round in the normal Hellfire weapon slot.
+                            missile_state.sidewinder = true;
+                        }
                         projectile_spawn = Some((
                             guided_object,
                             Some(missile_state),

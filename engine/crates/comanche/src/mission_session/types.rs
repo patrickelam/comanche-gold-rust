@@ -38,20 +38,12 @@ pub(crate) fn prompt_key_label(keybinds: &Keybinds, action: &str, fallback: &str
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Parenthesized pad binding suffix for prompt text, hidden when pad input
-/// is disabled or the action carries no gamepad tokens. The mask comes from
-/// the unified binding table: whatever gamepad elements the action lists
-/// are the inputs the hint names.
-pub(crate) fn prompt_pad_hint(
-    settings: &input::GamepadSettings,
-    keybinds: &Keybinds,
-    action: &str,
-) -> String {
-    if settings.enabled {
-        input::pad_button_hint(input::action_pad_mask(keybinds, action))
-    } else {
-        String::new()
-    }
+/// Parenthesized pad binding suffix for prompt text, empty when the action
+/// carries no gamepad tokens. The mask comes from the unified binding
+/// table: whatever gamepad elements the action lists are the inputs the
+/// hint names.
+pub(crate) fn prompt_pad_hint(keybinds: &Keybinds, action: &str) -> String {
+    input::pad_button_hint(input::action_pad_mask(keybinds, action))
 }
 
 /// Select the world position anchoring the active TD box. CPU rendering
@@ -168,6 +160,9 @@ pub(crate) struct MissionConfig {
     /// Player aircraft behavioral profile frozen at construction. Mirrors
     /// the sim's construction input for host-side prediction.
     pub(crate) vehicle: cg_core::VehicleProfile,
+    /// Theater selector for the player aircraft's byte-authored hardpoint
+    /// attachment table.
+    pub(crate) player_theater: cg_mission::Theater,
 }
 
 impl MissionConfig {
@@ -189,6 +184,7 @@ impl MissionConfig {
             weapon_capacity: sim.weapon_capacity,
             player_slot_count: sim.player_slots.len(),
             vehicle: sim.player_vehicle,
+            player_theater: sim.player_theater,
         }
     }
 }

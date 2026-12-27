@@ -13,20 +13,23 @@ use cg_mission::{
 pub(in crate::sim) const ROCKET_PITCH_LIMIT: i32 = degrees(30);
 pub(in crate::sim) const ROCKET_PITCH_BAND: i32 = degrees(1);
 pub(in crate::sim) const ROCKET_PITCH_SLEW: i32 = degree_fraction(7, 10);
-/// Enhanced-rocket (`Sim::enhanced_rockets`) launch-aim channel - a host
-/// enhancement with no oracle counterpart. Launch corrections are clamped
-/// to ±5° on both axes so aircraft alignment still matters, while the servo
-/// slew is ~1.3x the stock pitch rate so the two-axis solution settles
-/// promptly. Disabled, the vertical channel keeps the oracle ±30° bound and
-/// every oracle constant above is used unchanged.
-pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_LIMIT: i32 = degrees(5);
+/// Enhanced-rocket (`Sim::enhanced_rockets`) launch-aim channels - a host
+/// enhancement with no oracle counterpart. Vertical launch corrections are
+/// clamped to ±1.5° while horizontal corrections stay within ±0.5°, so
+/// aircraft alignment still matters. The servo slew is ~1.3x the stock pitch
+/// rate so the two-axis solution settles promptly. Disabled, the vertical
+/// channel keeps the oracle ±30° bound and every oracle constant above is
+/// used unchanged.
+pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT: i32 = degree_fraction(3, 2);
+pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_YAW_LIMIT: i32 = degree_fraction(1, 2);
 pub(in crate::sim) const ENHANCED_ROCKET_SLEW: i32 = ROCKET_PITCH_SLEW * 13 / 10;
 /// Enhanced-rocket in-flight tracking (`Sim::rocket_guidance`) - a host
 /// enhancement with no oracle counterpart. The tracker uses a bounded
 /// per-tick slew of ~1.08° on each axis (1.3x the original enhancement's
 /// ~0.83°/tick), applied every tick. Launch now consumes the small
 /// fire-control aim offsets, so tracking owns only the residual correction;
-/// thrust, gravity, drag, collision, damage, and lifetime are untouched.
+/// thrust, gravity, drag, damage, and lifetime are untouched. The denser
+/// enhanced collision cadence below is separate from this tracking law.
 pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715 * 13 / 10;
 /// Proportional band for the tracking servo - equal to the slew so the
 /// halving correction inside the band never exceeds the saturated rate.
@@ -39,6 +42,16 @@ pub(in crate::sim) const ROCKET_SOFT_LEAD_SPEED: i64 = feet(10);
 /// shots still lead, but a fast crossing target cannot pull the aim point
 /// arbitrarily far ahead while the rocket is unable to curve.
 pub(in crate::sim) const ROCKET_SOFT_LEAD_MAX_TICKS: i64 = 120;
+/// Flight-path compensation intentionally waits until the motor has built a
+/// meaningful horizontal velocity. With a near-zero horizontal denominator a
+/// hovering launcher's small vertical drift otherwise appears as a vertical
+/// flight path and produces a misleading saturated correction.
+pub(in crate::sim) const ROCKET_GUIDANCE_MIN_HORIZONTAL_SPEED: i64 = feet(1) / 4;
+/// Maximum attitude lead/lag relative to the target line of sight used to
+/// pull the rocket's velocity vector onto that line. The tracker still flies
+/// a rocket rather than a missile: compensation is bounded and only useful
+/// while thrust remains available.
+pub(in crate::sim) const ROCKET_GUIDANCE_FLIGHTPATH_LIMIT: i32 = degrees(20);
 
 /// Object-loop implementation for `Behavior::Projectile`. This is a free
 /// function rather than a `Sim` method because the ascending object loop
@@ -54,6 +67,7 @@ pub(in crate::sim) fn tick_projectile_object(
     ordnance_owners: &std::collections::HashMap<u64, u32>,
     ordnance_type_profiles: &std::collections::HashMap<u32, CollisionProfile>,
     flight: &Option<FlightServices>,
+    enhanced_rockets: bool,
     rocket_live_target: Option<(
         u32,
         i64,
@@ -71,10 +85,12 @@ pub(in crate::sim) fn tick_projectile_object(
     scan_point_ctors: &mut Vec<(u32, ScanPointCtor)>,
 ) {
     // ROCK rocket ballistics - oracle tick 004a9ab5,
-    // byte-verified in spec §9.5c. Cadence: object-collision
+    // byte-verified in spec §9.5c. Stock cadence: object-collision
     // scan, thrust, gravity and drag run only on ages with
     // (age & 3) == 0; position integration and the terrain
-    // test run every tick.
+    // test run every tick. Enhanced rockets keep the oracle thrust
+    // cadence but scan object collision every tick to prevent fast-flight
+    // endpoint tunneling.
     object.age += 1;
     let age = object.age;
     // Enhanced-rocket launch lock: soft lead pursuit of the exact object
@@ -97,15 +113,14 @@ pub(in crate::sim) fn tick_projectile_object(
             target_vy,
         )) = rocket_live_target
         {
-            // Launch aims at the raised 75%-height point; once airborne the
-            // tracker tightens to a 55%-height point, slightly above centre
-            // mass. This keeps shallow shots off the deck without carrying
-            // the high launch aim all the way into the target.
+            // Launch fire control and airborne tracking both use the
+            // target's vertical centre. Raised aim makes close shots pass
+            // high before the short-burn tracker has time to correct them.
             let target_profile = ordnance_type_profiles
                 .get(&target_index)
                 .copied()
                 .unwrap_or_else(|| CollisionProfile::fallback(target_behavior));
-            let target_centre_offset = target_profile.vertical_aim_tracking();
+            let target_centre_offset = target_profile.vertical_center();
             let base_delta_x = i64::from(position_delta32(target_x, object.x));
             let base_delta_z = i64::from(position_delta32(target_z, object.z));
             let base_horizontal_distance = octagonal_hdist(base_delta_x, base_delta_z);
@@ -123,10 +138,37 @@ pub(in crate::sim) fn tick_projectile_object(
                 object.alt,
             ));
             let horizontal_distance = octagonal_hdist(delta_x, delta_z);
-            let (desired_pitch, _) = elevation32(altitude_delta, horizontal_distance);
+            let (mut desired_pitch, _) = elevation32(altitude_delta, horizontal_distance);
+            let mut desired_yaw = desired_yaw as i32;
+            // Thrust accelerates along the attitude rather than rotating the
+            // existing velocity vector. Pure nose pursuit therefore leaves
+            // inherited launcher velocity uncorrected: a climbing launch can
+            // sail over even though the nose eventually points at the target.
+            // Once horizontal speed is meaningful, compare the velocity
+            // vector with the target line of sight and add a bounded
+            // flight-path correction to the commanded attitude. This is
+            // deliberately proportional rather than an exact intercept law.
+            let horizontal_speed = octagonal_hdist(object.vx, object.vz);
+            if horizontal_speed >= ROCKET_GUIDANCE_MIN_HORIZONTAL_SPEED {
+                let velocity_yaw = bearing32(object.vx, object.vz) as i32;
+                let yaw_path_error = velocity_yaw.wrapping_sub(desired_yaw);
+                let yaw_correction = yaw_path_error.clamp(
+                    -ROCKET_GUIDANCE_FLIGHTPATH_LIMIT,
+                    ROCKET_GUIDANCE_FLIGHTPATH_LIMIT,
+                );
+                desired_yaw = desired_yaw.wrapping_sub(yaw_correction);
+
+                let (velocity_pitch, _) = elevation32(object.vy, horizontal_speed);
+                let pitch_path_error = velocity_pitch.wrapping_sub(desired_pitch);
+                let pitch_correction = pitch_path_error.clamp(
+                    -ROCKET_GUIDANCE_FLIGHTPATH_LIMIT,
+                    ROCKET_GUIDANCE_FLIGHTPATH_LIMIT,
+                );
+                desired_pitch = desired_pitch.wrapping_sub(pitch_correction);
+            }
             object.yaw = steer_angle(
                 object.yaw as i32,
-                desired_yaw as i32,
+                desired_yaw,
                 ROCKET_GUIDANCE_BAND,
                 ROCKET_GUIDANCE_SLEW,
             ) as u32;
@@ -138,70 +180,71 @@ pub(in crate::sim) fn tick_projectile_object(
             ) as u32;
         }
     }
-    if age & 3 == 0 {
-        // Hard ttl - checked only on integration ticks in the
-        // oracle, so effective death ages are 901..=904.
-        if age > 900 {
-            object.retire_kill_self();
-        } else {
-            // Object collision scan - endpoint only, no
-            // mid-step sampling; the oracle has no proximity
-            // fuze. Narrow phase is the radius-cube prefilter
-            // ∩ upright octagonal cylinder of collision-spec
-            // §1.3: coarse radius 0xaaaa8, refined ROCK_H
-            // type geometry. The owner-link
-            // slot supplies the oracle's launcher protection.
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
-                ordnance_scan_with_type_profiles(
-                    collision_snapshot,
-                    object_index,
-                    ordnance_owner_link(ordnance_owners, object_index, object.generation),
-                    object.x,
-                    object.z,
-                    object.alt,
-                    PROJECTILE_RADIUS,
-                    ROCKET_COLLISION_SHAPE,
-                    false,
-                    Some(ordnance_type_profiles),
-                ) {
-                // Pending retire: the flags byte stays set through this
-                // object's own scan-point constructor drain - `004aa0ba`
-                // clears it at the end of the turn.
-                object.alive = false;
-                // The type-0xb AIRBOOM constructor runs inside this same
-                // body - queue it for the scan-point drain.
-                scan_point_ctors.push((object_index, ScanPointCtor::TypedEffect {
-                    kind: crate::weapons::EffectKind::AirBoom,
-                    x: object.x,
-                    z: object.z,
-                    alt: object.alt,
-                    damaging: false,
-                    owner: ordnance_owner_link(ordnance_owners, object_index, object.generation),
-                }));
-                projectile_hits.push((
-                    hit_index,
-                    hit_x,
-                    hit_z,
-                    hit_alt,
-                    object.hull,
-                    object.vx,
-                    object.vy,
-                    object.vz,
-                    crate::object::Behavior::Projectile,
-                    object.x,
-                    object.z,
-                    object.alt,
-                    ordnance_owner_link(ordnance_owners, object_index, object.generation),
-                    object_index,
-                ));
-                // The oracle hit arm jumps to `004aa0fd` - the rest of the
-                // projectile verb (motor, gravity, integration, trail
-                // emission) does not run on the impact tick.
-                return;
-            }
+    let integration_tick = age & 3 == 0;
+    // Hard ttl - checked only on integration ticks in the
+    // oracle, so effective death ages are 901..=904.
+    if integration_tick && age > 900 {
+        object.retire_kill_self();
+    } else if age <= 900 && (enhanced_rockets || integration_tick) {
+        // Object collision scan - endpoint only, with no proximity
+        // fuze. Stock retains the oracle's every-fourth-tick sampling;
+        // enhanced rockets scan every tick because a 899 ft/s rocket
+        // otherwise advances about 60ft between endpoints and can phase
+        // through a vehicle-width target. Narrow phase is the
+        // radius-cube prefilter ∩ upright octagonal cylinder of
+        // collision-spec §1.3: coarse radius 0xaaaa8, refined ROCK_H
+        // type geometry. The owner-link slot supplies the oracle's
+        // launcher protection.
+        if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            ordnance_scan_with_type_profiles(
+                collision_snapshot,
+                object_index,
+                ordnance_owner_link(ordnance_owners, object_index, object.generation),
+                object.x,
+                object.z,
+                object.alt,
+                PROJECTILE_RADIUS,
+                ROCKET_COLLISION_SHAPE,
+                false,
+                Some(ordnance_type_profiles),
+            ) {
+            // Pending retire: the flags byte stays set through this
+            // object's own scan-point constructor drain - `004aa0ba`
+            // clears it at the end of the turn.
+            object.alive = false;
+            // The type-0xb AIRBOOM constructor runs inside this same
+            // body - queue it for the scan-point drain.
+            scan_point_ctors.push((object_index, ScanPointCtor::TypedEffect {
+                kind: crate::weapons::EffectKind::AirBoom,
+                x: object.x,
+                z: object.z,
+                alt: object.alt,
+                damaging: false,
+                owner: ordnance_owner_link(ordnance_owners, object_index, object.generation),
+            }));
+            projectile_hits.push((
+                hit_index,
+                hit_x,
+                hit_z,
+                hit_alt,
+                object.hull,
+                object.vx,
+                object.vy,
+                object.vz,
+                crate::object::Behavior::Projectile,
+                object.x,
+                object.z,
+                object.alt,
+                ordnance_owner_link(ordnance_owners, object_index, object.generation),
+                object_index,
+            ));
+            // The oracle hit arm jumps to `004aa0fd` - the rest of the
+            // projectile verb (motor, gravity, integration, trail
+            // emission) does not run on the impact tick.
+            return;
         }
     }
-    if object.has_live_flags_byte() && age & 3 == 0 {
+    if object.has_live_flags_byte() && integration_tick {
         // Motor + gravity + drag. Thrust 0xc000 per
         // application while age <= 120, attitude-directed
         // through the amplitude-2^31 sine table (fmul31

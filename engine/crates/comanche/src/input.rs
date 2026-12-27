@@ -786,6 +786,52 @@ pub fn capture_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
     canonical_axis_digital_token(PadAxis::Raw(index), positive)
 }
 
+/// Scan a sampled frame for the dominant axis deflection and return its
+/// canonical bare analog token — the `[gamepad]` axis-assignment spelling
+/// without a direction suffix. Unlike the digital capture this covers the
+/// triggers, because triggers are legitimate position-style inputs for the
+/// collective lever. Noise rejection, dominant-deflection ordering, and the
+/// logical-over-raw preference match the digital capture exactly.
+pub fn capture_analog_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
+    if !state.connected {
+        return None;
+    }
+    let logical = [
+        (PadAxis::LeftX, state.left_stick[0], 0u32),
+        (PadAxis::LeftY, state.left_stick[1], 2),
+        (PadAxis::RightX, state.right_stick[0], 4),
+        (PadAxis::RightY, state.right_stick[1], 6),
+        (PadAxis::LeftTrigger, state.left_trigger, 8),
+        (PadAxis::RightTrigger, state.right_trigger, 10),
+    ];
+    let mut best: Option<(PadAxis, f32)> = None;
+    for (axis, value, shift) in logical {
+        let active = state.axis_digital & (0b11 << shift) != 0;
+        if !active {
+            continue;
+        }
+        if best.is_none_or(|(_, magnitude)| value.abs() > magnitude) {
+            best = Some((axis, value.abs()));
+        }
+    }
+    if let Some((axis, _)) = best {
+        return axis.canonical_token();
+    }
+    let mut best_raw: Option<(u8, f32)> = None;
+    for index in 0..cg_shell::RAW_AXIS_COUNT {
+        let value = state.raw_axes[index];
+        let active = state.raw_axis_digital & (0b11 << (2 * index)) != 0;
+        if !active {
+            continue;
+        }
+        if best_raw.is_none_or(|(_, magnitude)| value.abs() > magnitude) {
+            best_raw = Some((index as u8, value.abs()));
+        }
+    }
+    let (index, _) = best_raw?;
+    PadAxis::Raw(index).canonical_token()
+}
+
 /// Legacy `[gamepad] button_*` keys and the shared action they migrate
 /// into. The unified binding table keeps one line per action; these keys
 /// still parse so existing config files keep working, their tokens appended
@@ -1295,6 +1341,24 @@ impl PadAxis {
     fn is_trigger(self) -> bool {
         matches!(self, PadAxis::LeftTrigger | PadAxis::RightTrigger)
     }
+
+    /// Canonical bare analog spelling of this axis, the form the `[gamepad]`
+    /// axis-assignment keys parse: `gamepad:<element>` for standard mapped
+    /// elements, `sdl:aN` for raw device axes. Unlike the digital capture
+    /// token there is no direction suffix — analog assignments consume the
+    /// axis position itself. `PadAxis::None` has no token.
+    pub fn canonical_token(self) -> Option<String> {
+        Some(match self {
+            PadAxis::LeftX => "gamepad:left_x".to_string(),
+            PadAxis::LeftY => "gamepad:left_y".to_string(),
+            PadAxis::RightX => "gamepad:right_x".to_string(),
+            PadAxis::RightY => "gamepad:right_y".to_string(),
+            PadAxis::LeftTrigger => "gamepad:left_trigger".to_string(),
+            PadAxis::RightTrigger => "gamepad:right_trigger".to_string(),
+            PadAxis::Raw(index) => format!("sdl:a{index}"),
+            PadAxis::None => return None,
+        })
+    }
 }
 
 /// Maximum comma-separated axis alternatives in one binding value.
@@ -1365,6 +1429,35 @@ impl PadAxisBinding {
             }
         }
         Some((first, first.value(state)))
+    }
+
+    /// Canonical comma-separated config text of the ordered alternatives,
+    /// empty when unbound. Round-trips through `parse_pad_axis_binding` for
+    /// every binding these constructors produce.
+    pub fn binding_text(&self) -> String {
+        self.alternatives()
+            .iter()
+            .filter_map(|axis| axis.canonical_token())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// True when `axis` is already one of the ordered alternatives.
+    pub fn contains_axis(&self, axis: PadAxis) -> bool {
+        self.alternatives().iter().any(|existing| *existing == axis)
+    }
+
+    /// Append one axis as a trailing alternative. Duplicates and
+    /// `PadAxis::None` are ignored, and the ordered list is capped at
+    /// `MAX_AXIS_ALTERNATIVES` — extras silently drop, matching the parser.
+    pub fn push_axis(&mut self, axis: PadAxis) {
+        if axis == PadAxis::None || self.contains_axis(axis) {
+            return;
+        }
+        if (self.count as usize) < MAX_AXIS_ALTERNATIVES {
+            self.alternatives[self.count as usize] = axis;
+            self.count += 1;
+        }
     }
 }
 
@@ -1545,7 +1638,6 @@ pub fn pad_button_hint(mask: u64) -> String {
 /// saturate earlier, below 1.0 never reach full deflection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GamepadSettings {
-    pub enabled: bool,
     /// Normalized deadzone half-width, 0..1. Oracle default 0x800/0x8000.
     pub deadzone: f32,
     /// Global post-deadzone response multiplier - the fallback for the
@@ -1587,10 +1679,10 @@ impl Default for GamepadSettings {
     /// Everything bindable compiles unbound: a `[gamepad]` key absent from
     /// comanche.cfg maps nothing, so no physical button or axis ever acts
     /// through a compiled default. Only the tuning parameters (deadzone,
-    /// sensitivity, inversion) carry oracle-derived defaults.
+    /// sensitivity, inversion) carry oracle-derived defaults. There is no
+    /// enable flag: a written binding is the enablement.
     fn default() -> Self {
         GamepadSettings {
-            enabled: true,
             deadzone: 0.0625,
             sensitivity: ORACLE_JOYSTICK_RESPONSE_MULTIPLIER,
             pitch_sensitivity: ORACLE_JOYSTICK_RESPONSE_MULTIPLIER,
@@ -1622,7 +1714,6 @@ impl GamepadSettings {
     pub fn from_config(config: Option<&cg_core::Config>) -> Self {
         let mut settings = Self::default();
         if let Some(c) = config {
-            settings.enabled = c.bool_or("gamepad", "enabled", settings.enabled);
             // Percent values parse as floats so exact ratios like the oracle
             // deadzone 6.25% round-trip losslessly; integer forms keep working.
             let percent = |key: &str, fallback: f32| -> f32 {
@@ -1676,6 +1767,49 @@ impl GamepadSettings {
     }
 }
 
+/// One analog axis assignment editable in the key-bindings table. `action`
+/// is the `[gamepad]` config key and the row label, so the table row reads
+/// exactly like the file line it writes. The accessors map the row onto its
+/// `GamepadSettings` field without duplicating the table's knowledge at the
+/// call sites.
+#[derive(Debug, Clone, Copy)]
+pub struct AxisRowSpec {
+    pub action: &'static str,
+    pub get: fn(&GamepadSettings) -> PadAxisBinding,
+    pub set: fn(&mut GamepadSettings, PadAxisBinding),
+}
+
+/// Every analog axis assignment row, in table order. These are positional
+/// axis bindings rather than digital actions, so they live outside
+/// `KEYBIND_SPECS`; the keybind editor appends them after the digital rows.
+pub const AXIS_ROW_SPECS: &[AxisRowSpec] = &[
+    AxisRowSpec {
+        action: "cyclic_pitch_axis",
+        get: |settings| settings.pitch_axis,
+        set: |settings, binding| settings.pitch_axis = binding,
+    },
+    AxisRowSpec {
+        action: "cyclic_roll_axis",
+        get: |settings| settings.roll_axis,
+        set: |settings, binding| settings.roll_axis = binding,
+    },
+    AxisRowSpec {
+        action: "pedals_axis",
+        get: |settings| settings.yaw_axis,
+        set: |settings, binding| settings.yaw_axis = binding,
+    },
+    AxisRowSpec {
+        action: "collective_axis",
+        get: |settings| settings.collective_axis,
+        set: |settings, binding| settings.collective_axis = binding,
+    },
+    AxisRowSpec {
+        action: "menu_axis",
+        get: |settings| settings.menu_axis,
+        set: |settings, binding| settings.menu_axis = binding,
+    },
+];
+
 /// Position-style collective lever sample in oracle 10-bit units, or `None`
 /// when no collective axis is configured (or the pad is inactive). Stick
 /// axes map −1..1 onto 0..0x3ff with centre at the half-lever position;
@@ -1686,7 +1820,7 @@ pub fn gamepad_collective_lever(
     state: &cg_shell::GamepadState,
     settings: &GamepadSettings,
 ) -> Option<i32> {
-    if !settings.enabled || !state.connected || settings.collective_axis.is_unbound() {
+    if !state.connected || settings.collective_axis.is_unbound() {
         return None;
     }
     let (axis, raw) = settings.collective_axis.resolve(state, settings.deadzone)?;
@@ -1746,7 +1880,7 @@ pub struct GamepadAxes {
 }
 
 pub fn gamepad_axes(state: &cg_shell::GamepadState, settings: &GamepadSettings) -> GamepadAxes {
-    if !settings.enabled || !state.connected {
+    if !state.connected {
         return GamepadAxes::default();
     }
     let scale = |binding: PadAxisBinding, sensitivity: f32| {
@@ -1853,7 +1987,7 @@ pub fn menu_pad_edges(
     nav: &mut MenuPadNav,
 ) -> MenuPadEdges {
     let mut edges = MenuPadEdges::default();
-    if !settings.enabled || !state.connected {
+    if !state.connected {
         *nav = MenuPadNav::default();
         return edges;
     }
@@ -1972,7 +2106,7 @@ pub fn mission_menu_gamepad_input(
     menu_open: bool,
 ) -> (Option<InputState>, MenuPadEdges) {
     let mut edges = MenuPadEdges::default();
-    if !settings.enabled || !input.gamepad.connected {
+    if !input.gamepad.connected {
         *nav = MenuPadNav::default();
         return (None, edges);
     }
@@ -2015,7 +2149,7 @@ pub fn mission_menu_gamepad_input(
 /// the oracle dispatches one pan callback per tick, never a diagonal sum.
 /// Stick-up is menu-up, matching `menu_pad_edges`.
 pub fn menu_stick_pan_dir(state: &cg_shell::GamepadState, settings: &GamepadSettings) -> (i8, i8) {
-    if !settings.enabled || !state.connected {
+    if !state.connected {
         return (0, 0);
     }
     let (x_axis, y_axis) = match settings.menu_axis.resolve(state, MENU_AXIS_THRESHOLD) {
@@ -3070,6 +3204,79 @@ mod tests {
     }
 
     #[test]
+    fn analog_axis_tokens_roundtrip_through_parse_pad_axis() {
+        for axis in [
+            PadAxis::LeftX,
+            PadAxis::LeftY,
+            PadAxis::RightX,
+            PadAxis::RightY,
+            PadAxis::LeftTrigger,
+            PadAxis::RightTrigger,
+            PadAxis::Raw(0),
+            PadAxis::Raw(31),
+        ] {
+            let token = axis.canonical_token().unwrap();
+            assert_eq!(parse_pad_axis(&token), Some(axis), "{token}");
+        }
+        assert_eq!(PadAxis::None.canonical_token(), None);
+    }
+
+    #[test]
+    fn pad_axis_binding_text_roundtrips_and_caps() {
+        let mut binding = PadAxisBinding::unbound();
+        assert_eq!(binding.binding_text(), "");
+        binding.push_axis(PadAxis::RightY);
+        binding.push_axis(PadAxis::Raw(3));
+        assert_eq!(binding.binding_text(), "gamepad:right_y,sdl:a3");
+        assert_eq!(parse_pad_axis_binding(&binding.binding_text()), binding);
+        // Duplicates and None never join the list.
+        binding.push_axis(PadAxis::RightY);
+        binding.push_axis(PadAxis::None);
+        assert_eq!(binding.binding_text(), "gamepad:right_y,sdl:a3");
+    }
+
+    #[test]
+    fn capture_analog_axis_token_bare_spelling_and_trigger_coverage() {
+        // Sticks capture without a direction suffix.
+        let mut stick = cg_shell::GamepadState {
+            connected: true,
+            left_stick: [0.0, -0.9],
+            ..Default::default()
+        };
+        stick.axis_digital = cg_shell::logical_axis_digital(&stick);
+        assert_eq!(
+            capture_analog_axis_token(&stick),
+            Some("gamepad:left_y".to_string())
+        );
+        // Triggers are legitimate analog inputs for the collective lever.
+        let mut trigger = cg_shell::GamepadState {
+            connected: true,
+            right_trigger: 0.8,
+            ..Default::default()
+        };
+        trigger.axis_digital = cg_shell::logical_axis_digital(&trigger);
+        assert_eq!(
+            capture_analog_axis_token(&trigger),
+            Some("gamepad:right_trigger".to_string())
+        );
+        // Raw-only devices fall to the bare sdl spelling; sub-threshold
+        // wobble never captures.
+        let quiet = cg_shell::GamepadState {
+            connected: true,
+            left_stick: [0.2, 0.0],
+            ..Default::default()
+        };
+        assert_eq!(capture_analog_axis_token(&quiet), None);
+        let mut raw = cg_shell::GamepadState {
+            connected: true,
+            ..Default::default()
+        };
+        raw.raw_axes[3] = -0.8;
+        raw.raw_axis_digital = cg_shell::raw_axis_digital_levels(&raw.raw_axes);
+        assert_eq!(capture_analog_axis_token(&raw), Some("sdl:a3".to_string()));
+    }
+
+    #[test]
     fn structural_audit_main_has_no_physical_game_key_dispatch() {
         // Input dispatch must be action-table driven. These physical-key
         // patterns were the former hard-coded weapon/collective/camera paths
@@ -3217,24 +3424,15 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_axes_zero_when_disabled_or_disconnected() {
+    fn gamepad_axes_zero_when_disconnected() {
         use cg_shell::GamepadState;
         let state = GamepadState {
-            connected: true,
+            connected: false,
             left_stick: [1.0, 1.0],
             ..Default::default()
         };
-        let disabled = GamepadSettings {
-            enabled: false,
-            ..GamepadSettings::default()
-        };
-        assert_eq!(gamepad_axes(&state, &disabled), GamepadAxes::default());
-        let disconnected = GamepadState {
-            connected: false,
-            ..state
-        };
         assert_eq!(
-            gamepad_axes(&disconnected, &GamepadSettings::default()),
+            gamepad_axes(&state, &GamepadSettings::default()),
             GamepadAxes::default()
         );
     }
@@ -3242,10 +3440,9 @@ mod tests {
     #[test]
     fn gamepad_settings_load_from_config() {
         let config = cg_core::Config::parse(
-            "[gamepad]\nenabled = false\ndeadzone_percent = 10\nsensitivity_percent = 150\ncollective_endpoint_margin_percent = 7\ncollective_rate = 5\n",
+            "[gamepad]\ndeadzone_percent = 10\nsensitivity_percent = 150\ncollective_endpoint_margin_percent = 7\ncollective_rate = 5\n",
         );
         let settings = GamepadSettings::from_config(Some(&config));
-        assert!(!settings.enabled);
         assert!((settings.deadzone - 0.10).abs() < f32::EPSILON);
         assert!((settings.sensitivity - 1.5).abs() < f32::EPSILON);
         // Per-axis sensitivities fall back to the global sensitivity.
@@ -3695,14 +3892,6 @@ mod tests {
         // Sub-threshold travel and inactive pads produce no edges.
         let mut nav = MenuPadNav::default();
         assert!(!menu_pad_edges(&state(0, 0, 0.4), &keybinds, &settings, &mut nav).up);
-        let disabled = GamepadSettings {
-            enabled: false,
-            ..GamepadSettings::default()
-        };
-        assert!(
-            !menu_pad_edges(&state(gpb::DPAD_UP, gpb::DPAD_UP, 0.9), &keybinds, &disabled, &mut nav)
-                .up
-        );
         let disconnected = cg_shell::GamepadState {
             connected: false,
             ..state(gpb::DPAD_UP, gpb::DPAD_UP, 0.9)
@@ -3836,13 +4025,8 @@ mod tests {
         // Diagonal deflection resolves to the dominant axis only.
         assert_eq!(menu_stick_pan_dir(&state(0.9, 0.6), &settings), (1, 0));
         assert_eq!(menu_stick_pan_dir(&state(0.6, -0.9), &settings), (0, -1));
-        // Sub-threshold travel and inactive pads produce no direction.
+        // Sub-threshold travel and disconnected pads produce no direction.
         assert_eq!(menu_stick_pan_dir(&state(0.4, 0.4), &settings), (0, 0));
-        let disabled = GamepadSettings {
-            enabled: false,
-            ..GamepadSettings::default()
-        };
-        assert_eq!(menu_stick_pan_dir(&state(0.9, 0.9), &disabled), (0, 0));
         let disconnected = cg_shell::GamepadState {
             connected: false,
             ..state(0.9, 0.9)
@@ -3900,16 +4084,14 @@ mod tests {
         // Every documented key is present so users can see and edit it.
         // Button bindings are not `[gamepad]` keys at all in the unified
         // table - they are `gamepad:`/`sdl:bN` tokens on the action lines.
+        // invert_pitch/roll/yaw are documented but commented out in the
+        // example so the pad keeps following the shared [axes] flags.
         for key in [
-            "enabled",
             "deadzone_percent",
             "sensitivity_percent",
             "pitch_sensitivity_percent",
             "roll_sensitivity_percent",
             "yaw_sensitivity_percent",
-            "invert_pitch",
-            "invert_roll",
-            "invert_yaw",
             "cyclic_pitch_axis",
             "cyclic_roll_axis",
             "pedals_axis",

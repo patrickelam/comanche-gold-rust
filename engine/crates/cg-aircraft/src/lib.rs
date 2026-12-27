@@ -172,7 +172,13 @@ mod tests {
     #[test]
     fn comanche_is_row_zero_and_resolves() {
         assert_eq!(ROSTER[0].id, COMANCHE_ID);
-        assert_eq!((ROSTER[0].profile)(), VehicleProfile::COMANCHE);
+        assert_eq!(
+            (ROSTER[0].profile)(),
+            VehicleProfile {
+                cannon_fire_control_refresh_period: 4,
+                ..VehicleProfile::COMANCHE
+            }
+        );
     }
 
     #[test]
@@ -202,6 +208,11 @@ mod tests {
             let profile = (spec.profile)();
             assert!(!profile.model_asset.is_empty(), "{} carries a model asset", spec.id);
             assert!(profile.hardpoint_count >= 1, "{} hardpoint count", spec.id);
+            assert!(
+                profile.cannon_fire_control_refresh_period <= 4,
+                "{} cannon fire control refreshes at least every four ticks",
+                spec.id
+            );
             assert!(
                 profile.gun_mount_attachment.iter().any(|&component| component != 0),
                 "{} gun mount is a non-origin triple",
@@ -267,8 +278,9 @@ mod tests {
 
         let gazelle = resolve_profile("gazelle").unwrap();
         assert!(gazelle.trainable_cannon);
-        assert_eq!(gazelle.default_cannon_rounds, Some(2000));
-        assert_eq!(gazelle.store_caps.unwrap().cannon, 2000);
+        assert_eq!(gazelle.default_cannon_rounds, Some(2400));
+        assert_eq!(gazelle.store_caps.unwrap().cannon, 2400);
+        assert_eq!(gazelle.cannon_fire_control_refresh_period, 1);
         let gazelle_left = gazelle.secondary_cannon_mount.unwrap();
         assert_eq!(gazelle_left.aim, cg_core::vehicle::CannonMountAim::Independent);
         assert_eq!(gazelle_left.cadence_phase_offset, 128);

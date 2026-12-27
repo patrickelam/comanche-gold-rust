@@ -323,9 +323,10 @@ pub(crate) fn presentation_events_from_wire(events: &[WorldEvent]) -> Presentati
 /// the local ownship predictor. `local_lane` is the sorted sim lane index
 /// used by the session topology. Mission-static data that the world
 /// projection intentionally does not repeat (route positions, capture
-/// radius, local flight-assist configuration) comes from the verified
-/// mission bundle/host setup and is presentation configuration, not guessed
-/// gameplay state.
+/// radius, local flight-assist configuration, enhancement selection, and
+/// the aircraft/theater hardpoint geometry) comes from the verified mission
+/// bundle/host setup and is presentation configuration, not guessed gameplay
+/// state.
 pub(crate) fn mission_view_from_replica(
     replica: &Replica,
     predictor: &OwnshipPredictor,
@@ -333,6 +334,9 @@ pub(crate) fn mission_view_from_replica(
     player_waypoints: Vec<(i64, i64)>,
     waypoint_capture_radius: i64,
     hover_hold_assist: bool,
+    enhanced_rockets: bool,
+    vehicle: cg_core::VehicleProfile,
+    player_theater: cg_mission::Theater,
     events: PresentationEvents,
 ) -> MissionView {
     let ownship_index = replica
@@ -364,6 +368,7 @@ pub(crate) fn mission_view_from_replica(
         } else {
             None
         };
+        let has_ownship_override = ownship_override.is_some();
         let Some(mut entry) = view_object_from_wire(&state, ownship_override) else {
             continue;
         };
@@ -372,15 +377,19 @@ pub(crate) fn mission_view_from_replica(
         // needed by prediction. Remote player presentation needs the same
         // articulation state: without this merge the network object conversion
         // resets gear/rotor/lift channels to defaults and the COMA plot shows
-        // an inert airframe. The lane object reference is part of entity
-        // identity, so generation must match as well as slot index.
+        // an inert airframe. Predicted ownship already carries newer chased
+        // servo state; the lane remains the fallback before prediction has
+        // rebased. The lane object reference is part of entity identity, so
+        // generation must match as well as slot index.
         let player_lane = replica.lanes.values().find(|lane| {
             lane.object
                 .to_object_id()
                 .is_some_and(|id| id.index as u16 == state.index && id.generation == state.generation)
         });
-        if let (false, Some(lane)) = (is_ownship, player_lane) {
-            entry.object.dynamics = lane.dynamics.into();
+        if let Some(lane) = player_lane {
+            if !is_ownship || !has_ownship_override {
+                entry.object.dynamics = lane.dynamics.into();
+            }
         }
         if entry.aircraft_ai.is_none() && player_lane.is_some() {
             // COMA's object plot consumes the stores articulation rail from
@@ -456,6 +465,32 @@ pub(crate) fn mission_view_from_replica(
     let local = replica.lane(local_lane);
     let local_slot = local.map(slot_state_from_wire);
     let player = local.and_then(|lane| lane.object.to_object_id());
+    let enhanced_rocket_solution_point = if enhanced_rockets
+        && local_slot
+            .as_ref()
+            .is_some_and(|lane| lane.selected_weapon == WeaponSlot::Rockets)
+    {
+        local.and_then(|lane| {
+            let player_id = player?;
+            let target_id = lane.current_target.to_object_id()?;
+            let player_entry = objects.iter().find(|entry| {
+                entry.index == player_id.index && entry.generation == player_id.generation
+            })?;
+            let target_entry = objects.iter().find(|entry| {
+                entry.index == target_id.index && entry.generation == target_id.generation
+            })?;
+            cg_core::sim::enhanced_rocket_solution_point_from_state(
+                &vehicle,
+                player_theater,
+                u32::from(lane.hardpoint_counter),
+                &player_entry.object,
+                &target_entry.object,
+                target_entry.collision,
+            )
+        })
+    } else {
+        None
+    };
     let mission = replica.mission;
     MissionView {
         tick: replica.newest_server_tick() as i64,
@@ -481,6 +516,7 @@ pub(crate) fn mission_view_from_replica(
             .unwrap_or(WeaponSlot::Cannon),
         current_target: local_slot.as_ref().and_then(|lane| lane.current_target),
         previous_target: local_slot.as_ref().and_then(|lane| lane.previous_target),
+        enhanced_rocket_solution_point,
         tm_memory_mode: local_slot.as_ref().is_some_and(|lane| lane.tm_memory_mode),
         tm_priority_mode: local_slot.as_ref().is_some_and(|lane| lane.tm_priority_mode),
         target_memory: local_slot
@@ -672,6 +708,98 @@ mod tests {
     }
 
     #[test]
+    fn world_view_projects_enhanced_rocket_solution_from_replica_lanes() {
+        let units_per_foot = 87_381i32;
+        let mut ownship = wire_object(cg_core::object::Behavior::Helicopter);
+        ownship.server_tick = 12;
+        ownship.index = 10;
+        ownship.generation = 1;
+        ownship.alt = 100 * units_per_foot;
+        let mut target = wire_object(cg_core::object::Behavior::Vehicle);
+        target.server_tick = 12;
+        target.index = 20;
+        target.generation = 3;
+        target.flags = cg_core::object_flags::GOOD_TEAM_BAD_TARGET;
+        target.z = -800 * units_per_foot;
+        target.collision_extents = [20 * units_per_foot, 20 * units_per_foot, 0, 10 * units_per_foot];
+
+        let mut local_lane = lane_with_landing_cue();
+        local_lane.object = ObjectRef::new(10, 1);
+        local_lane.selected_weapon = 1;
+        local_lane.current_target = ObjectRef::new(20, 3);
+        local_lane.hardpoint_counter = 1;
+        local_lane.dynamics.rocket_pitch_offset = 0x0100_0000;
+        local_lane.dynamics.rocket_yaw_offset = -0x0020_0000;
+        let baseline = WorldBaseline {
+            codec_version: CODEC_VERSION,
+            epoch: 9,
+            baseline_id: 1,
+            server_tick: 12,
+            wind: Wind::default(),
+            objects: vec![ownship, target],
+            lanes: vec![local_lane],
+            objective_lanes: [0; 64],
+            mission: cg_netproto::MissionTrailer::default(),
+        };
+        let mut replica = Replica::new(9);
+        assert_eq!(replica.apply_baseline(baseline), ReplicaApplyOutcome::Applied);
+        let predictor = OwnshipPredictor::new();
+        let view = mission_view_from_replica(
+            &replica,
+            &predictor,
+            1,
+            Vec::new(),
+            0,
+            false,
+            true,
+            cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
+            PresentationEvents::default(),
+        );
+        let player_entry = view
+            .objects
+            .iter()
+            .find(|entry| entry.index == 10)
+            .expect("ownship object projected");
+        assert_eq!(
+            player_entry.object.dynamics.rocket_pitch_offset, 0x0100_0000,
+            "lane dynamics must supply the servo state before prediction rebases"
+        );
+        let target_entry = view
+            .objects
+            .iter()
+            .find(|entry| entry.index == 20)
+            .expect("target object projected");
+        let expected = cg_core::sim::enhanced_rocket_solution_point_from_state(
+            &cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
+            1,
+            &player_entry.object,
+            &target_entry.object,
+            target_entry.collision,
+        );
+        assert_eq!(view.enhanced_rocket_solution_point, expected);
+        assert!(
+            expected.is_some(),
+            "the replica lane/object projection must contain every input needed by the cue"
+        );
+
+        let stock_view = mission_view_from_replica(
+            &replica,
+            &predictor,
+            1,
+            Vec::new(),
+            0,
+            false,
+            false,
+            cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
+            PresentationEvents::default(),
+        );
+        assert_eq!(stock_view.enhanced_rocket_solution_point, None);
+    }
+
+    #[test]
     fn world_view_projects_authoritative_landing_cue() {
         let mut replica = Replica::new(9);
         let local_lane = lane_with_landing_cue();
@@ -698,6 +826,9 @@ mod tests {
             Vec::new(),
             0,
             false,
+            false,
+            cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
             PresentationEvents::default(),
         );
         assert_eq!(
@@ -721,6 +852,9 @@ mod tests {
             Vec::new(),
             0,
             false,
+            false,
+            cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
             PresentationEvents::default(),
         );
         assert_eq!(advanced_view.tick, 12, "the authoritative sample remains burst-quantized");

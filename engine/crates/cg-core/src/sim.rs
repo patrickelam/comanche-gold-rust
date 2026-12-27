@@ -47,9 +47,9 @@ use ground::{
     WHEELED_AVOID_STEER_CONTROL, WHEELED_SLOPE_STEER_CONTROL, WHEELED_STEER_CONTROL,
 };
 pub use ordnance::{
-    chase_player_weapon_servos, OrdnanceCollisionShape, BULLET_COLLISION_SHAPE,
-    HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS, PROJECTILE_RADIUS, ROCKET_COLLISION_SHAPE,
-    STINGER_COLLISION_SHAPE,
+    chase_player_weapon_servos, enhanced_rocket_solution_point_from_state,
+    OrdnanceCollisionShape, BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS,
+    PROJECTILE_RADIUS, ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
 };
 use ordnance::{chase_gun_servo, ObjectPhaseEvents, BULLET_IMPULSE, BULLET_PAYLOAD};
 #[cfg(test)]
@@ -173,23 +173,6 @@ impl CollisionProfile {
     /// oracle's aim/camera target reference, not half the upper extent.
     pub fn vertical_center(self) -> i64 {
         (self.upper_extent + self.lower_extent) >> 1
-    }
-
-    /// Raised aim point for the host gameplay enhancements: 75% of the way
-    /// from `lower_extent` to `upper_extent` - a quarter-height above the
-    /// oracle centre. Applied only to the player fire-control channels the
-    /// `enhanced_cannon`/`enhanced_rockets` options consume; the advanced
-    /// cannon resolves its own terrain-clearing aim height and does not
-    /// use this fixed offset.
-    pub fn vertical_aim_upper(self) -> i64 {
-        self.lower_extent + (self.upper_extent - self.lower_extent) * 3 / 4
-    }
-
-    /// In-flight tracking aim point for enhanced rockets: 55% of the way
-    /// from `lower_extent` to `upper_extent`. Launch keeps the higher 75%
-    /// clearance cue, while tracking settles nearer centre mass.
-    pub fn vertical_aim_tracking(self) -> i64 {
-        self.lower_extent + (self.upper_extent - self.lower_extent) * 55 / 100
     }
 
     /// Compatibility profile for test objects and dynamic spawns that do not
@@ -912,15 +895,16 @@ pub struct Sim {
     /// Host gameplay enhancement installed once at mission setup
     /// (`[enhancements] enhanced_rockets` in the host config file, or the
     /// lobby START modifiers in multiplayer). When true the player rocket
-    /// fire-control solution raises its launch aim point to the target's
-    /// 75% height, gains bounded ±5° pitch/yaw launch-offset channels,
-    /// refreshes that solution every four ticks, slews both rocket aim
-    /// servos faster, and launches on the fire-control offsets. Player-fired
-    /// rockets then track the exact object locked at launch against a 55%
-    /// height point with a cheap constant-velocity lead; when false every
-    /// rocket code path is bit-identical to stock. Not part of the sim
-    /// digest - it is setup configuration every peer resolves identically
-    /// before tick 0.
+    /// fire-control solution gains bounded launch-offset channels - ±1.5°
+    /// pitch and ±0.5° yaw - refreshes every four ticks, slews both rocket
+    /// aim servos faster, and launches on the fire-control offsets. Player-fired
+    /// rockets then track the exact object locked at launch toward the
+    /// target's vertical centre with a cheap constant-velocity lead, and all
+    /// rockets scan object collision every tick rather than only on
+    /// the oracle four-tick integration cadence; when false every rocket code
+    /// path is bit-identical to stock. Not part of
+    /// the sim digest - it is setup configuration every peer resolves
+    /// identically before tick 0.
     pub enhanced_rockets: bool,
     /// Host gameplay enhancement installed once at mission setup
     /// (`[enhancements] enhanced_cannon` in the host config file, or the
@@ -935,12 +919,12 @@ pub struct Sim {
     pub enhanced_cannon: bool,
     /// Host gameplay enhancement installed once at mission setup
     /// (`[enhancements] enhanced_hellfires` in the host config file, or the
-    /// lobby START modifiers in multiplayer). When true construction and
-    /// per-player loadout installation replace the selected Hellfire count
-    /// with the same count in the retail GPS-Hellfire/Sidewinder pool. No
-    /// fixed ten-round cheat grant is created. Not part of the sim digest -
-    /// it is setup configuration every peer resolves identically before
-    /// tick 0.
+    /// lobby START modifiers in multiplayer). When true player launches from
+    /// the normal Hellfire slot use the retail GPS/Sidewinder fire-and-forget
+    /// guidance law while preserving the Hellfire lane, ordering, capacity,
+    /// and HUD label. No fixed ten-round cheat grant is created. Not part of
+    /// the sim digest - it is setup configuration every peer resolves
+    /// identically before tick 0.
     pub enhanced_hellfires: bool,
     /// Optional per-group gameplay tuning (health / targeting distance /
     /// finite ammo / weapon-category toggles) installed once before tick 0
@@ -3164,6 +3148,7 @@ impl Sim {
                 // scoped to this object behavior so constructor completion can
                 // run immediately afterward at the same ascending-scan index.
                 let flight = &self.flight;
+                let enhanced_rockets = self.enhanced_rockets;
                 let missile_states = &mut self.missile_states;
                 let launcher_missile_links = &mut self.launcher_missile_links;
                 let retired_missile_states = &mut self.retired_missile_states;
@@ -3215,6 +3200,7 @@ impl Sim {
                         ordnance_owners,
                         ordnance_type_profiles,
                         flight,
+                        enhanced_rockets,
                         rocket_live_target,
                         &mut events.projectile_hits,
                         &mut events.ground_impacts,

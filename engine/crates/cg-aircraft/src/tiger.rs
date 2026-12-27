@@ -15,7 +15,7 @@
 //! yellow edging, typical of the Tiger's NVG-compatible lighting.
 
 use crate::cockpit::{
-    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
+    circle, gauge, line, outline, poly, rect, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
 use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
@@ -63,6 +63,7 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 4,
         cannon_sound: "GUN.WAV",
         store_caps: caps(450, 44, 8),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -94,17 +95,49 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Faceted angular windshield frames converging toward the brow, with a
-    // short center post - geometric like the airframe itself.
+    // Wide open curved windscreen like the reference (tiger2): slim curved
+    // side pillars sweeping down-inward, no center post and no brow
+    // crossbar - the greenhouse opens over the panel exactly like the
+    // Cobra-family curved canopy does.
     elements.extend([
-        thick_line(30, 200, 110, 60, 7, Rubber),
-        thick_line(110, 60, 200, 0, 6, Rubber),
-        thick_line(610, 200, 530, 60, 7, Rubber),
-        thick_line(530, 60, 440, 0, 6, Rubber),
-        thick_line(318, 0, 319, 130, 4, Rubber),
-        thick_line(180, 130, 460, 130, 4, Rubber),
+        poly(
+            &[
+                (56, 0),
+                (96, 0),
+                (128, 58),
+                (152, 118),
+                (178, 184),
+                (206, 250),
+                (226, 310),
+                (200, 310),
+                (178, 246),
+                (150, 180),
+                (124, 116),
+                (102, 56),
+                (78, 0),
+            ],
+            PanelDark,
+        ),
+        poly(
+            &[
+                (584, 0),
+                (544, 0),
+                (512, 58),
+                (488, 118),
+                (462, 184),
+                (434, 250),
+                (414, 310),
+                (440, 310),
+                (462, 246),
+                (490, 180),
+                (516, 116),
+                (538, 56),
+                (562, 0),
+            ],
+            PanelDark,
+        ),
     ]);
-    for (x, y) in [(86, 112), (152, 30), (554, 112), (488, 30), (319, 66)] {
+    for (x, y) in [(84, 28), (112, 88), (140, 148), (168, 210), (556, 28), (528, 88), (500, 148), (472, 210)] {
         elements.push(circle(x, y, 2, Edge));
     }
 }

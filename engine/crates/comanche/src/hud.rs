@@ -453,6 +453,9 @@ pub struct HudInput<'a> {
     pub next_next_waypoint: Option<WaypointSymbol>,
     /// Current circular-scan target, if one is locked.
     pub target: Option<TargetSymbol>,
+    /// Target-depth enhanced rocket solution point in `(x,z,alt)` world
+    /// ordering. `None` preserves the oracle fixed-distance direction cue.
+    pub enhanced_rocket_solution_point: Option<(i64, i64, i64)>,
     /// Active waypoint display name drawn by the small text gauge's trailing
     /// call; None when the route is empty or the cursor is out of range.
     pub waypoint_name: Option<&'a str>,

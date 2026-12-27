@@ -63,10 +63,10 @@ fn multiplayer_slot_loadout_is_lane_local_scaled_and_snapshotted() {
 }
 
 /// With Enhanced Hellfires START-enabled, a pilot's custom finite Hellfire
-/// count becomes that same count in the GPS-Hellfire/Sidewinder lane rather
-/// than the fixed ten-round cheat grant.
+/// count remains in the normal Hellfire lane; the enhancement changes launch
+/// guidance rather than loadout order or rearm ownership.
 #[test]
-fn multiplayer_enhanced_hellfires_follow_custom_loadout_count() {
+fn multiplayer_enhanced_hellfires_keep_custom_loadout_count() {
     let (mut sim, _) = two_player_sim(1);
     sim.enhanced_hellfires = true;
     let stores = cg_mission::LoadoutStores {
@@ -79,14 +79,14 @@ fn multiplayer_enhanced_hellfires_follow_custom_loadout_count() {
     assert!(sim.set_player_slot_loadout(1, stores, 2.0));
 
     let lane = &sim.player_slots[1];
-    assert_eq!(lane.weapon_capacity.hellfires, 0);
-    assert_eq!(lane.weapons.hellfires, 0);
-    assert_eq!(lane.weapon_capacity.sidewinders, 6);
-    assert_eq!(lane.weapons.sidewinders, 6);
-    assert_eq!(lane.selected_weapon, crate::WeaponSlot::Sidewinders, "a Hellfire-only loadout starts on its GPS replacement");
-    assert_eq!(sim.weapons.sidewinders, 6, "the local lane installs into the workspace");
-    assert_eq!(sim.player_slot_spawn_lanes[1].weapons.sidewinders, 6, "respawn restores the GPS replacement");
-    assert_eq!(sim.player_slot_spawn_lanes[1].selected_weapon, crate::WeaponSlot::Sidewinders);
+    assert_eq!(lane.weapon_capacity.hellfires, 6);
+    assert_eq!(lane.weapons.hellfires, 6);
+    assert_eq!(lane.weapon_capacity.sidewinders, 0);
+    assert_eq!(lane.weapons.sidewinders, 0);
+    assert_eq!(lane.selected_weapon, crate::WeaponSlot::Hellfires, "a Hellfire-only loadout starts on the Hellfire slot");
+    assert_eq!(sim.weapons.hellfires, 6, "the local lane installs into the workspace");
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapons.hellfires, 6, "respawn restores the Hellfire loadout");
+    assert_eq!(sim.player_slot_spawn_lanes[1].selected_weapon, crate::WeaponSlot::Hellfires);
 }
 
 /// Airframe-authored cannon defaults replace only their own lane and become
@@ -667,4 +667,24 @@ fn multiplayer_long_death_then_respawn_object_state() {
     assert!(restored.alive);
     assert!(restored.hull > 0);
     assert_ne!(restored.flags & object_flags::FLAGS_BYTE, 0, "scanner flags byte restored");
+}
+
+/// Overtorque stress is lane-local: slot 0 holding maximum collective must
+/// not raise slot 1's stress lane. The cockpit torque warning derives from
+/// this lane in multiplayer, so cross-lane stress bleed would voice one
+/// pilot's warning in every cockpit.
+#[test]
+fn multiplayer_overtorque_stress_is_lane_local() {
+    let (mut sim, [slot0_id, slot1_id]) = two_player_sim(0);
+    let neutral: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];
+    let rotor_on: [u8; 8] = [0, 0, 0, 0, 0, 0, 0x02, 0x80];
+    let climb: [u8; 8] = [0, 0, 0, 0xff, 0, 0, 0, 0x80];
+    for tick in 0..2400 {
+        let slot0_record = if tick == 0 { rotor_on } else { climb };
+        sim.step_multiplayer(&[slot0_record, neutral]);
+    }
+    let stress0 = sim.objects.get(slot0_id).unwrap().dynamics.stress;
+    let stress1 = sim.objects.get(slot1_id).unwrap().dynamics.stress;
+    assert!(stress0 > 400, "slot 0 never accumulated overtorque stress: {stress0}");
+    assert_eq!(stress1, 10, "slot 1 stress moved off its spawn default without any collective input");
 }

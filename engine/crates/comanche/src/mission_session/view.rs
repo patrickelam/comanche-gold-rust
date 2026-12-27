@@ -183,6 +183,10 @@ pub(crate) struct MissionView {
     /// Player current/previous target handles.
     pub(crate) current_target: Option<ObjectId>,
     pub(crate) previous_target: Option<ObjectId>,
+    /// Target-depth world cue for the enhanced rocket sight, `(x,z,alt)`.
+    /// `None` means stock/no-lock presentation should use the legacy fixed
+    /// direction projection.
+    pub(crate) enhanced_rocket_solution_point: Option<(i64, i64, i64)>,
     /// TM-HOLD memory mode / TM priority mode control bits.
     pub(crate) tm_memory_mode: bool,
     pub(crate) tm_priority_mode: bool,
@@ -311,6 +315,7 @@ impl MissionView {
             selected_weapon: sim.selected_weapon,
             current_target: sim.current_target,
             previous_target: sim.previous_target,
+            enhanced_rocket_solution_point: sim.enhanced_rocket_solution_point(),
             tm_memory_mode: sim.tm_memory_mode,
             tm_priority_mode: sim.tm_priority_mode,
             target_memory: sim.target_memory.clone(),

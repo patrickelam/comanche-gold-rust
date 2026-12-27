@@ -497,15 +497,6 @@ pub(crate) struct MissionSession {
     /// `comanche.cfg` persistence. These levels scale presentation visibility
     /// only; they never enter the deterministic simulation or network input.
     pub(crate) render_distance_config_dirty: bool,
-    /// Persistent next-mission Enhanced Hellfires trigger displayed by BAR0.
-    /// In single player it is the `[enhancements]` value; in multiplayer it
-    /// mirrors the START-locked lobby flag and is read-only.
-    pub(crate) enhanced_hellfires_trigger: bool,
-    /// BAR0 Enhanced Hellfires write awaiting host-owned `comanche.cfg`
-    /// persistence. In single player the same toggle also moves the live
-    /// Hellfire/GPS store lanes; multiplayer remains START-locked and
-    /// read-only.
-    pub(crate) enhanced_hellfires_config_dirty: bool,
     /// Live copies of the oracle eight-step audio rows. They mirror the
     /// applied preference block and let BAR2 adjustments affect the running
     /// mixer immediately even though the save image itself is host-owned.
@@ -696,7 +687,7 @@ impl MissionSession {
     /// interactive host.
     pub(crate) fn take_config_persistence_flags(
         &mut self,
-    ) -> (bool, bool, bool, bool, bool, bool, bool) {
+    ) -> (bool, bool, bool, bool, bool, bool) {
         (
             std::mem::take(&mut self.control_config_dirty),
             std::mem::take(&mut self.camera_config_dirty),
@@ -704,7 +695,6 @@ impl MissionSession {
             std::mem::take(&mut self.gpu_renderer_config_dirty),
             std::mem::take(&mut self.anti_aliasing_config_dirty),
             std::mem::take(&mut self.render_distance_config_dirty),
-            std::mem::take(&mut self.enhanced_hellfires_config_dirty),
         )
     }
 
@@ -1275,7 +1265,7 @@ impl FrameSource for MissionSession {
             ..axes
         };
         let gamepad = input.gamepad;
-        let gamepad_active = self.gamepad_settings.enabled && gamepad.connected;
+        let gamepad_active = gamepad.connected;
 
         // Camera views, zoom, and freelook are action-table commands. Every
         // camera-table mode is independently bindable; the oracle F-key row is
@@ -1744,7 +1734,7 @@ impl FrameSource for MissionSession {
                     if !self.mp_respawn_requested {
                         let key = prompt_key_label(&self.keybinds, MP_RESPAWN, "T");
                         let pad_hint =
-                            prompt_pad_hint(&self.gamepad_settings, &self.keybinds, MP_RESPAWN);
+                            prompt_pad_hint(&self.keybinds, MP_RESPAWN);
                         self.message = Some((format!("PRESS {key}{pad_hint} TO RESPAWN"), 900));
                     }
                 } else {
@@ -4144,9 +4134,15 @@ impl FrameSource for MissionSession {
             } else {
                 [true, true]
             };
+            let enhanced_rocket_solution_point = if hud_subject_id == mission_view.player {
+                mission_view.enhanced_rocket_solution_point
+            } else {
+                None
+            };
             let hud_input = hud::HudInput {
                 player,
                 tick: mission_view.tick,
+                enhanced_rocket_solution_point,
                 // Name text for the active waypoint field, indexed by the
                 // same mission waypoint order as `player_waypoints`.
                 waypoint_name: self.waypoint_names.get(next_waypoint).map(String::as_str),
@@ -4457,9 +4453,9 @@ impl FrameSource for MissionSession {
                 let exit_key = prompt_key_label(&self.keybinds, DEBRIEF_EXIT, "2");
                 let playback_key = prompt_key_label(&self.keybinds, DEBRIEF_PLAYBACK, "3");
                 let restart_pad =
-                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_RESTART);
+                    prompt_pad_hint(&self.keybinds, DEBRIEF_RESTART);
                 let exit_pad =
-                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_EXIT);
+                    prompt_pad_hint(&self.keybinds, DEBRIEF_EXIT);
                 let prompt = format!(
                     "Press {restart_key}{restart_pad} to Restart, {exit_key}{exit_pad} to Exit Mission, {playback_key} to Playback"
                 );
@@ -4570,7 +4566,7 @@ impl FrameSource for MissionSession {
                 // pilot to the lobby/session flow.
                 let exit_key = prompt_key_label(&self.keybinds, DEBRIEF_EXIT, "2");
                 let exit_pad =
-                    prompt_pad_hint(&self.gamepad_settings, &self.keybinds, DEBRIEF_EXIT);
+                    prompt_pad_hint(&self.keybinds, DEBRIEF_EXIT);
                 let prompt = format!("Press {exit_key}{exit_pad} to Exit Mission");
                 draw_hud_centered(
                     &mut self.frame,
@@ -4585,7 +4581,7 @@ impl FrameSource for MissionSession {
             if let Some(text) = self.end_flow.banner_text(mission_view.tick) {
             let banner = if self.end_flow.phase == MissionEndPhase::ObjectiveBanner {
                 let end_key = prompt_key_label(&self.keybinds, MISSION_END, "E");
-                let end_pad = prompt_pad_hint(&self.gamepad_settings, &self.keybinds, MISSION_END);
+                let end_pad = prompt_pad_hint(&self.keybinds, MISSION_END);
                 text.replacen(
                     "Press \"E\"",
                     &format!("Press \"{end_key}\"{end_pad}"),
@@ -5014,7 +5010,7 @@ impl FrameSource for DirectMissionHost<'_> {
         } else {
             self.session.advance_pointer(input, mouse)
         };
-        let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty, enhanced_hellfires_dirty) =
+        let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty) =
             self.session.take_config_persistence_flags();
         if control_dirty {
             let tuning = self.session.flight_tuning_snapshot();
@@ -5064,13 +5060,6 @@ impl FrameSource for DirectMissionHost<'_> {
                 self.session.object_distance_level,
             ) {
                 eprintln!("warning: could not write comanche.cfg render distances: {error}");
-            }
-        }
-        if enhanced_hellfires_dirty {
-            if let Err(error) = crate::config_store::persist_enhanced_hellfires(
-                self.session.enhanced_hellfires_trigger,
-            ) {
-                eprintln!("warning: could not write comanche.cfg enhanced hellfires: {error}");
             }
         }
         match self.session.take_host_request() {
@@ -5785,6 +5774,9 @@ fn run_thin_client_headless(
             session.mission_config.player_waypoints.clone(),
             session.mission_config.waypoint_capture_radius,
             session.mission_config.hover_hold_assist,
+            session.mission_config.enhanced_rockets,
+            session.mission_config.vehicle,
+            session.mission_config.player_theater,
             presentation_events,
         )));
         if let Some(out) = framebuffer.as_mut() {
@@ -6442,16 +6434,9 @@ mod tests {
         assert_eq!(prompt_key_label(&keybinds, DEBRIEF_EXIT, "2"), "X");
 
         keybinds.set_keys(DEBRIEF_EXIT, &["2", "gamepad:west"]);
-        let settings = input::GamepadSettings::default();
-        assert_eq!(
-            prompt_pad_hint(&settings, &keybinds, DEBRIEF_EXIT),
-            " (X)"
-        );
-        let disabled = input::GamepadSettings {
-            enabled: false,
-            ..settings
-        };
-        assert_eq!(prompt_pad_hint(&disabled, &keybinds, DEBRIEF_EXIT), "");
+        assert_eq!(prompt_pad_hint(&keybinds, DEBRIEF_EXIT), " (X)");
+        keybinds.set_keys(DEBRIEF_EXIT, &["2"]);
+        assert_eq!(prompt_pad_hint(&keybinds, DEBRIEF_EXIT), "");
     }
 
     #[cfg(feature = "asset-tests")]

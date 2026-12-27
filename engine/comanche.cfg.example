@@ -133,11 +133,19 @@ invert_yaw = false
 # Host enhancements - every key defaults to stock oracle behavior. These are
 # not retail features. Oracle replays and mapped-field comparisons run stock
 # unless enhancement behavior is explicitly requested for that replay.
-# enhanced_rockets: adds a bounded ±5° pitch/yaw rocket launch-aim offset
-# refreshed every four ticks, launches on that fire-control solution, and
-# weakly tracks the exact object locked at launch using a 55%-height aim
-# point plus a cheap constant-velocity lead. Stingers and Hellfires are
-# unchanged.
+# enhanced_rockets: adds a bounded rocket launch-aim offset (±1.5° pitch,
+# ±0.5° yaw) refreshed every four ticks, solves that aim from the actual next
+# launch rail, and launches on the fire-control solution. The rocket I-beam
+# becomes a target-depth solution cue while locked: when it settles on the
+# target the available launch solution is aligned, while clamped or settling
+# solutions remain visibly offset. In flight the rocket weakly tracks the
+# exact object locked at launch toward its vertical centre using a cheap
+# constant-velocity lead, and applies bounded flight-path compensation so
+# inherited launcher velocity does not leave the rocket sailing above or
+# beside the target while its nose appears to track. Rocket object collision
+# is scanned every tick so fast rockets cannot phase through vehicle-width
+# targets between the oracle's four-tick endpoints. Stingers and Hellfires
+# are unchanged.
 enhanced_rockets = false
 # advanced_cannon: leads the locked target by its velocity relative to the
 # halved launcher velocity inherited by cannon rounds, in both azimuth and
@@ -203,7 +211,8 @@ gpu_fxaa = false
 # are simpler and usually make this unnecessary. The probe prints the
 # UUID/name prefix and platform token to copy. Restart after changing.
 # sdl_mappings = <uuid>,Device Name,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,
-enabled = true
+# There is no enable flag: a written binding is the enablement, and an
+# unbound pad does nothing.
 # Oracle joystick deadzone ratio: 6.25 percent. Fractional values are
 # accepted. Applies to all stick axes.
 deadzone_percent = 6.25
@@ -216,11 +225,14 @@ sensitivity_percent = 200
 pitch_sensitivity_percent = 200
 roll_sensitivity_percent = 200
 yaw_sensitivity_percent = 200
-# Gamepad-specific axis inversion. When a key is absent, the shared [axes]
-# inversion flag of the same name applies instead.
-invert_pitch = false
-invert_roll = false
-invert_yaw = false
+# Device-specific axis inversion overrides, for hardware whose physical
+# travel direction disagrees with every other input. These keys are
+# commented out deliberately: when absent, the pad follows the shared
+# [axes] inversion flags, which is what the Options menu edits. Writing
+# them pins the pad away from the shared flags.
+# invert_pitch = false
+# invert_roll = false
+# invert_yaw = false
 # Physical axis assignments for the flight axes. Axis bindings accept
 # comma-separated alternatives in the same namespaces: `collective_axis =
 # gamepad:right_y,sdl:a3` uses the first source deflected past the

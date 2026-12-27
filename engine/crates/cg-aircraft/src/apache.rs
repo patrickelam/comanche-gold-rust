@@ -69,6 +69,7 @@ pub fn profile() -> VehicleProfile {
         // keep the stock CANNON.WAV.
         cannon_sound: "GUN.WAV",
         store_caps: caps(1200, 76, 16),
+        cannon_fire_control_refresh_period: 4,
         ..VehicleProfile::COMANCHE
     }
 }

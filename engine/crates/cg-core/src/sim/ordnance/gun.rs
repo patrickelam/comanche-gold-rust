@@ -377,6 +377,79 @@ fn clamp_cannon_mount_solution(
 /// primary mount and gives wing/side mounts their own parallax, lead, drop,
 /// and training-limit solution.
 #[allow(clippy::too_many_arguments)]
+/// Reference position of the rail that the next enhanced rocket launch
+/// attempt will use. The acceptance path toggles the counter before the
+/// rail gate, so the pre-launch solution and HUD cue must look one slot
+/// ahead rather than at the last launched station.
+fn enhanced_rocket_reference_position(
+    vehicle: &crate::vehicle::VehicleProfile,
+    theater: cg_mission::Theater,
+    hardpoint_counter: u32,
+    player: &crate::object::Object,
+) -> (i64, i64, i64) {
+    let hardpoint_count = u32::from(vehicle.hardpoint_count).max(1);
+    let rail_index = ((hardpoint_counter + 1) % hardpoint_count) as usize;
+    let attachment = internal_ordnance_attachment(vehicle, rail_index, theater);
+    ordnance_hardpoint_position(player, attachment)
+}
+
+/// Compute the target-depth world point represented by the enhanced rocket
+/// I-beam from already-projected object state. This is read-only geometry:
+/// the point starts at the next launch rail, follows the live clamped launch
+/// servo direction, and uses the slant distance to the target's vertical
+/// centre. A settled unsaturated solution therefore lands on the target
+/// centre, while a clamped or still-settling solution remains visibly offset
+/// at target depth.
+pub fn enhanced_rocket_solution_point_from_state(
+    vehicle: &crate::vehicle::VehicleProfile,
+    theater: cg_mission::Theater,
+    hardpoint_counter: u32,
+    player: &crate::object::Object,
+    target: &crate::object::Object,
+    target_profile: CollisionProfile,
+) -> Option<(i64, i64, i64)> {
+    if !target.has_scan_identity() {
+        return None;
+    }
+    let target_centre_alt = target.alt + target_profile.vertical_center();
+    let (origin_x, origin_z, origin_alt) = enhanced_rocket_reference_position(
+        vehicle,
+        theater,
+        hardpoint_counter,
+        player,
+    );
+    let delta_x = i64::from(position_delta32(target.x, origin_x));
+    let delta_z = i64::from(position_delta32(target.z, origin_z));
+    let delta_alt = i64::from(position_delta32(target_centre_alt, origin_alt));
+    let squared = i128::from(delta_x) * i128::from(delta_x)
+        + i128::from(delta_z) * i128::from(delta_z)
+        + i128::from(delta_alt) * i128::from(delta_alt);
+    let distance = ((squared as u128).isqrt() as i64)
+        .max(1)
+        .min(i64::from(i32::MAX));
+    let pitch = player
+        .pitch
+        .wrapping_add(player.dynamics.rocket_pitch_offset as u32);
+    let yaw = player
+        .yaw
+        .wrapping_add(player.dynamics.rocket_yaw_offset as u32);
+    let (rotated_x, rotated_z, rotated_alt) = cg_mission::rotate_roll_pitch_yaw(
+        0,
+        -(distance as i32),
+        0,
+        cg_mission::TransformEntry {
+            pitch,
+            roll: 0,
+            yaw,
+        },
+    );
+    Some((
+        crate::object::object_position32(origin_x + i64::from(rotated_x)),
+        crate::object::object_position32(origin_z + i64::from(rotated_z)),
+        crate::object::object_position32(origin_alt + i64::from(rotated_alt)),
+    ))
+}
+
 fn solve_mount_fire_control(
     mount: &crate::vehicle::CannonMountProfile,
     mount_position: (i64, i64, i64),
@@ -395,6 +468,7 @@ fn solve_mount_fire_control(
     player_vz: i64,
     player_vy: i64,
     gear_offset: i64,
+    enhanced_rocket_reference: Option<(i64, i64, i64)>,
     rocket_class: bool,
     cannon_selected: bool,
     enhanced_cannon: bool,
@@ -402,14 +476,23 @@ fn solve_mount_fire_control(
     flight: Option<&FlightServices>,
 ) -> MountFireControlSolution {
     let (gun_x, gun_z, gun_alt) = mount_position;
-    // Byte decode at LAB_004ab274: the horizontal fire-control
+    // Byte decode at LAB_004ab274: the stock horizontal fire-control
     // origin is always the cached cannon mount aa190/aa1b8. The
     // vertical origin is the cannon mount aa1e0 for non-rockets,
-    // but the rocket branch uses airframe y + gear/underside
-    // offset aa348. That lower rocket origin is part of the live
-    // launch solution and is especially visible on close shots.
-    let base_dx = i64::from(position_delta32(target_x, gun_x));
-    let base_dz = i64::from(position_delta32(target_z, gun_z));
+    // but the stock rocket branch uses airframe y + gear/underside
+    // offset aa348. Enhanced rockets instead solve from the actual
+    // next launch rail so the fire-control line, spawn point, and HUD
+    // cue share one geometry.
+    let rocket_reference = if rocket_class && enhanced_rockets {
+        enhanced_rocket_reference
+    } else {
+        None
+    };
+    let (solution_x, solution_z) = rocket_reference
+        .map(|(x, z, _)| (x, z))
+        .unwrap_or((gun_x, gun_z));
+    let base_dx = i64::from(position_delta32(target_x, solution_x));
+    let base_dz = i64::from(position_delta32(target_z, solution_z));
     let mut delta_x = base_dx;
     let mut delta_z = base_dz;
     let mut horizontal_distance = octagonal_hdist(delta_x, delta_z);
@@ -478,7 +561,9 @@ fn solve_mount_fire_control(
         ((flight_ticks * flight_ticks + flight_ticks) * ORACLE_GRAVITY * -3) >> 4;
     let ballistic_lead = if rocket_class { 0 } else { ballistic_lead };
     let vertical_origin = if rocket_class {
-        player_alt + gear_offset
+        rocket_reference
+            .map(|(_, _, alt)| alt)
+            .unwrap_or(player_alt + gear_offset)
     } else {
         gun_alt
     };
@@ -497,20 +582,14 @@ fn solve_mount_fire_control(
         let relative = target_elevation_up.wrapping_sub(player_pitch as i32);
         (relative, relative.clamp(gun_elevation_min, gun_elevation_max))
     };
-    // Host aim-height enhancements. Enhanced rockets keep the
-    // fixed 75%-height aim point and every stock channel keeps
-    // the oracle centre. The enhanced cannon instead probes the
-    // solved ballistic arc against the terrain heightfield and
-    // raises the aim point only as far as the lowest target
-    // height whose round clears the ground - the same lead idea
-    // applied to a stationary target's terrain.
-    let centre_offset = if rocket_class {
-        if enhanced_rockets {
-            profile.vertical_aim_upper()
-        } else {
-            profile.vertical_center()
-        }
-    } else if cannon_selected && enhanced_cannon {
+    // Host aim-height enhancement. Rockets deliberately use the oracle
+    // centre-height aim in both modes; the enhanced rocket package changes
+    // launch convergence and in-flight tracking, not the target height.
+    // The enhanced cannon instead probes the solved ballistic arc against
+    // the terrain heightfield and raises the aim point only as far as the
+    // lowest target height whose round clears the ground - the same lead
+    // idea applied to a stationary target's terrain.
+    let centre_offset = if !rocket_class && cannon_selected && enhanced_cannon {
         match flight {
             Some(flight) => {
                 let terrain = &*flight.terrain_height;
@@ -566,20 +645,21 @@ fn solve_mount_fire_control(
     };
     let (relative_elevation, desired_elevation) = solve_elevation(centre_offset);
     let rocket_pitch_limit = if enhanced_rockets {
-        ENHANCED_ROCKET_LAUNCH_LIMIT
+        ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT
     } else {
         ROCKET_PITCH_LIMIT
     };
     let desired_rocket_pitch =
         relative_elevation.clamp(-rocket_pitch_limit, rocket_pitch_limit);
     // Enhanced rockets consume the same relative-bearing solution
-    // the cannon azimuth channel uses, clamped with pitch to the
-    // symmetric ±5° launch-aim bound. In-flight tracking owns the
-    // residual correction. With the option off the clamp range
-    // collapses to zero so the desired lane - and therefore the
-    // launch yaw - stays bit-identical to stock.
+    // the cannon azimuth channel uses. Vertical correction may reach ±1.5°
+    // because close targets produce large elevation angles; horizontal
+    // correction stays within ±0.5° so aircraft alignment still matters.
+    // In-flight tracking owns the residual correction. With the option off
+    // the yaw clamp range collapses to zero so the desired lane - and
+    // therefore the launch yaw - stays bit-identical to stock.
     let yaw_limit = if enhanced_rockets {
-        ENHANCED_ROCKET_LAUNCH_LIMIT
+        ENHANCED_ROCKET_LAUNCH_YAW_LIMIT
     } else {
         0
     };
@@ -610,6 +690,20 @@ impl Sim {
     /// residue.
     pub(in crate::sim) fn update_cannon_fire_control(&mut self, write_desired: bool) {
         let Some(player_id) = self.player else { return };
+        let enhanced_rocket_reference = if self.enhanced_rockets
+            && self.selected_weapon == WeaponSlot::Rockets
+        {
+            self.objects.get(player_id).map(|player| {
+                enhanced_rocket_reference_position(
+                    &self.player_vehicle,
+                    self.player_theater,
+                    self.hardpoint_counter,
+                    player,
+                )
+            })
+        } else {
+            None
+        };
         let target_snapshot = self
             .current_target
             .and_then(|id| self.objects.get(id).map(|target| (id, target)))
@@ -726,6 +820,7 @@ impl Sim {
                             player_vz,
                             player_vy,
                             gear_offset,
+                            enhanced_rocket_reference,
                             self.selected_weapon == WeaponSlot::Rockets,
                             self.selected_weapon == WeaponSlot::Cannon,
                             self.enhanced_cannon,
@@ -777,6 +872,7 @@ impl Sim {
                             player_vz,
                             player_vy,
                             gear_offset,
+                            enhanced_rocket_reference,
                             self.selected_weapon == WeaponSlot::Rockets,
                             self.selected_weapon == WeaponSlot::Cannon,
                             self.enhanced_cannon,
@@ -849,5 +945,35 @@ impl Sim {
             }
             crate::sim::chase_player_weapon_servos(dynamics, self.enhanced_rockets);
         }
+    }
+
+    /// Target-depth world point represented by the enhanced rocket I-beam.
+    /// The point starts at the same next-rail reference used by enhanced
+    /// fire control, follows the live clamped launch servo direction, and
+    /// uses the slant distance to the locked target's vertical centre. When
+    /// the servo has settled on an unsaturated solution it therefore lands
+    /// on that target centre; a clamped or still-settling solution remains
+    /// visibly offset at target depth. Presentation consumes this as a
+    /// read-only cue. Stock mode and the no-lock case return `None` so the
+    /// oracle direction projection remains unchanged.
+    pub fn enhanced_rocket_solution_point(&self) -> Option<(i64, i64, i64)> {
+        if !self.enhanced_rockets || self.selected_weapon != WeaponSlot::Rockets {
+            return None;
+        }
+        let player = self.objects.get(self.player?)?;
+        let target_id = self.current_target?;
+        let target = self.objects.get(target_id)?;
+        if !target.has_scan_identity() {
+            return None;
+        }
+        let profile = self.collision_profile_at(target_id.index, target);
+        enhanced_rocket_solution_point_from_state(
+            &self.player_vehicle,
+            self.player_theater,
+            self.hardpoint_counter,
+            player,
+            target,
+            profile,
+        )
     }
 }

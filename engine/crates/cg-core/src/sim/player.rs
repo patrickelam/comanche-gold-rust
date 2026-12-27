@@ -254,22 +254,9 @@ impl Sim {
             lane.weapons.apply_store_caps(&caps);
             lane.weapon_capacity.apply_store_caps(&caps);
         }
-        if self.enhanced_hellfires {
-            // START resolves one replacement rule for every human lane:
-            // the pilot's selected Hellfire count becomes their GPS
-            // Hellfire count instead of an automatic fixed cheat grant.
-            crate::weapons::move_hellfires_to_gps_hellfires(
-                &mut lane.weapon_capacity,
-                &mut lane.weapons,
-            );
-        }
-        lane.selected_weapon = if self.enhanced_hellfires {
-            lane.weapon_capacity
-                .gps_hellfire_replacement_initial_selection(lane.vehicle.disabled_weapons)
-        } else {
-            lane.weapon_capacity
-                .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons)
-        };
+        lane.selected_weapon = lane
+            .weapon_capacity
+            .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons);
         if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
             *spawn_lane = self.player_slots[slot].clone();
         }
@@ -291,13 +278,9 @@ impl Sim {
         };
         lane.weapon_capacity.cannon = rounds;
         lane.weapons.cannon = rounds;
-        lane.selected_weapon = if self.enhanced_hellfires {
-            lane.weapon_capacity
-                .gps_hellfire_replacement_initial_selection(lane.vehicle.disabled_weapons)
-        } else {
-            lane.weapon_capacity
-                .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons)
-        };
+        lane.selected_weapon = lane
+            .weapon_capacity
+            .oracle_initial_selection_for_vehicle(lane.vehicle.disabled_weapons);
         if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
             spawn_lane.weapon_capacity.cannon = rounds;
             spawn_lane.weapons.cannon = rounds;

@@ -310,9 +310,9 @@ export interface LobbyState {
    *  (`modifiers.custom_flags["enhanced_cannon"]`); joiners need the
    *  matching client capability. */
   enhanced_cannon?: boolean;
-  /** Gameplay GPS-Hellfire loadout replacement locked into START
-   *  (`modifiers.custom_flags["enhanced_hellfires"]`); joiners need the
-   *  matching client capability. */
+  /** Gameplay fire-and-forget Hellfire guidance enhancement locked into
+   *  START (`modifiers.custom_flags["enhanced_hellfires"]`); joiners need
+   *  the matching client capability. */
   enhanced_hellfires?: boolean;
   /** Visual permission: clients may enable local extended render distance. */
   allow_enhanced_render_distance?: boolean;

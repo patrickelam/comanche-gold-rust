@@ -55,7 +55,46 @@ impl GameApp {
             && !input::is_modifier_key(key)
     }
 
+    /// Total row count of the key-bindings table: every digital action in
+    /// `KEYBIND_SPECS` followed by the analog axis assignments in
+    /// `AXIS_ROW_SPECS`. Axis rows live outside the oracle action table
+    /// because they bind positional device axes, not keys or buttons.
+    pub(crate) fn keybind_row_count() -> usize {
+        cg_core::config::KEYBIND_SPECS.len() + input::AXIS_ROW_SPECS.len()
+    }
+
+    /// The analog axis spec for a table row, or `None` for digital rows.
+    pub(crate) fn axis_row_spec(row: usize) -> Option<&'static input::AxisRowSpec> {
+        row.checked_sub(cg_core::config::KEYBIND_SPECS.len())
+            .and_then(|index| input::AXIS_ROW_SPECS.get(index))
+    }
+
     pub(crate) fn write_captured_binding(&mut self, action_index: usize, binding: Option<&str>) {
+        if let Some(spec) = Self::axis_row_spec(action_index) {
+            match binding {
+                Some(token) => {
+                    let Some(axis) = input::parse_pad_axis(token) else {
+                        return;
+                    };
+                    let mut row_binding = (spec.get)(&self.gamepad_settings);
+                    if row_binding.contains_axis(axis) {
+                        self.notice = Some("ALREADY BOUND".to_string());
+                        return;
+                    }
+                    row_binding.push_axis(axis);
+                    (spec.set)(&mut self.gamepad_settings, row_binding);
+                }
+                None => {
+                    (spec.set)(&mut self.gamepad_settings, input::PadAxisBinding::unbound());
+                }
+            }
+            if let Err(error) = config_store::persist_gamepad_settings(&self.gamepad_settings) {
+                self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+            } else {
+                self.notice = None;
+            }
+            return;
+        }
         let Some(spec) = cg_core::config::KEYBIND_SPECS.get(action_index) else {
             return;
         };
@@ -81,6 +120,17 @@ impl GameApp {
     }
 
     pub(crate) fn reset_keybind_to_oracle(&mut self, action_index: usize) {
+        if let Some(spec) = Self::axis_row_spec(action_index) {
+            // The oracle has no gamepad at all: the compiled default for
+            // every analog assignment is unbound.
+            (spec.set)(&mut self.gamepad_settings, input::PadAxisBinding::unbound());
+            if let Err(error) = config_store::persist_gamepad_settings(&self.gamepad_settings) {
+                self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+            } else {
+                self.notice = Some("ORACLE DEFAULT RESTORED".to_string());
+            }
+            return;
+        }
         let Some(spec) = cg_core::config::KEYBIND_SPECS.get(action_index) else {
             return;
         };
@@ -154,7 +204,53 @@ impl GameApp {
         None
     }
 
+    /// Capture loop for analog axis rows: only a stick, trigger, or
+    /// throttle deflection binds, recording the bare axis token. Escape and
+    /// Delete behave exactly as on digital rows; any other input explains
+    /// the rejection rather than writing a binding the row cannot use.
+    fn update_axis_row_capture(&mut self, input_state: &InputState, action_index: usize) {
+        let capture_start_key_down = self.keybind_capture_wait_release
+            && input::action_down(input_state, &self.keybinds, MENU_ACCEPT);
+        if !capture_start_key_down {
+            self.keybind_capture_wait_release = false;
+        }
+        for key in input_state.events.iter().copied() {
+            let modifier_free = self.unmodified_modifier_free_key(input_state, key);
+            if modifier_free && key == Key::Escape {
+                self.keybind_capture = None;
+                self.notice = Some("CAPTURE CANCELLED".to_string());
+                return;
+            }
+            if modifier_free && matches!(key, Key::Backspace | Key::Delete) {
+                self.write_captured_binding(action_index, None);
+                self.keybind_capture = None;
+                return;
+            }
+        }
+        if capture_start_key_down {
+            return;
+        }
+        if let Some(token) = input::capture_analog_axis_token(&input_state.gamepad) {
+            self.write_captured_binding(action_index, Some(&token));
+            self.keybind_capture = None;
+            return;
+        }
+        let rejected_input = input_state
+            .events
+            .iter()
+            .any(|key| !input::is_modifier_key(*key))
+            || input_state.mouse_button_events != 0
+            || input_state.gamepad.button_events != 0;
+        if rejected_input {
+            self.notice = Some("ANALOG AXIS ONLY - MOVE A STICK OR THROTTLE".to_string());
+        }
+    }
+
     pub(crate) fn update_host_keybind_capture(&mut self, input_state: &InputState, action_index: usize) {
+        if Self::axis_row_spec(action_index).is_some() {
+            self.update_axis_row_capture(input_state, action_index);
+            return;
+        }
         let capture_start_key_down = self.keybind_capture_wait_release
             && input::action_down(input_state, &self.keybinds, MENU_ACCEPT);
         if !capture_start_key_down {
@@ -225,7 +321,7 @@ impl GameApp {
     }
 
     pub(crate) fn update_host_keybinds(&mut self, input_state: &InputState) {
-        let count = cg_core::config::KEYBIND_SPECS.len();
+        let count = Self::keybind_row_count();
         if let Some(action_index) = self.keybind_capture {
             self.update_host_keybind_capture(input_state, action_index);
             return;
@@ -332,22 +428,38 @@ impl GameApp {
         true
     }
 
+    /// Row label and binding text for one table row. Digital rows read the
+    /// action table and `Keybinds`; analog axis rows read their live
+    /// `GamepadSettings` binding, labeled by the `[gamepad]` config key so
+    /// the row matches the file line it writes.
+    fn keybind_row_text(&self, index: usize) -> (String, String) {
+        if let Some(spec) = Self::axis_row_spec(index) {
+            return (
+                spec.action.replace('_', " "),
+                (spec.get)(&self.gamepad_settings).binding_text(),
+            );
+        }
+        let spec = &cg_core::config::KEYBIND_SPECS[index];
+        (
+            spec.action.replace('_', " "),
+            self.keybinds.binding_text(spec.action),
+        )
+    }
+
     /// One binding-table row in the generated-record format. Shared by the
     /// windowed record lines and the width-floor measurement so both see
     /// byte-identical text.
     fn keybind_row_line(&self, index: usize) -> (String, Option<usize>) {
-        let spec = &cg_core::config::KEYBIND_SPECS[index];
         // FONTMGR font digits persist across lines, and the title leaves
         // digit 1 (the large bank) selected: rows must reselect digit 0
         // explicitly or they inherit the title's line pitch.
-        let mut action = spec.action.replace('_', " ");
+        let (mut action, bindings) = self.keybind_row_text(index);
         // The FNT banks are byte-fonts without a Unicode ellipsis, so
         // truncation ends plain: the padding column keeps the binding
         // column aligned either way.
         if action.len() > 25 {
             action.truncate(25);
         }
-        let bindings = self.keybinds.binding_text(spec.action);
         let bindings = if bindings.trim().is_empty() {
             "-".to_string()
         } else {
@@ -363,7 +475,7 @@ impl GameApp {
     /// the widest row leaves the window; flooring the width to the global
     /// maximum keeps the frame geometry constant while scrolling.
     fn keybinds_item_width_floor(&self) -> i32 {
-        let count = cg_core::config::KEYBIND_SPECS.len();
+        let count = Self::keybind_row_count();
         let mut rows: Vec<(String, Option<usize>)> =
             (0..count).map(|index| self.keybind_row_line(index)).collect();
         // The capture prompt rows are constant text but wider than most
@@ -398,7 +510,7 @@ impl GameApp {
     /// the item index so the oracle highlight tracks the selection.
     /// While capture is armed the hint rows swap for the capture prompt.
     pub(crate) fn host_keybinds_record_lines(&self) -> Vec<(String, Option<usize>)> {
-        let count = cg_core::config::KEYBIND_SPECS.len();
+        let count = Self::keybind_row_count();
         let visible = 22;
         let mut first = self.keybind_selected.saturating_sub(visible / 2);
         first = first.min(count.saturating_sub(visible));
@@ -445,14 +557,14 @@ impl GameApp {
             self.draw_host_keybinds_native(out);
             return;
         }
-        let count = cg_core::config::KEYBIND_SPECS.len();
+        let count = Self::keybind_row_count();
         let visible = 12;
         let mut first = self.keybind_selected.saturating_sub(visible / 2);
         first = first.min(count.saturating_sub(visible));
         let row_text = |index: usize| {
-            let spec = &cg_core::config::KEYBIND_SPECS[index];
-            let action = spec.action.replace('_', " ").to_ascii_uppercase();
-            let mut bindings = self.keybinds.binding_text(spec.action).to_ascii_uppercase();
+            let (action, bindings) = self.keybind_row_text(index);
+            let action = action.to_ascii_uppercase();
+            let mut bindings = bindings.to_ascii_uppercase();
             if bindings.len() > 31 {
                 bindings.truncate(28);
                 bindings.push_str("...");

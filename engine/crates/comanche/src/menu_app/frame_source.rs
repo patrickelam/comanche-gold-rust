@@ -165,7 +165,7 @@ impl FrameSource for GameApp {
                 // the extended host configuration of record. The session only
                 // raises dirty flags; the shell performs the read-modify-write
                 // here because file ownership is host scope, not mission scope.
-                let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty, enhanced_hellfires_dirty) =
+                let (control_dirty, camera_dirty, video_dirty, gpu_renderer_dirty, anti_aliasing_dirty, render_distance_dirty) =
                     session.take_config_persistence_flags();
                 if control_dirty {
                     let tuning = session.flight_tuning_snapshot();
@@ -227,13 +227,6 @@ impl FrameSource for GameApp {
                         session.object_distance_level,
                     ) {
                         eprintln!("warning: could not write comanche.cfg render distances: {error}");
-                    }
-                }
-                if enhanced_hellfires_dirty {
-                    if let Err(error) = config_store::persist_enhanced_hellfires(
-                        session.enhanced_hellfires_trigger,
-                    ) {
-                        eprintln!("warning: could not write comanche.cfg enhanced hellfires: {error}");
                     }
                 }
                 match session.take_host_request() {

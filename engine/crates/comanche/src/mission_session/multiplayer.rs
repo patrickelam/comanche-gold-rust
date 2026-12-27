@@ -184,6 +184,9 @@ impl MissionSession {
         let player_waypoints = self.mission_config.player_waypoints.clone();
         let capture_radius = self.mission_config.waypoint_capture_radius;
         let hover_hold_assist = self.mission_config.hover_hold_assist;
+        let enhanced_rockets = self.mission_config.enhanced_rockets;
+        let vehicle = self.mission_config.vehicle;
+        let player_theater = self.mission_config.player_theater;
         let view_start = std::time::Instant::now();
         self.mp_mission_view = with_mp_session(
             &mut self.active_mp_session,
@@ -195,6 +198,9 @@ impl MissionSession {
                     player_waypoints,
                     capture_radius,
                     hover_hold_assist,
+                    enhanced_rockets,
+                    vehicle,
+                    player_theater,
                     presentation_events,
                 )
             },

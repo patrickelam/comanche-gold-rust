@@ -296,10 +296,11 @@ pub(crate) const ENHANCED_ROCKETS_KEY: &str = "enhanced_rockets";
 /// enhancement that affects deterministic weapon behavior and therefore
 /// follows the same replay/lobby authority rules as `enhanced_rockets`.
 pub(crate) const ENHANCED_CANNON_KEY: &str = "enhanced_cannon";
-/// GPS Hellfire replacement preset: the player's selected Hellfire count is
-/// moved into the retail GPS-Hellfire/Sidewinder pool instead of granting a
-/// fixed cheat count. This is a deterministic gameplay enhancement under the
-/// same replay/lobby authority rules.
+/// Enhanced Hellfire guidance preset: player rounds launched from the
+/// normal Hellfire slot use the retail GPS/Sidewinder fire-and-forget
+/// guidance law. Loadout order, counts, capacities, and HUD naming stay on
+/// the Hellfire path; no fixed cheat count is granted. This deterministic
+/// gameplay enhancement follows the same replay/lobby authority rules.
 pub(crate) const ENHANCED_HELLFIRES_KEY: &str = "enhanced_hellfires";
 
 /// Effective `enhanced_cannon` toggle from a config file. Legacy migration:
@@ -601,17 +602,6 @@ pub(crate) fn persist_gpu_renderer(enabled: bool) -> io::Result<()> {
     )])
 }
 
-/// Persist only the enhanced-hellfires trigger changed by BAR0. The mission
-/// session owns no other enhancement-page state, so this deliberately avoids
-/// rewriting their keys.
-pub(crate) fn persist_enhanced_hellfires(enabled: bool) -> io::Result<()> {
-    write_config_edits(&[(
-        "enhancements",
-        ENHANCED_HELLFIRES_KEY,
-        bool_text(enabled).as_str(),
-    )])
-}
-
 /// Persist only the live AA settings changed by BAR0's VIDEO rows. Like
 /// `persist_gpu_renderer`, this avoids rewriting unrelated enhancement keys
 /// from a mission session that does not own their interactive frontend state.
@@ -649,6 +639,76 @@ pub(crate) const SHOW_FPS_KEY: &str = "show_fps";
 /// Persist the Show FPS preference through the shared transform.
 pub(crate) fn persist_show_fps(enabled: bool) -> io::Result<()> {
     write_config_edits(&[("video", SHOW_FPS_KEY, bool_text(enabled).as_str())])
+}
+
+// ---- [gamepad] device bindings and tuning --------------------------------
+//
+// The keybind editor's analog axis rows and the Options → Controls pad rows
+// share this writer. Everything menu-editable is written explicitly in one
+// pass so menu rebinding cannot silently drop rows; `device` and
+// `sdl_mappings` are deliberately absent - they are probe-workflow keys the
+// read-modify-write transform preserves untouched.
+
+/// Shortest round-trip percent serialization: the f32 percent value prints
+/// without trailing-zero noise and parses back bit-exactly (`6.25` for the
+/// oracle deadzone, `200` for the default sensitivity).
+pub(crate) fn percent_text(fraction: f32) -> String {
+    let percent = fraction * 100.0;
+    if percent == percent.round() && percent.abs() < 1e6 {
+        format!("{}", percent.round() as i32)
+    } else {
+        format!("{percent}")
+    }
+}
+
+/// `(section, key, value)` edits `persist_gamepad_settings` applies -
+/// exposed for tests so the transform is verifiable without file IO.
+pub(crate) fn gamepad_edits(settings: &crate::input::GamepadSettings) -> Vec<(String, String, String)> {
+    let axis_text = |binding: crate::input::PadAxisBinding| {
+        let text = binding.binding_text();
+        if text.is_empty() {
+            "none".to_string()
+        } else {
+            text
+        }
+    };
+    let mut owned: Vec<(String, String, String)> = Vec::new();
+    let mut push = |key: &str, value: String| {
+        owned.push(("gamepad".to_string(), key.to_string(), value));
+    };
+    push("deadzone_percent", percent_text(settings.deadzone));
+    push("sensitivity_percent", percent_text(settings.sensitivity));
+    push("pitch_sensitivity_percent", percent_text(settings.pitch_sensitivity));
+    push("roll_sensitivity_percent", percent_text(settings.roll_sensitivity));
+    push("yaw_sensitivity_percent", percent_text(settings.yaw_sensitivity));
+    // invert_pitch/roll/yaw are deliberately not written: absent keys fall
+    // back to the shared [axes] flags at load, and pinning them here would
+    // freeze the pad away from the unified inversion rows the menu edits.
+    // Hand-written overrides survive untouched because the transform only
+    // rewrites the keys in this list.
+    push("invert_collective", bool_text(settings.invert_collective));
+    push("cyclic_pitch_axis", axis_text(settings.pitch_axis));
+    push("cyclic_roll_axis", axis_text(settings.roll_axis));
+    push("pedals_axis", axis_text(settings.yaw_axis));
+    push("collective_axis", axis_text(settings.collective_axis));
+    push(
+        "collective_endpoint_margin_percent",
+        percent_text(settings.collective_endpoint_margin),
+    );
+    push("collective_rate", settings.collective_rate.to_string());
+    push("menu_axis", axis_text(settings.menu_axis));
+    owned
+}
+
+/// Persist the complete menu-editable `[gamepad]` configuration through the
+/// shared read-modify-write transform.
+pub(crate) fn persist_gamepad_settings(settings: &crate::input::GamepadSettings) -> io::Result<()> {
+    let owned = gamepad_edits(settings);
+    let edits: Vec<(&str, &str, &str)> = owned
+        .iter()
+        .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
+        .collect();
+    write_config_edits(&edits)
 }
 
 // ---- [net] multiplayer defaults -----------------------------------------
@@ -1162,6 +1222,52 @@ mod tests {
         // when present, preserving unrelated lines.
         assert!(updated.contains("resolution = 640x480"));
         assert!(updated.contains("[enhancements]"));
+    }
+
+    #[test]
+    fn gamepad_edits_round_trip_through_the_text_transform() {
+        use crate::input::{GamepadSettings, PadAxis, PadAxisBinding};
+        let mut settings = GamepadSettings::default();
+        let mut collective = PadAxisBinding::unbound();
+        collective.push_axis(PadAxis::RightY);
+        collective.push_axis(PadAxis::Raw(3));
+        settings.collective_axis = collective;
+        settings.invert_collective = true;
+        settings.collective_rate = 12;
+        let edits = gamepad_edits(&settings);
+        let edit_refs: Vec<(&str, &str, &str)> = edits
+            .iter()
+            .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
+            .collect();
+        let updated = config::update_text(
+            "[gamepad]\n# probe comment\ndevice = Extreme 3D\nsdl_mappings = x\n[video]\nresolution = 640x480\n",
+            &edit_refs,
+        );
+        // Unwritten probe-workflow keys and unrelated lines survive the pass.
+        assert!(updated.contains("device = Extreme 3D"));
+        assert!(updated.contains("sdl_mappings = x"));
+        assert!(updated.contains("resolution = 640x480"));
+        assert!(updated.contains("collective_axis = gamepad:right_y,sdl:a3"));
+        assert!(updated.contains("collective_rate = 12"));
+        let reparsed = Config::parse(&updated);
+        let reloaded = GamepadSettings::from_config(Some(&reparsed));
+        assert_eq!(reloaded.collective_axis, collective);
+        assert!(reloaded.invert_collective);
+        assert_eq!(reloaded.collective_rate, 12);
+        // The oracle deadzone ratio serializes exactly: 6.25 percent, no
+        // trailing-zero or float noise.
+        assert!(updated.contains("deadzone_percent = 6.25"));
+        assert!(updated.contains("sensitivity_percent = 200"));
+        assert!((reloaded.deadzone - 0.0625).abs() < f32::EPSILON);
+        // Unbound axes serialize as `none` rather than an empty value.
+        let stock = gamepad_edits(&GamepadSettings::default());
+        let axis_values: Vec<&str> = stock
+            .iter()
+            .filter(|(_, key, _)| key.ends_with("_axis"))
+            .map(|(_, _, value)| value.as_str())
+            .collect();
+        assert_eq!(axis_values.len(), 5);
+        assert!(axis_values.iter().all(|value| *value == "none"));
     }
 
     #[test]

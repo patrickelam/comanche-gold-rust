@@ -16,8 +16,7 @@ use crate::preflight_screens::{
 use crate::{audio, bar0, cinematic, config_store, fontmgr, input, savefiles};
 use cg_asset::{AssetSource, FntFont, Vfs};
 use cg_core::menu_text_input::{
-    commit_pilot_line_editor, ChatMacroLineEditor, LineEditorInput, LineEditorState,
-    PhonebookLineEditor, PilotNameLineEditor,
+    commit_pilot_line_editor, LineEditorInput, LineEditorState, PilotNameLineEditor,
 };
 use cg_core::savegame::{
     campaign_grid_update, mission_grid_position, mission_score, service_record_for_pilot,
@@ -60,9 +59,8 @@ enum MenuScreen {
     Options,
     /// Capture-next-key editor for the complete bindable-action table.
     HostKeybinds,
-    /// Multiplayer screen for the implemented cg-server/TCP lane plus
-    /// capture/debug fallback lanes. Retail transport navigation itself is
-    /// owned by the MNU script records (`MNOV`, `MIPX`, `PHON`, `MSER`).
+    /// Multiplayer screen for the cg-server/TCP lane: server connect,
+    /// lobby browser, and the joined-lobby ready room.
     Multiplayer,
     /// A retail WC3.MNU record being interpreted by FONTMGR. The record
     /// name is the oracle dispatcher/menu name (`NAME`, `MAIN`, `MIS1`…).
@@ -102,81 +100,39 @@ enum OptionsEntry {
     Back,
 }
 
-/// Fixed-width menu text edit in progress. The oracle's
-/// `menu_text_input_edit` operates inline on the active record - roster names
-/// (12 bytes), modem phonebook entries (20), and chat macros (28) all share
-/// the same modal byte editor but commit to different `C3.NAM` lanes.
-enum MenuTextEditor {
-    Pilot {
-        slot: usize,
-        editor: PilotNameLineEditor,
-    },
-    Phonebook {
-        slot: usize,
-        editor: PhonebookLineEditor,
-    },
-    ChatMacro {
-        slot: usize,
-        editor: ChatMacroLineEditor,
-    },
+/// Fixed-width pilot-name edit in progress. The oracle's
+/// `menu_text_input_edit` operates inline on the active record - roster
+/// names (12 bytes) are the one fixed-width lane this port still edits;
+/// the modem phonebook and chat-macro lanes belonged to the unimplemented
+/// retail transports.
+struct MenuTextEditor {
+    slot: usize,
+    editor: PilotNameLineEditor,
 }
 
 impl MenuTextEditor {
     fn pilot(slot: usize, career: &CareerImage) -> Self {
-        Self::Pilot {
+        Self {
             slot,
             editor: PilotNameLineEditor::new(&career.pilot_names[slot]),
         }
     }
 
-    fn phonebook(slot: usize, career: &CareerImage) -> Self {
-        Self::Phonebook {
-            slot,
-            editor: PhonebookLineEditor::new(&career.phonebook[slot]),
-        }
-    }
-
-    fn chat_macro(slot: usize, career: &CareerImage) -> Self {
-        Self::ChatMacro {
-            slot,
-            editor: ChatMacroLineEditor::new(&career.chat_macros[slot]),
-        }
-    }
-
     fn handle_input(&mut self, input: LineEditorInput) -> LineEditorState {
-        match self {
-            Self::Pilot { editor, .. } => editor.handle_input(input),
-            Self::Phonebook { editor, .. } => editor.handle_input(input),
-            Self::ChatMacro { editor, .. } => editor.handle_input(input),
-        }
+        self.editor.handle_input(input)
     }
 
     /// Live fixed-width text substituted into the record line currently
     /// being edited. Inactive fill cells remain spaces so the cursor cell is
     /// visible even when the oracle editor has blanked the field on entry.
     fn replacement_for(&self, record_name: &str, slot: usize) -> Option<String> {
-        let (bytes, cursor, matches) = match self {
-            Self::Pilot { slot: edit_slot, editor } => (
-                editor.bytes().as_slice(),
-                editor.cursor(),
-                record_name == "NAME" && *edit_slot == slot,
-            ),
-            Self::Phonebook { slot: edit_slot, editor } => (
-                editor.bytes().as_slice(),
-                editor.cursor(),
-                record_name == "PHON" && *edit_slot == slot,
-            ),
-            Self::ChatMacro { slot: edit_slot, editor } => (
-                editor.bytes().as_slice(),
-                editor.cursor(),
-                record_name == "CMAC" && *edit_slot == slot,
-            ),
-        };
-        if !matches {
+        if record_name != "NAME" || self.slot != slot {
             return None;
         }
+        let cursor = self.editor.cursor();
         Some(
-            bytes
+            self.editor
+                .bytes()
                 .iter()
                 .enumerate()
                 .map(|(index, byte)| {
@@ -196,88 +152,11 @@ impl MenuTextEditor {
     /// lane. Cancelled and unfinished edits return false and leave the image
     /// untouched, matching the oracle modal's ESC-restore behavior.
     fn commit(self, career: &mut CareerImage) -> bool {
-        match self {
-            Self::Pilot { slot, editor } => commit_pilot_line_editor(career, slot, &editor),
-            Self::Phonebook { slot, editor } => {
-                if editor.state() != LineEditorState::Accepted {
-                    return false;
-                }
-                career.phonebook[slot] = *editor.bytes();
-                true
-            }
-            Self::ChatMacro { slot, editor } => {
-                if editor.state() != LineEditorState::Accepted {
-                    return false;
-                }
-                career.chat_macros[slot] = *editor.bytes();
-                true
-            }
-        }
+        commit_pilot_line_editor(career, self.slot, &self.editor)
     }
 }
 
-/// Which generated multiplayer lane the screen is showing. Interactive
-/// retail `>MULT<` rows navigate to their real MNU submenu records instead;
-/// `Choose` and the transport mirrors remain capture/debug fallbacks for
-/// environments without those records. `Rust` is the implemented cg-server
-/// browse/join/lobby client - all new-protocol work lives there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MpLane {
-    Choose,
-    NovaWorld,
-    Ipix,
-    Modem,
-    Serial,
-    Rust,
-}
-
-/// Asset-missing capture fallback mirroring the selectable rows of each
-/// `>MNOV<`/`>MIPX<`/`>PHON<`/`>MSER<` record, `Back` last. Interactive
-/// builds with the retail MNU archive use the real script records instead.
-fn mp_transport_rows(lane: MpLane) -> &'static [&'static str] {
-    match lane {
-        MpLane::NovaWorld => &["Browser", "NovaWorld Client", "Connect", "Back"],
-        MpLane::Ipix => &["Join an IPX Game", "Host an IPX Game", "Back"],
-        MpLane::Modem => &["Wait for Call", "Back"],
-        MpLane::Serial => &[
-            "COM1",
-            "COM2",
-            "COM3",
-            "COM4",
-            "Join a Serial Game",
-            "Host a Serial Game",
-            "Back",
-        ],
-        _ => &["Back"],
-    }
-}
-
-/// Retail record title for a transport lane (`>MNOV<` is "NovaWorld",
-/// `>MIPX<` is "IPX Network", and so on).
-fn mp_transport_title(lane: MpLane) -> &'static str {
-    match lane {
-        MpLane::NovaWorld => "NovaWorld",
-        MpLane::Ipix => "IPX Network",
-        MpLane::Modem => "Modem",
-        MpLane::Serial => "Serial",
-        _ => "Multiplayer",
-    }
-}
-
-/// `mp_selected` index of a transport's row in the war-games list -
-/// BACK returns the highlight to the row the player came from.
-fn mp_choose_index(lane: MpLane) -> usize {
-    match lane {
-        MpLane::Rust => 0,
-        MpLane::NovaWorld => 1,
-        MpLane::Ipix => 2,
-        MpLane::Modem => 3,
-        MpLane::Serial => 4,
-        MpLane::Choose => 0,
-    }
-}
-
-/// Rust-lane wizard stage: server entry → auto-fetched lobby list → join.
+/// Multiplayer wizard stage: server entry → auto-fetched lobby list → join.
 /// The lobby id is an implementation detail carried in `lobby_id`; the
 /// player only ever selects a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,11 +194,6 @@ struct MpJoin {
     /// Server-assigned id of the lobby picked in the List stage.
     lobby_id: u32,
     stage: MpStage,
-    lane: MpLane,
-    /// `true` when the lane was launched straight from a script record
-    /// (a `>MULT<` row): the lane's outermost BACK returns to that
-    /// record instead of the war-games hub.
-    exit_to_script: bool,
     /// Effective lobby gameplay tuning profile mirrored from
     /// `LOBBY_STATE.gameplay_tuning` / `JoinAccept.modifiers.tuning` for
     /// the waiting-lobby display. `None` is stock; display only - the
@@ -1195,17 +1069,6 @@ fn probe_training_missions(assets: &mut Vfs) -> Vec<String> {
     missions
 }
 
-/// Decode a fixed-width oracle string lane. Bytes are left-aligned text
-/// followed by 0x1e fill or NUL; high bytes are preserved lossily only for
-/// presentation (the retail tables are ASCII in practice).
-fn fixed_oracle_string(bytes: &[u8]) -> String {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == STRING_FILL || *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
 /// Replace the first run of x placeholder characters in an MNU fixed-table
 /// line with runtime string contents, preserving any prefix/suffix escapes.
 fn replace_x_placeholder(label: &str, replacement: &str) -> String {
@@ -1613,17 +1476,11 @@ impl GameApp {
         // with FONTMGR glyph-pair bytes in the high/control range, so the
         // parser uses the lossless byte-to-scalar decode rather than UTF-8
         // lossy replacement. The NoVa trailer step is a no-op for this file.
-        let mut mnu = assets
+        let mnu = assets
             .extract("WC3.MNU")
             .ok()
             .flatten()
             .map(|bytes| fontmgr::MnuTables::parse(&fontmgr::decode_script_bytes(&bytes)));
-        // Host extension: the cg-server connect row joins the retail
-        // `>MULT<` war-games list so it sits beside the transport
-        // entries rather than behind them.
-        if let Some(tables) = mnu.as_mut() {
-            fontmgr::inject_multiplayer_server_row(tables);
-        }
         let mission_token = training_missions
             .first()
             .cloned()

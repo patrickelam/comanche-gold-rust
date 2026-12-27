@@ -162,16 +162,14 @@ use super::*;
     }
 
     #[test]
-    fn rust_server_entry_defaults_to_connect_row() {
+    fn multiplayer_entry_parks_on_the_connect_row() {
         let mut app = test_app();
         app.enter_multiplayer();
 
-        app.update_multiplayer(&key_tap(Key::Enter));
-
         let join = app.mp.as_ref().expect("multiplayer join state");
-        assert_eq!(join.lane, MpLane::Rust);
         assert_eq!(join.stage, MpStage::Server);
         assert_eq!(app.mp_selected, GameApp::MP_SERVER_CONNECT_ROW);
+        assert_eq!(app.screen, MenuScreen::Multiplayer);
     }
 
     #[test]
@@ -182,7 +180,6 @@ use super::*;
         let mut app = test_app();
         app.enter_multiplayer();
         let mut join = app.mp.take().unwrap();
-        join.lane = MpLane::Rust;
         join.stage = MpStage::Server;
         join.server = "server.test:9170".to_string();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -248,7 +245,6 @@ use super::*;
         app.save_files.career.set_pilot_name(2, b"Stinger");
         app.enter_multiplayer();
         let mut join = app.mp.take().unwrap();
-        join.lane = MpLane::Rust;
         join.stage = MpStage::List;
         join.server = addr;
         join.lobbies = vec![crate::net_client::LobbySummary {
@@ -341,7 +337,6 @@ use super::*;
         app.save_files.career.set_pilot_name(2, b"Stinger");
         app.enter_multiplayer();
         let mut join = app.mp.take().unwrap();
-        join.lane = MpLane::Rust;
         join.stage = MpStage::List;
         join.server = addr;
         join.lobbies = vec![crate::net_client::LobbySummary {
@@ -377,7 +372,6 @@ use super::*;
         let mut app = test_app();
         app.enter_multiplayer();
         let mut join = app.mp.take().unwrap();
-        join.lane = MpLane::Rust;
         join.server = "127.0.0.1:9".to_string();
 
         fetch_mp_lobbies(&mut join);
@@ -387,83 +381,27 @@ use super::*;
     }
 
     #[test]
-    fn retail_transport_rows_enter_script_records_and_cgsv_stays_tcp_lane() {
+    fn war_games_row_enters_the_server_connect_screen_directly() {
         let mut app = test_app();
         app.mnu = Some(fontmgr::MnuTables::parse(
-            ">MULT<\n\
-             NovaWorld~NOV0\n\
-             IPX Network~IPX1\n\
-             Modem~MOD3\n\
-             Serial~SER4\n\
-             Comanche Gold Server~CGSV\n\
+            ">MAIN<\n\
+             Multi-Player War Games~MULT\n\
              <\n\
-             >MNOV<\n|oNovaWorld\n<\n\
-             >MIPX<\n|oIPX Network\n<\n\
-             >PHON<\n|oModem\n<\n\
-             >MSER<\n|oSerial\n<\n\
-             >CMAC<\n|oUser Definable Text Chat Macros\n<\n",
+             >MULT<\n|oMulti-Player War Games\n<\n",
         ));
-        app.screen = MenuScreen::Script("MULT".to_string());
-        app.script_stack = vec!["NAME".to_string(), "MAIN".to_string(), "MULT".to_string()];
+        app.screen = MenuScreen::Script("MAIN".to_string());
+        app.script_stack = vec!["NAME".to_string(), "MAIN".to_string()];
 
-        for (token, record) in [
-            ("NOV0", "MNOV"),
-            ("IPX1", "MIPX"),
-            ("MOD3", "PHON"),
-            ("SER4", "MSER"),
-        ] {
-            let action = fontmgr::MenuAction::Token(token.to_string());
-            assert_eq!(app.activate_script_action(&action, "MULT"), (true, false));
-            assert_eq!(app.screen, MenuScreen::Script(record.to_string()));
-            assert_eq!(app.script_stack.last().map(String::as_str), Some(record));
-            app.script_back();
-            assert_eq!(app.screen, MenuScreen::Script("MULT".to_string()));
-        }
+        let action = fontmgr::MenuAction::Token("MULT".to_string());
+        assert_eq!(app.activate_script_action(&action, "MAIN"), (true, false));
 
-        let action = fontmgr::MenuAction::Token("CMAC".to_string());
-        assert_eq!(app.activate_script_action(&action, "MULT"), (true, false));
-        assert_eq!(app.screen, MenuScreen::Script("CMAC".to_string()));
-        app.script_back();
-
-        let action = fontmgr::MenuAction::Token("CGSV".to_string());
-        assert_eq!(app.activate_script_action(&action, "MULT"), (true, false));
         assert_eq!(app.screen, MenuScreen::Multiplayer);
         let join = app.mp.as_ref().expect("cg-server join state");
-        assert_eq!(join.lane, MpLane::Rust);
-        assert!(join.exit_to_script);
+        assert_eq!(join.stage, MpStage::Server);
         assert_eq!(app.mp_selected, GameApp::MP_SERVER_CONNECT_ROW);
-    }
-
-    #[test]
-    fn retail_transport_leaves_report_honest_unimplemented_notices() {
-        let mut app = test_app();
-        for (record, token, transport) in [
-            ("MNOV", "NEJ1", "NOVAWORLD"),
-            ("MIPX", "NEH1", "IPX"),
-            ("PHON", "ANSW", "MODEM"),
-            ("MSER", "NEJ4", "SERIAL"),
-        ] {
-            let action = fontmgr::MenuAction::Token(token.to_string());
-            assert_eq!(app.activate_script_action(&action, record), (true, false));
-            assert_eq!(
-                app.notice.as_deref(),
-                Some(format!("{transport} TRANSPORT NOT IMPLEMENTED - NO SESSION STARTED").as_str())
-            );
-        }
-
-        let action = fontmgr::MenuAction::Token("DISC".to_string());
-        assert_eq!(app.activate_script_action(&action, "MIPX"), (true, false));
-        assert_eq!(
-            app.notice.as_deref(),
-            Some("NO RETAIL TRANSPORT CONNECTION IS ACTIVE")
-        );
-
-        let action = fontmgr::MenuAction::Token("MP01".to_string());
-        assert_eq!(app.activate_script_action(&action, "MP01"), (true, false));
-        assert_eq!(
-            app.notice.as_deref(),
-            Some("MULTIPLAYER MISSION VOTING REQUIRES RETAIL TRANSPORT")
-        );
+        // The MULT record is never pushed, so the script stack top stays
+        // MAIN - the server screen's outermost BACK lands there directly.
+        assert_eq!(app.script_stack.last().map(String::as_str), Some("MAIN"));
     }
 
     #[test]
@@ -478,83 +416,6 @@ use super::*;
             assert_eq!(app.menu_vars.get(name), value);
         }
         assert_eq!(app.save_files.prefs.bytes, app.menu_vars.bytes());
-    }
-
-    #[test]
-    fn phonebook_enter_edit_commits_fixed_width_entry_and_persists() {
-        let dir = user_test_dir("phonebook-edit");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = GameApp::new(Vfs::new(), dir.clone());
-        app.mnu = Some(fontmgr::MnuTables::parse(
-            ">PHON<\n\
-             xxxxxxxxxxxxxxxxxxxx~PL00\n\
-             xxxxxxxxxxxxxxxxxxxx~PL01\n\
-             <\n",
-        ));
-        app.screen = MenuScreen::Script("PHON".to_string());
-        app.script_stack = vec!["NAME".to_string(), "MAIN".to_string(), "MULT".to_string(), "PHON".to_string()];
-
-        // ENTER on an inactive phonebook row is the oracle's edit verb too.
-        app.update_script_menu("PHON", &key_tap(Key::Enter));
-        assert!(app.menu_text_editor.is_some());
-        app.update_script_menu("PHON", &key_tap(Key::Escape));
-        assert!(app.menu_text_editor.is_none());
-        assert!(app.save_files.career.phonebook[0]
-            .iter()
-            .all(|byte| *byte == STRING_FILL));
-
-        app.update_script_menu("PHON", &key_tap(Key::Delete));
-        assert!(app.menu_text_editor.is_some());
-        let typing = InputState {
-            events: vec![Key::Digit5, Key::Digit5, Key::Digit5, Key::Enter],
-            ..Default::default()
-        };
-        app.update_script_menu("PHON", &typing);
-
-        assert!(app.menu_text_editor.is_none());
-        let mut expected = [STRING_FILL; 20];
-        expected[..3].copy_from_slice(b"555");
-        assert_eq!(app.save_files.career.phonebook[0], expected);
-        let loaded = savefiles::load(&dir);
-        assert_eq!(loaded.career.phonebook[0], expected);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn chat_macro_delete_edit_uses_shifted_ascii_and_enter_returns_to_mult() {
-        let dir = user_test_dir("chat-macro-edit");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = GameApp::new(Vfs::new(), dir.clone());
-        app.mnu = Some(fontmgr::MnuTables::parse(
-            ">CMAC<\n\
-             xxxxxxxxxxxxxxxxxxxxxxxxxxxx~PL00\n\
-             xxxxxxxxxxxxxxxxxxxxxxxxxxxx~PL01\n\
-             xxxxxxxxxxxxxxxxxxxxxxxxxxxx~PL02\n\
-             <\n\
-             >MULT<\n|oMulti-Player War Games\n<\n",
-        ));
-        app.screen = MenuScreen::Script("CMAC".to_string());
-        app.script_stack = vec!["NAME".to_string(), "MAIN".to_string(), "MULT".to_string(), "CMAC".to_string()];
-        app.selected = 2;
-
-        app.update_script_menu("CMAC", &key_tap(Key::Delete));
-        assert!(app.menu_text_editor.is_some());
-        let typing = InputState {
-            pressed: vec![Key::ShiftLeft],
-            events: vec![Key::KeyA, Key::KeyB, Key::Enter],
-            ..Default::default()
-        };
-        app.update_script_menu("CMAC", &typing);
-
-        let mut expected = [STRING_FILL; 28];
-        expected[..2].copy_from_slice(b"AB");
-        assert_eq!(app.save_files.career.chat_macros[2], expected);
-
-        // Once the modal editor has closed, ENTER on a macro row is the
-        // oracle record terminator rather than a second edit verb.
-        app.update_script_menu("CMAC", &key_tap(Key::Enter));
-        assert_eq!(app.screen, MenuScreen::Script("MULT".to_string()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

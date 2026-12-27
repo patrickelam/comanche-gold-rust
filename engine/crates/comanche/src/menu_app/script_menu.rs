@@ -27,37 +27,6 @@ impl GameApp {
                         }
                     }
                 }
-                if current_record == "PHON" {
-                    if let Some(slot) = parse_pl_slot(token) {
-                        if slot < self.save_files.career.phonebook.len() {
-                            if self.save_files.career.phonebook[slot][0] == STRING_FILL {
-                                // The oracle phonebook loop treats ENTER on an
-                                // inactive entry exactly like `_DEL`: it opens
-                                // the 20-byte line editor rather than dialing.
-                                self.menu_text_editor = Some(MenuTextEditor::phonebook(
-                                    slot,
-                                    &self.save_files.career,
-                                ));
-                            } else {
-                                self.notice = Some(
-                                    "MODEM TRANSPORT NOT IMPLEMENTED - NO CALL DIALED".to_string(),
-                                );
-                            }
-                            return (true, false);
-                        }
-                    }
-                }
-                if current_record == "CMAC" {
-                    if let Some(slot) = parse_pl_slot(token) {
-                        if slot < self.save_files.career.chat_macros.len() {
-                            // In the oracle CMAC loop ENTER on a macro row is
-                            // not an edit verb (`DEL` is); it ends that record
-                            // invocation and returns to the multiplayer root.
-                            self.script_back();
-                            return (true, false);
-                        }
-                    }
-                }
                 if current_record == "USER" && self.activate_user_menu_token(token) {
                     return (true, false);
                 }
@@ -101,68 +70,12 @@ impl GameApp {
                         self.enter_user_missions();
                         return (true, false);
                     }
-                    "NOV0" | "IPX1" | "MOD3" | "SER4" => {
-                        // Retail `>MULT<` rows navigate to the actual MNU
-                        // submenu records. Their radio rows are ordinary
-                        // FONTMGR variable writes; only the final connect /
-                        // host / join leaf is a transport operation.
-                        let record = match upper.as_str() {
-                            "NOV0" => "MNOV",
-                            "IPX1" => "MIPX",
-                            "MOD3" => "PHON",
-                            _ => "MSER",
-                        };
-                        self.enter_script_record(record);
-                        return (true, false);
-                    }
-                    "CGSV" => {
-                        // Host extension row injected into `>MULT<`: preserve
-                        // the existing cg-server/TCP lane exactly. It is the
-                        // one implemented network transport and is not part of
-                        // the retail transport tree.
+                    "MULT" => {
+                        // The cg-server/TCP lane is the one implemented
+                        // network transport, so the war-games row jumps
+                        // straight into server connect rather than the
+                        // retail transport picker.
                         self.enter_multiplayer();
-                        if let Some(join) = self.mp.as_mut() {
-                            join.lane = MpLane::Rust;
-                            join.exit_to_script = true;
-                        }
-                        self.mp_selected = Self::MP_SERVER_CONNECT_ROW;
-                        return (true, false);
-                    }
-                    "NEJ1" | "NEH1" | "NEJ4" | "NEH4" | "ANSW" => {
-                        let transport = match current_record {
-                            "MNOV" => "NOVAWORLD",
-                            "MIPX" => "IPX",
-                            "PHON" => "MODEM",
-                            "MSER" => "SERIAL",
-                            _ => "RETAIL NETWORK",
-                        };
-                        self.notice = Some(format!(
-                            "{transport} TRANSPORT NOT IMPLEMENTED - NO SESSION STARTED"
-                        ));
-                        return (true, false);
-                    }
-                    "DISC" => {
-                        self.notice =
-                            Some("NO RETAIL TRANSPORT CONNECTION IS ACTIVE".to_string());
-                        return (true, false);
-                    }
-                    "MP01" | "MP02" | "MP03" | "MP04" | "MP05" | "MP06" | "MP07"
-                    | "MP08" | "MP09"
-                        if current_record == "MP01" =>
-                    {
-                        // MP01..MP09 are lobby mission-vote tokens, not local
-                        // mission launches. Voting is meaningful only after a
-                        // retail transport session exists, which this port does
-                        // not implement.
-                        self.notice = Some(
-                            "MULTIPLAYER MISSION VOTING REQUIRES RETAIL TRANSPORT".to_string(),
-                        );
-                        return (true, false);
-                    }
-                    _ if current_record == "NETX" && upper.starts_with("MIS") => {
-                        self.notice = Some(
-                            "MULTIPLAYER MISSION VOTING REQUIRES RETAIL TRANSPORT".to_string(),
-                        );
                         return (true, false);
                     }
                     _ => {}
@@ -277,12 +190,6 @@ impl GameApp {
                 let editor = match record_name {
                     "NAME" if slot < PILOT_SLOTS => {
                         Some(MenuTextEditor::pilot(slot, &self.save_files.career))
-                    }
-                    "PHON" if slot < self.save_files.career.phonebook.len() => {
-                        Some(MenuTextEditor::phonebook(slot, &self.save_files.career))
-                    }
-                    "CMAC" if slot < self.save_files.career.chat_macros.len() => {
-                        Some(MenuTextEditor::chat_macro(slot, &self.save_files.career))
                     }
                     _ => None,
                 };

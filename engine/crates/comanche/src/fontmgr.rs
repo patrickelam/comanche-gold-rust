@@ -413,46 +413,6 @@ impl MnuTables {
     }
 }
 
-/// Host extension: prepend a `Rust server` item to the retail
-/// `>MULT<` war-games record, token `CGSV`, ahead of the NovaWorld row -
-/// the cg-server connect tops the multiplayer list instead of sitting
-/// behind a transport submenu. The dispatcher routes `CGSV` to the
-/// cg-server lane. Idempotent.
-pub fn inject_multiplayer_server_row(tables: &mut MnuTables) {
-    const TOKEN: &str = "CGSV";
-    let Some(record) = tables.records.iter_mut().find(|r| r.name == "MULT") else {
-        return;
-    };
-    if record
-        .lines
-        .iter()
-        .any(|line| line.token.as_deref() == Some(TOKEN))
-    {
-        return;
-    }
-    let line = MenuLine {
-        raw: "  |gRust server  ~CGSV".to_string(),
-        label: "  |gRust server  ".to_string(),
-        token: Some(TOKEN.to_string()),
-        action: Some(MenuAction::Token(TOKEN.to_string())),
-    };
-    // First transport row wins the top slot; the Serial anchor remains
-    // the fallback for record variants that lack the earlier rows.
-    let at = record
-        .lines
-        .iter()
-        .position(|line| line.token.as_deref() == Some("NOV0"))
-        .or_else(|| {
-            record
-                .lines
-                .iter()
-                .position(|line| line.token.as_deref() == Some("SER4"))
-                .map(|index| index + 1)
-        })
-        .unwrap_or(record.lines.len());
-    record.lines.insert(at, line);
-}
-
 /// Host extension: insert an `Options` item into the retail `>MAIN<`
 /// post-callsign top-level record, token `OPTS`, directly before
 /// `Comanche Overview` - below Multi-Player War Games, above the
@@ -1460,30 +1420,6 @@ mod tests {
                 op: Some((b'+', 7)),
             })
         );
-    }
-
-    #[test]
-    fn multiplayer_server_row_injects_first_once() {
-        let script = ">MULT<\n|.|1|oMulti-Player War Games\n|<|-\n  |gNovaWorld  ~NOV0\n  |gIPX Network  ~IPX1\n  |gModem  ~MOD3\n  |gSerial  ~SER4\n|-\n  |rDefine Chat Macros  ~CMAC\n<\n";
-        let mut tables = MnuTables::parse(script);
-        inject_multiplayer_server_row(&mut tables);
-        inject_multiplayer_server_row(&mut tables);
-        let record = tables.record("MULT").expect("MULT record");
-        let tokens: Vec<Option<&str>> = record
-            .lines
-            .iter()
-            .map(|line| line.token.as_deref())
-            .collect();
-        let novaworld = tokens.iter().position(|t| *t == Some("NOV0")).unwrap();
-        assert_eq!(tokens[novaworld - 1], Some("CGSV"));
-        assert_eq!(
-            tokens.iter().filter(|t| **t == Some("CGSV")).count(),
-            1,
-            "injection is idempotent"
-        );
-        let injected = &record.lines[novaworld - 1];
-        assert!(injected.label.contains("Rust server"));
-        assert_eq!(injected.action, Some(MenuAction::Token("CGSV".to_string())));
     }
 
     #[test]

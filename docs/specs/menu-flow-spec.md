@@ -231,12 +231,13 @@ is required:
 Browser/client selection writes the two-letter `BA` variable and COM-port
 selection writes `AA`; these are ordinary menu-variable writes persisted in
 the `C3.SAV` image. The connect/host/join/answer leaves are the transport
-operations. In the Rust host those leaves display explicit
-transport-unimplemented notices rather than navigating to a dead generated
-stub: NovaWorld, IPX, modem, serial, mission voting, and disconnect have no
-retail-compatible wire session. The implemented cg-server/TCP lane remains
-a host extension row in `>MULT<` and is intentionally outside the retail
-transport tree.
+operations. The Rust host implements none of the retail transports, so it
+does not navigate this subtree at all: the `~MULT` row in `>MAIN<` jumps
+directly into the cg-server/TCP connect screen (server entry, lobby
+browser, joined-lobby ready room), and BACK from that screen returns to
+`>MAIN<`. The `>MULT<` record and the `MNOV`/`MIPX`/`PHON`/`MSER`/`CMAC`
+records remain in the retail script data but are unreachable interactively,
+and the phonebook/chat-macro fixed-width editors are not carried.
 
 ### 3.2 User missions (`~USER`)
 

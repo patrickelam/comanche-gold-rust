@@ -1969,7 +1969,7 @@ mod tests {
         );
         assert_eq!(
             overlay.item_count(),
-            40,
+            39,
             "retail X=0 hides the final BAR5 category; the host-only Cheats rows are visible"
         );
         assert_eq!(
@@ -2008,7 +2008,7 @@ mod tests {
         let enabled = PauseOverlay::new(true);
         assert_eq!(enabled.categories().len(), 7);
         assert_eq!(enabled.categories().last().unwrap().label, " Edit ");
-        assert_eq!(enabled.item_count(), 43);
+        assert_eq!(enabled.item_count(), 42);
         assert_eq!(
             enabled.dispatch.lookup("SMIS"),
             Some(&PauseCommand::SaveMissionObjects),

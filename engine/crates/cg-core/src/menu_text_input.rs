@@ -219,17 +219,8 @@ impl<const WIDTH: usize> LineEditor<WIDTH> {
     }
 }
 
-/// Modem phonebook fixed text width in the career image.
-pub const PHONEBOOK_TEXT_WIDTH: usize = 20;
-/// Chat-macro fixed text width in the career image.
-pub const CHAT_MACRO_TEXT_WIDTH: usize = 28;
-
 /// Roster editor width alias matching the ten 12-byte pilot-name fields.
 pub type PilotNameLineEditor = LineEditor<PILOT_NAME_LEN>;
-/// Modem phonebook editor width alias.
-pub type PhonebookLineEditor = LineEditor<PHONEBOOK_TEXT_WIDTH>;
-/// Chat-macro editor width alias.
-pub type ChatMacroLineEditor = LineEditor<CHAT_MACRO_TEXT_WIDTH>;
 
 /// Commit an accepted roster edit using `pilot_name_edit_commit` semantics:
 /// the edited fixed-width bytes become the pilot name and the pilot record is

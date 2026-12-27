@@ -105,43 +105,25 @@ impl GameApp {
             let mut label = line.label.clone();
             if let Some(fontmgr::MenuAction::Token(token)) = &line.action {
                 if let Some(slot) = parse_pl_slot(token) {
-                    let replacement = if let Some(editing) = self
-                        .menu_text_editor
-                        .as_ref()
-                        .and_then(|editor| editor.replacement_for(record.name.as_str(), slot))
-                    {
-                        editing
-                    } else {
-                        match record.name.as_str() {
-                            "NAME" => {
-                                // Empty roster slots render as blank rows in
-                                // the oracle captures - the x-run collapses
-                                // to nothing rather than a placeholder.
-                                self.save_files.career.pilot_name(slot)
-                            }
-                            "PHON" => self
-                                .save_files
-                                .career
-                                .phonebook
-                                .get(slot)
-                                .map(|entry| fixed_oracle_string(entry))
-                                .unwrap_or_default(),
-                            "CMAC" => self
-                                .save_files
-                                .career
-                                .chat_macros
-                                .get(slot)
-                                .map(|entry| fixed_oracle_string(entry))
-                                .unwrap_or_default(),
-                            _ => String::new(),
-                        }
-                    };
-                    if !matches!(record.name.as_str(), "NAME" | "PHON" | "CMAC") {
-                        // LOOK and multiplayer tables retain their filler x
-                        // slots until networking supplies player names.
-                    } else {
+                    if record.name.as_str() == "NAME" {
+                        let replacement = if let Some(editing) = self
+                            .menu_text_editor
+                            .as_ref()
+                            .and_then(|editor| editor.replacement_for(record.name.as_str(), slot))
+                        {
+                            editing
+                        } else {
+                            // Empty roster slots render as blank rows in
+                            // the oracle captures - the x-run collapses
+                            // to nothing rather than a placeholder.
+                            self.save_files.career.pilot_name(slot)
+                        };
                         label = replace_x_placeholder(&label, &replacement);
                     }
+                    // Every other PL-token table (the retail modem phonebook,
+                    // chat macros, LOOK multiplayer fillers) is unreachable
+                    // with the transcript tree trimmed to the cg-server lane;
+                    // their filler x slots render as authored.
                 }
             }
             let initial_font_digit = font_digit;

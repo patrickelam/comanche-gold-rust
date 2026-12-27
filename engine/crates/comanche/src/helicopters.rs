@@ -108,7 +108,7 @@ mod tests {
     fn comanche_is_row_zero_with_stock_profile() {
         let registry = load_helicopter_registry();
         assert_eq!(registry[0].id, COMANCHE_ID);
-        assert_eq!(registry[0].profile, VehicleProfile::COMANCHE);
+        assert_eq!(registry[0].profile, (cg_aircraft::ROSTER[0].profile)());
     }
 
     #[test]

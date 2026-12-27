@@ -21,10 +21,8 @@ impl GameApp {
     /// the selectable set always agree.
     const MP_LIST_WINDOW: usize = 9;
 
-    /// Entry point for the host's implemented cg-server/TCP lane. Retail
-    /// NovaWorld/IPX/modem/serial rows navigate to their MNU script records
-    /// instead of entering this generated screen; the `Choose` lane remains
-    /// as a capture fallback and debugging surface. The TCP transport covers
+    /// Entry point for the cg-server/TCP lane, reached directly from the
+    /// duty roster's Multi-Player War Games row. The TCP transport covers
     /// host-vs-join through the server-assigned lobby id.
     pub(crate) fn enter_multiplayer(&mut self) {
         let pilot = self.selected_pilot();
@@ -50,68 +48,35 @@ impl GameApp {
             list_top: 0,
             lobby_id: 0,
             stage: MpStage::Server,
-            lane: MpLane::Choose,
-            exit_to_script: false,
             tuning: None,
             death_policy: "manual_respawn".to_string(),
             installed_mission_version: 0,
             list_job: None,
             join_job: None,
         });
-        self.mp_selected = 0;
+        self.mp_selected = Self::MP_SERVER_CONNECT_ROW;
         self.screen = MenuScreen::Multiplayer;
         self.notice = None;
     }
 
     /// Headless-capture driver for the multiplayer screen's sub-states,
-    /// reached through the `debug-menu` pseudo-records (`MP-CHOOSE`,
-    /// `MP-ORACLE`, `MP-SERVER`, `MP-LIST[@addr]`, and
-    /// `MP-LOBBY@addr/lobby_id/name`). The `LIST@`/`LOBBY@` forms talk to
-    /// a live cg-server so captures exercise the real fetch/JOIN path;
-    /// the bare `LIST` form seeds representative rows instead.
+    /// reached through the `debug-menu` pseudo-records (`MP-SERVER`,
+    /// `MP-LIST[@addr]`, and `MP-LOBBY@addr/lobby_id/name`). The
+    /// `LIST@`/`LOBBY@` forms talk to a live cg-server so captures exercise
+    /// the real fetch/JOIN path; the bare `LIST` form seeds representative
+    /// rows instead.
     pub(crate) fn capture_multiplayer(&mut self, spec: &str) {
-        // Prefer the real retail script records when the MNU archive entry
-        // is available. The generated transport mirrors below remain only
-        // as an asset-missing capture fallback; interactive navigation uses
-        // MNOV/MIPX/PHON/MSER directly.
-        let retail_record = match spec {
-            "ORACLE" | "IPIX" => Some("MIPX"),
-            "NOVAWORLD" => Some("MNOV"),
-            "MODEM" => Some("PHON"),
-            "SERIAL" => Some("MSER"),
-            _ => None,
-        };
-        if let Some(record) = retail_record {
-            if self
-                .mnu
-                .as_ref()
-                .and_then(|mnu| mnu.record(record))
-                .is_some()
-            {
-                self.enter_script_record(record);
-                return;
-            }
-        }
         self.enter_multiplayer();
         let Some(join) = self.mp.as_mut() else {
             return;
         };
         match spec {
-            "CHOOSE" => {}
-            // Fallback mirrors used only when the retail MNU record is
-            // unavailable in the capture environment.
-            "ORACLE" | "IPIX" => join.lane = MpLane::Ipix,
-            "NOVAWORLD" => join.lane = MpLane::NovaWorld,
-            "MODEM" => join.lane = MpLane::Modem,
-            "SERIAL" => join.lane = MpLane::Serial,
             "SERVER" => {
-                join.lane = MpLane::Rust;
                 join.stage = MpStage::Server;
                 self.mp_selected = Self::MP_SERVER_CONNECT_ROW;
             }
             _ => {
                 if spec == "LIST" || spec.starts_with("LIST@") {
-                    join.lane = MpLane::Rust;
                     join.stage = MpStage::List;
                     if let Some(addr) = spec.strip_prefix("LIST@") {
                         join.server = addr.to_string();
@@ -158,7 +123,6 @@ impl GameApp {
                     let addr = parts.next().unwrap_or_default().to_string();
                     let lobby_id = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     let name = parts.next().unwrap_or("player").to_string();
-                    join.lane = MpLane::Rust;
                     join.server = addr;
                     join.name = name;
                     join.lobby_id = lobby_id;
@@ -177,101 +141,58 @@ impl GameApp {
             self.back();
             return;
         };
-        match join.lane {
-            MpLane::Choose => {
-                // The retail `>MULT<` "Multi-Player War Games" rows plus
-                // the cg-server entry - the port's one implemented
-                // transport. `Define Chat Macros` stays reachable through
-                // the script record itself.
-                const ROWS: usize = 6;
-                if input::action_edge(input, &self.keybinds, MENU_UP) {
-                    self.mp_selected = (self.mp_selected + ROWS - 1) % ROWS;
-                }
-                if input::action_edge(input, &self.keybinds, MENU_DOWN) {
-                    self.mp_selected = (self.mp_selected + 1) % ROWS;
-                }
-                if input::action_edge(input, &self.keybinds, MENU_BACK) {
-                    self.back();
-                    return;
-                }
-                if input::action_edge(input, &self.keybinds, MENU_ACCEPT) {
-                    let mut next_selected = 0;
-                    match self.mp_selected {
-                        0 => {
-                            join.lane = MpLane::Rust;
-                            join.stage = MpStage::Server;
-                            next_selected = Self::MP_SERVER_CONNECT_ROW;
-                        }
-                        1 => join.lane = MpLane::NovaWorld,
-                        2 => join.lane = MpLane::Ipix,
-                        3 => join.lane = MpLane::Modem,
-                        4 => join.lane = MpLane::Serial,
-                        _ => {
-                            self.back();
-                            return;
+        self.poll_mp_network_jobs(&mut join);
+        if join.editing.is_some() {
+            let editing_server = join.client.is_none() && join.stage == MpStage::Server;
+            let target = if editing_server {
+                &mut join.server
+            } else {
+                &mut join.name
+            };
+            let mut committed = false;
+            for key in input.events.iter().copied() {
+                match key {
+                    Key::Escape => join.editing = None,
+                    Key::Enter | Key::NumpadEnter => {
+                        join.editing = None;
+                        committed = true;
+                    }
+                    Key::Backspace => {
+                        target.pop();
+                    }
+                    _ => {
+                        if let Some(byte) = mp_key_ascii(key) {
+                            if target.len() < 63 {
+                                target.push(byte as char);
+                            }
                         }
                     }
-                    self.mp_selected = next_selected;
                 }
             }
-            lane @ (MpLane::NovaWorld | MpLane::Ipix | MpLane::Modem | MpLane::Serial) => {
-                self.update_mp_transport(&mut join, input, lane);
-            }
-            MpLane::Rust => {
-                self.poll_mp_network_jobs(&mut join);
-                if join.editing.is_some() {
-                    let editing_server = join.client.is_none() && join.stage == MpStage::Server;
-                    let target = if editing_server {
-                        &mut join.server
-                    } else {
-                        &mut join.name
-                    };
-                    let mut committed = false;
-                    for key in input.events.iter().copied() {
-                        match key {
-                            Key::Escape => join.editing = None,
-                            Key::Enter | Key::NumpadEnter => {
-                                join.editing = None;
-                                committed = true;
-                            }
-                            Key::Backspace => {
-                                target.pop();
-                            }
-                            _ => {
-                                if let Some(byte) = mp_key_ascii(key) {
-                                    if target.len() < 63 {
-                                        target.push(byte as char);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Committing the server field locks it in and fires the
-                    // automatic lobby fetch - the player never asks for it.
-                    if committed && editing_server && !join.server.trim().is_empty() {
-                        fetch_mp_lobbies(&mut join);
-                    } else if committed && !editing_server {
-                        let name = if join.name.trim().is_empty() {
-                            "player".to_string()
-                        } else {
-                            join.name.trim().to_string()
-                        };
-                        join.name = name.clone();
-                        if let Some(client) = join.client.as_mut() {
-                            if let Err(error) = client.set_player_name(&name) {
-                                join.status = error;
-                            }
-                        }
-                    }
-                    self.mp = Some(join);
-                    return;
-                }
-                if join.client.is_some() {
-                    self.update_mp_lobby(&mut join, input);
+            // Committing the server field locks it in and fires the
+            // automatic lobby fetch - the player never asks for it.
+            if committed && editing_server && !join.server.trim().is_empty() {
+                fetch_mp_lobbies(&mut join);
+            } else if committed && !editing_server {
+                let name = if join.name.trim().is_empty() {
+                    "player".to_string()
                 } else {
-                    self.update_mp_form(&mut join, input);
+                    join.name.trim().to_string()
+                };
+                join.name = name.clone();
+                if let Some(client) = join.client.as_mut() {
+                    if let Err(error) = client.set_player_name(&name) {
+                        join.status = error;
+                    }
                 }
             }
+            self.mp = Some(join);
+            return;
+        }
+        if join.client.is_some() {
+            self.update_mp_lobby(&mut join, input);
+        } else {
+            self.update_mp_form(&mut join, input);
         }
         if matches!(self.mode, AppMode::Menu) {
             // Loadout selection temporarily swaps the frontend into the
@@ -307,18 +228,12 @@ impl GameApp {
         }
     }
 
-    /// Outermost BACK of the server wizard: back to the launching script
-    /// record for the `>MULT<` server row, or to the war-games hub when
-    /// the wizard was entered through it.
+    /// Outermost BACK of the server wizard: leave the multiplayer screen
+    /// for the script record whose row launched it (the duty roster).
     pub(crate) fn mp_server_exit(&mut self, join: &mut MpJoin) {
         join.list_job = None;
         join.join_job = None;
-        if join.exit_to_script {
-            self.back();
-        } else {
-            join.lane = MpLane::Choose;
-            self.mp_selected = mp_choose_index(MpLane::Rust);
-        }
+        self.back();
     }
 
     /// Normalize the player-facing callsign used by every join path.
@@ -425,11 +340,7 @@ impl GameApp {
         match list_result {
             Some(Ok((server, result))) => {
                 join.list_job = None;
-                if server == join.server
-                    && join.lane == MpLane::Rust
-                    && join.client.is_none()
-                    && join.join_job.is_none()
-                {
+                if server == join.server && join.client.is_none() && join.join_job.is_none() {
                     match result {
                         Ok(lobbies) => {
                             // A reachable host becomes the `[net] server` default.
@@ -473,7 +384,6 @@ impl GameApp {
                 join.join_job = None;
                 if server == join.server
                     && lobby_id == join.lobby_id
-                    && join.lane == MpLane::Rust
                     && join.stage == MpStage::List
                     && join.client.is_none()
                 {
@@ -499,35 +409,6 @@ impl GameApp {
             }
             _ => {}
         }
-    }
-
-    /// Asset-missing capture fallback for a transport submenu. Interactive
-    /// retail navigation uses the real MNU records; this mirror keeps debug
-    /// captures meaningful when those records are unavailable.
-    pub(crate) fn update_mp_transport(&mut self, join: &mut MpJoin, input: &InputState, lane: MpLane) {
-        let rows = mp_transport_rows(lane);
-        if input::action_edge(input, &self.keybinds, MENU_UP) {
-            self.mp_selected = (self.mp_selected + rows.len() - 1) % rows.len();
-        }
-        if input::action_edge(input, &self.keybinds, MENU_DOWN) {
-            self.mp_selected = (self.mp_selected + 1) % rows.len();
-        }
-        let back = input::action_edge(input, &self.keybinds, MENU_BACK);
-        if !back && !input::action_edge(input, &self.keybinds, MENU_ACCEPT) {
-            return;
-        }
-        if back || self.mp_selected == rows.len() - 1 {
-            if join.exit_to_script {
-                // Launched from the `>MULT<` record: return to it (it is
-                // still the top of the script stack).
-                self.back();
-            } else {
-                join.lane = MpLane::Choose;
-                self.mp_selected = mp_choose_index(lane);
-            }
-            return;
-        }
-        join.status = format!("{} LINK NOT IMPLEMENTED", mp_transport_title(lane));
     }
 
     /// LIST stage: lobby rows (scroll window) + REFRESH + BACK. ENTER on a
@@ -759,7 +640,7 @@ impl GameApp {
         let mut client = join.client.take().unwrap();
         match client.poll_start(std::time::Duration::ZERO) {
             Ok(Some(start)) => {
-                // Preserve the join context (server/name/lane) before the
+                // Preserve the join context (server/name) before the
                 // client is consumed by the multiplayer session: a debrief
                 // exit lands back on this lobby screen so the same server
                 // can be rejoined for a rematch - the oracle's command
@@ -776,8 +657,6 @@ impl GameApp {
                     list_top: 0,
                     lobby_id: join.lobby_id,
                     stage: MpStage::List,
-                    lane: join.lane,
-                    exit_to_script: join.exit_to_script,
                     tuning: join.tuning,
                     death_policy: join.death_policy.clone(),
                     installed_mission_version: join.installed_mission_version,
@@ -1008,41 +887,8 @@ impl GameApp {
     /// highlight tracks `mp_selected` exactly.
     pub(crate) fn mp_record_lines(&self, join: &MpJoin) -> Vec<(String, Option<usize>)> {
         let mut lines: Vec<(String, Option<usize>)> = Vec::new();
-        match join.lane {
-            MpLane::Choose => {
-                // Retail `>MULT<` rows plus the cg-server entry; the
-                // retail `Define Chat Macros` row stays on the script
-                // record that fronts this screen.
-                lines.push(("|.|1|oMulti-Player War Games".to_string(), None));
-                lines.push(("|<|-".to_string(), None));
-                for (index, name) in [
-                    "Comanche Gold Server",
-                    "NovaWorld",
-                    "IPX Network",
-                    "Modem",
-                    "Serial",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    lines.push((format!("  |g{name}"), Some(index)));
-                }
-                lines.push(("|-".to_string(), None));
-                lines.push(("  |wBack".to_string(), Some(5)));
-            }
-            lane @ (MpLane::NovaWorld | MpLane::Ipix | MpLane::Modem | MpLane::Serial) => {
-                // Asset-missing capture fallback mirroring the transport
-                // submenu rows; real interactive navigation uses the MNU
-                // records themselves.
-                lines.push((format!("|.|1|o{}", mp_transport_title(lane)), None));
-                lines.push(("|<|-".to_string(), None));
-                let rows = mp_transport_rows(lane);
-                for (index, name) in rows.iter().enumerate() {
-                    let color = if index == rows.len() - 1 { "|w" } else { "|g" };
-                    lines.push((format!("  {color}{name}"), Some(index)));
-                }
-            }
-            MpLane::Rust if join.client.is_none() => match join.stage {
+        match join.client.is_some() {
+            false => match join.stage {
                 MpStage::Server => {
                     lines.push(("|.|1|oComanche Gold Server".to_string(), None));
                     lines.push(("|<|-".to_string(), None));
@@ -1094,7 +940,7 @@ impl GameApp {
                     lines.push(("  |wBack".to_string(), Some(join.lobbies.len() + 1)));
                 }
             },
-            MpLane::Rust => {
+            true => {
                 // Joined-lobby view: the roster mirrors the server's
                 // LOBBY_STATE snapshot; only the action rows are items.
                 let title = join
@@ -1285,74 +1131,6 @@ impl GameApp {
             draw_centered(out, 320, 200, "JOIN STATE UNAVAILABLE", 100, 1, 1);
             return;
         };
-        match join.lane {
-            MpLane::Choose => {
-                draw_centered(out, 320, 200, "MULTI-PLAYER WAR GAMES", 56, 1, 1);
-                let rows = [
-                    "COMANCHE GOLD SERVER",
-                    "NOVAWORLD",
-                    "IPX NETWORK",
-                    "MODEM",
-                    "SERIAL",
-                    "BACK",
-                ];
-                for (row, text) in rows.iter().enumerate() {
-                    let y = 66 + row as i32 * 16;
-                    if row == self.mp_selected {
-                        fill_rect(out, 320, 200, 40, y - 2, 240, 11, 2);
-                        draw_centered(out, 320, 200, text, y, 1, 4);
-                    } else {
-                        draw_centered(
-                            out,
-                            320,
-                            200,
-                            text,
-                            y,
-                            1,
-                            if row == rows.len() - 1 { 2 } else { 1 },
-                        );
-                    }
-                }
-                draw_centered(out, 320, 200, "ENTER SELECT  ESC BACK", 178, 1, 2);
-                return;
-            }
-            lane @ (MpLane::NovaWorld | MpLane::Ipix | MpLane::Modem | MpLane::Serial) => {
-                draw_centered(
-                    out,
-                    320,
-                    200,
-                    &mp_transport_title(lane).to_uppercase(),
-                    48,
-                    1,
-                    1,
-                );
-                draw_centered(out, 320, 200, "RETAIL TRANSPORT", 66, 1, 2);
-                let rows = mp_transport_rows(lane);
-                for (row, text) in rows.iter().enumerate() {
-                    let y = 76 + row as i32 * 16;
-                    if row == self.mp_selected {
-                        fill_rect(out, 320, 200, 40, y - 2, 240, 11, 2);
-                        draw_centered(out, 320, 200, text, y, 1, 4);
-                    } else {
-                        draw_centered(
-                            out,
-                            320,
-                            200,
-                            text,
-                            y,
-                            1,
-                            if row == rows.len() - 1 { 2 } else { 1 },
-                        );
-                    }
-                }
-                draw_centered(out, 320, 200, "ENTER SELECT  ESC BACK", 178, 1, 2);
-                if !join.status.is_empty() {
-                    draw_centered(out, 320, 200, &join.status, 164, 1, 5);
-                }
-                return;
-            }
-            MpLane::Rust => {}
-        }
         if join.client.is_none() {
             match join.stage {
                 MpStage::Server => {

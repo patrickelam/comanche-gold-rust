@@ -102,6 +102,21 @@ pub(crate) fn configured_cockpit_style(vehicle: &cg_core::VehicleProfile) -> Coc
     CockpitStyle::parse(&stem).unwrap_or(CockpitStyle::Comanche)
 }
 
+/// Seat lateral offset for presentation. Normally the flown vehicle's own;
+/// an explicit `--cockpit` override means the user is previewing another
+/// airframe's cockpit (often over a replay recorded with the Comanche), so
+/// the override airframe's seat position comes with it — otherwise the
+/// lateral panel shift and wrap-around edge art never appear in iteration
+/// renders.
+pub(crate) fn effective_seat_lateral(vehicle: &cg_core::VehicleProfile) -> i32 {
+    if let Some(value) = flag_value("--cockpit").or_else(|| flag_value("--cockpit-style")) {
+        if let Some(spec) = cg_aircraft::resolve(&value) {
+            return (spec.profile)().seat_lateral_offset;
+        }
+    }
+    vehicle.seat_lateral_offset
+}
+
 /// Resolve the interactive world renderer. `[enhancements] gpu_renderer`
 /// selects the experimental GPU path; everything else keeps the canonical
 /// CPU default.

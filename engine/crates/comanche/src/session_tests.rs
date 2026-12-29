@@ -75,6 +75,8 @@ fn empty_input() -> InputState {
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     }
 }
 
@@ -84,10 +86,12 @@ fn key_edge_input(key: Key) -> InputState {
         events: vec![key],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     }
 }
 
-fn pad_input(buttons: u32) -> InputState {
+fn pad_input(buttons: u64) -> InputState {
     InputState {
         gamepad: cg_shell::GamepadState {
             connected: true,
@@ -245,6 +249,8 @@ fn mission_scenario_digest_with_renderer(
             events,
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         };
         session.advance(&input);
         max_ordnance = max_ordnance.max(

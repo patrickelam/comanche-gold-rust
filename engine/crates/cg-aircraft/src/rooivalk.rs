@@ -15,7 +15,7 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
 use cg_core::VehicleProfile;
 
@@ -23,6 +23,7 @@ pub const ID: &str = "rooivalk";
 pub const DISPLAY_NAME: &str = "Denel Rooivalk";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(700, 76, 0);
     VehicleProfile {
         model_asset: "ROOIVALK.AI",
         retractable_gear: false,
@@ -53,15 +54,17 @@ pub fn profile() -> VehicleProfile {
         wind_scale: scale(0.95),
         turbulence_scale: scale(0.95),
         ceiling_altitude: 132078633,
-        detection_scale: scale(0.92),
+        detection_scale: scale(0.97),
         sensor_range_scale: scale(1.05),
         gun_azimuth_min: -deg(90.0),
         gun_azimuth_max: deg(90.0),
         gun_elevation_min: -deg(40.0),
         gun_elevation_max: deg(20.0),
+        cannon_rof_scale: scale(1.2),
         disabled_weapons: weapon_toggle::HELLFIRES,
-        store_caps: caps(700, 76, 0),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(16, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -131,20 +134,6 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
             PanelDark,
         ),
     ]);
-    for (x, y) in [
-        (72, 30),
-        (92, 80),
-        (112, 132),
-        (136, 186),
-        (162, 240),
-        (568, 30),
-        (548, 80),
-        (528, 132),
-        (504, 186),
-        (478, 240),
-    ] {
-        elements.push(circle(x, y, 2, Edge));
-    }
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -299,7 +288,7 @@ fn push_right_equipment(elements: &mut Vec<CockpitElement>) {
 /// instruments they are rather than dark pinwheels.
 fn standby_gauge(elements: &mut Vec<CockpitElement>, cx: i32, cy: i32, radius: i32, needle_angle: f32) {
     use Paint::*;
-    elements.push(circle(cx, cy, radius, White));
+    elements.push(circle(cx, cy, radius, Black));
     elements.push(ring(cx, cy, radius, Rubber));
     elements.push(ring(cx, cy, radius - 1, Edge));
     for tick in 0..8 {
@@ -309,25 +298,30 @@ fn standby_gauge(elements: &mut Vec<CockpitElement>, cx: i32, cy: i32, radius: i
         let y0 = cy + (inner as f32 * angle.sin()) as i32;
         let x1 = cx + ((radius - 2) as f32 * angle.cos()) as i32;
         let y1 = cy + ((radius - 2) as f32 * angle.sin()) as i32;
-        elements.push(line(x0, y0, x1, y1, Black));
+        elements.push(line(x0, y0, x1, y1, White));
     }
     let nx = cx + ((radius - 4) as f32 * needle_angle.cos()) as i32;
     let ny = cy + ((radius - 4) as f32 * needle_angle.sin()) as i32;
-    elements.push(line(cx, cy, nx, ny, Black));
-    elements.push(circle(cx, cy, 2, Rubber));
+    elements.push(line(cx, cy, nx, ny, White));
+    elements.push(circle(cx, cy, 2, PanelLight));
 }
 
 fn push_gauge_row(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
     elements.extend([
-        rect(196, 408, 474, 444, PanelDark),
-        outline(196, 408, 474, 444, Edge),
+        rect(180, 420, 460, 456, PanelDark),
+        outline(180, 420, 460, 456, Rubber),
     ]);
-    // Six round standby dials in a neat row, matching the reference's
-    // evenly spaced ivory-face auxiliaries below the display pair.
+    // Five dark-faced standby dials and the blanked second instrument bay.
     for index in 0..6 {
-        let x = 226 + index * 44;
-        standby_gauge(elements, x, 426, 14, -0.8 + index as f32 * 0.55);
+        let x = 210 + index * 44;
+        if index == 1 {
+            elements.push(circle(x, 438, 14, Panel));
+            elements.push(ring(x, 438, 14, Rubber));
+            elements.push(rect(x - 7, 437, x + 7, 439, PanelLight));
+        } else {
+            standby_gauge(elements, x, 438, 14, -0.8 + index as f32 * 0.55);
+        }
     }
 }
 
@@ -336,19 +330,19 @@ fn push_center_console(elements: &mut Vec<CockpitElement>) {
     // The reference floor console is an open dark tunnel with the control
     // stick rising out of it - no busy switch matrix under the displays.
     elements.extend([
-        poly(&[(262, 444), (378, 444), (392, 540), (248, 540)], Black),
-        line(262, 444, 248, 520, Rubber),
-        line(378, 444, 392, 520, Rubber),
+        poly(&[(262, 456), (378, 456), (392, 540), (248, 540)], Black),
+        line(262, 456, 248, 520, Rubber),
+        line(378, 456, 392, 520, Rubber),
         // Stick boot and column, kept low so the grip clears the gauge row.
         circle(320, 500, 16, Rubber),
         ring(320, 500, 16, Black),
         ring(320, 500, 10, Black),
-        thick_line(320, 506, 319, 466, 9, Rubber),
+        thick_line(320, 506, 319, 474, 9, Rubber),
         poly(
-            &[(312, 470), (328, 466), (330, 452), (323, 447), (314, 450), (309, 460)],
+            &[(312, 478), (328, 474), (330, 460), (323, 455), (314, 458), (309, 468)],
             Black,
         ),
-        circle(319, 458, 3, PanelDark),
+        circle(319, 466, 3, PanelDark),
     ]);
 }
 
@@ -409,8 +403,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

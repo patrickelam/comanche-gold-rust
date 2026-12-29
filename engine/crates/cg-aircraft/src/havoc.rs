@@ -16,7 +16,7 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
 use cg_core::VehicleProfile;
 
@@ -24,6 +24,7 @@ pub const ID: &str = "havoc";
 pub const DISPLAY_NAME: &str = "Mi-28 Havoc";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(250, 80, 0);
     VehicleProfile {
         model_asset: "HAVOC.AI",
         retractable_gear: false,
@@ -32,7 +33,7 @@ pub fn profile() -> VehicleProfile {
         base_hardpoints: 20,
         efams_hardpoints: 0,
         hardpoint_count: 4,
-        hull_override: Some(38),
+        hull_override: Some(30),
         disabled_weapons: weapon_toggle::HELLFIRES,
         cannon_sound: "GUN.WAV",
         // habh_bod.3do: chin-gun attachment 7, pylon pair 5/6, outers estimated.
@@ -58,14 +59,15 @@ pub fn profile() -> VehicleProfile {
         ceiling_altitude: 123207680,
         detection_scale: scale(1.04),
         sensor_range_scale: scale(1.1),
-        gun_azimuth_min: -deg(110.0),
-        gun_azimuth_max: deg(110.0),
+        gun_azimuth_min: -deg(100.0),
+        gun_azimuth_max: deg(100.0),
         gun_elevation_min: -deg(40.0),
         gun_elevation_max: deg(13.0),
         cannon_payload: 5,
         cannon_rof_scale: scale(0.9),
-        store_caps: caps(250, 80, 0),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(20, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -88,8 +90,8 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 330,
-    left_display: DesignRect::new(202, 336, 112, 92),
-    right_display: DesignRect::new(326, 336, 112, 92),
+    left_display: DesignRect::new(194, 336, 106, 104),
+    right_display: DesignRect::new(340, 336, 106, 104),
     rotor_instrument_fill_height: true,
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
@@ -97,18 +99,17 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Angular armored greenhouse: converging flat-pane frames at the edges
-    // only. The forward view stays completely open above the HUD - the
-    // reference shows no crossbar or center post, just the wide armored
-    // side panes sweeping in.
-    elements.extend([
-        thick_line(20, 170, 90, 50, 8, Rubber),
-        thick_line(90, 50, 170, 0, 7, Rubber),
-        thick_line(620, 170, 550, 50, 8, Rubber),
-        thick_line(550, 50, 470, 0, 7, Rubber),
-    ]);
-    for (x, y) in [(66, 92), (128, 24), (574, 92), (512, 24)] {
-        elements.push(circle(x, y, 2, Edge));
+    // The armored pillars rake inward to the panel shoulders, then turn
+    // outward along the side glazing instead of ending at the glareshield.
+    for mirror in [false, true] {
+        let x = |value| if mirror { 640 - value } else { value };
+        elements.extend([
+            poly(&[(x(-14), -8), (x(52), -8), (x(151), 335),
+                (x(112), 348), (x(18), 492), (x(-21), 492), (x(70), 334)], Rubber),
+            thick_line(x(38), -8, x(134), 334, 6, Panel),
+            thick_line(x(134), 334, x(14), 480, 6, Panel),
+            thick_line(x(52), 0, x(150), 334, 2, Edge),
+        ]);
     }
 }
 
@@ -120,35 +121,24 @@ fn push_hud_combiner(elements: &mut Vec<CockpitElement>) {
     // whole unit reads as cockpit equipment rather than architecture.
     elements.extend([
         // Side pillars.
-        poly(&[(262, 330), (262, 216), (270, 186), (282, 186), (276, 218), (276, 330)], PanelDark),
-        poly(&[(378, 330), (378, 216), (370, 186), (358, 186), (364, 218), (364, 330)], PanelDark),
+        poly(&[(239, 325), (230, 184), (218, 165), (242, 158), (251, 319)], PanelDark),
+        poly(&[(401, 325), (410, 184), (422, 165), (398, 158), (389, 319)], PanelDark),
         // Rounded top cowl spanning the pillars.
         poly(
             &[
-                (270, 190),
-                (284, 168),
-                (300, 158),
-                (340, 158),
-                (356, 168),
-                (370, 190),
-                (364, 196),
-                (352, 178),
-                (338, 170),
-                (302, 170),
-                (288, 178),
-                (276, 196),
+                (210, 167), (235, 151), (265, 140), (296, 134), (344, 134),
+                (375, 140), (405, 151), (430, 167), (418, 182), (393, 168),
+                (364, 160), (342, 157), (298, 157), (276, 160), (247, 168),
+                (222, 182),
             ],
             Rubber,
         ),
         // Glass edge highlight: a hairline around the combiner pane.
-        line(276, 218, 276, 322, Edge),
-        line(364, 218, 364, 322, Edge),
-        line(278, 216, 362, 216, Edge),
-        // Projector base box on the glareshield.
-        rect(268, 322, 372, 340, Rubber),
-        outline(268, 322, 372, 340, PanelDark),
-        circle(262, 330, 3, Edge),
-        circle(378, 330, 3, Edge),
+        line(242, 175, 251, 308, Edge),
+        line(398, 175, 389, 308, Edge),
+        poly(&[(246, 312), (266, 300), (374, 300), (394, 312),
+            (394, 336), (246, 336)], Rubber),
+        thick_line(266, 304, 374, 304, 4, PanelLight),
     ]);
 }
 
@@ -291,8 +281,8 @@ fn push_side_consoles(elements: &mut Vec<CockpitElement>) {
 pub fn cockpit_plan() -> CockpitPlan {
     let mut elements = Vec::with_capacity(192);
     push_canopy(&mut elements);
-    push_hud_combiner(&mut elements);
     push_panel_shell(&mut elements);
+    push_hud_combiner(&mut elements);
     push_left_instruments(&mut elements);
     push_right_weapons_panel(&mut elements);
     push_center_console(&mut elements);
@@ -315,8 +305,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 0,
+    preview_zoom: 140,
+    preview_raise: 8,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

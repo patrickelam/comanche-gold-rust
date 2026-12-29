@@ -670,6 +670,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
@@ -685,6 +686,89 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
     let mut frame = Frame::new(320, 200);
     render_oracle_hud(&mut frame, &fonts, colors, &hidden);
     assert!(frame.pixels.iter().all(|&pixel| pixel == 0));
+}
+
+#[test]
+fn target_projection_override_is_scoped_to_target_symbology() {
+    use std::cell::RefCell;
+
+    let player = test_player();
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    let base_seen = RefCell::new(Vec::new());
+    let target_seen = RefCell::new(Vec::new());
+    let project = |x: i64, y: i64, z: i64| {
+        base_seen.borrow_mut().push((x, y, z));
+        Some((160, 100))
+    };
+    let target_project = |x: i64, y: i64, z: i64| {
+        target_seen.borrow_mut().push((x, y, z));
+        Some((40, 50))
+    };
+    let input = HudInput {
+        player: &player,
+        tick: 0,
+        next_waypoint: None,
+        next_next_waypoint: None,
+        target: Some(TargetSymbol {
+            x: 40,
+            z: 60,
+            alt: 50,
+        }),
+        enhanced_rocket_solution_point: None,
+        waypoint_name: None,
+        target_label: None,
+        memory_targets: [
+            Some(MemoryTargetSymbol {
+                symbol: TargetSymbol {
+                    x: 10,
+                    z: 30,
+                    alt: 20,
+                },
+                revealed: false,
+                label: None,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        target_persistence_elapsed: false,
+        target_visible: true,
+        target_in_envelope: true,
+        target_high_priority_enemy: false,
+        target_mission_tracked: false,
+        detail: 3,
+        hellfire_range_bar: None,
+        hover_hold_active: false,
+        landing_cue: None,
+        selected_weapon: cg_core::WeaponSlot::Rockets,
+        cannon_reticle_mounts: [true, false],
+        optical_zoom_scalar: 0x4000_0000,
+        camera_position: (player.x, player.z, player.alt),
+        project_world: &project,
+        target_project_world: Some(&target_project),
+        project_rotated: None,
+        alt_rate_marker: 0,
+        radar: None,
+        overspeed_threshold: 166,
+    };
+    let mut frame = Frame::new(320, 200);
+    targeting::draw_target_symbol(&mut frame, None, colors, &input);
+    assert_eq!(
+        target_seen.borrow().as_slice(),
+        &[(10, 20, 30), (40, 50, 60)],
+        "memory and active target markers must both use the renderer-specific target projection"
+    );
+    assert!(
+        base_seen.borrow().is_empty(),
+        "target symbology must not fall back to the shared software projector when an override is present"
+    );
 }
 
 fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
@@ -723,6 +807,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
@@ -902,6 +987,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
@@ -975,6 +1061,7 @@ fn enhanced_rocket_solution_point_overrides_fixed_direction_cue() {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
@@ -1030,6 +1117,7 @@ fn twin_cannon_reticles_project_independently() {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,
@@ -1159,6 +1247,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
         project_world: &project,
+        target_project_world: None,
         project_rotated: None,
         alt_rate_marker: 0,
         radar: None,

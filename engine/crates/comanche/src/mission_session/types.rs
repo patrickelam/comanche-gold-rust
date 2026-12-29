@@ -7,6 +7,9 @@ use super::*;
 pub(crate) enum MissionHostRequest {
     /// BAR0 `RMIS`: rebuild the current mission at its current resolution.
     RestartMission,
+    /// BAR0 `REVP`: rebuild the current mission and enter state-6 playback
+    /// of the in-memory recording captured before the rebuild.
+    PlaybackMission,
     /// BAR0 `EXIT`: terminate the game process's run loop immediately.
     ExitGame,
     /// BAR0 `DISC`: leave a networked session - the protocol EXIT frame is
@@ -64,13 +67,12 @@ pub(crate) fn hud_target_position_for_renderer(
     }
 }
 
-/// Edge-triggered input held while networked input publication is withheld.
-/// Counts saturate only at the packed field width; every edge remains
-/// accounted for exactly once. Continuous axes and absolute weapon/mode
-/// levels deliberately are not stored here - they are sampled fresh at the
-/// eventual publication boundary.
+/// Edge-triggered input held until a packed generation is emitted. Counts
+/// saturate only at the packed field width; every edge remains accounted for
+/// exactly once. Continuous axes and absolute weapon/mode levels deliberately
+/// are not stored here - they are sampled fresh at the generation boundary.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct MpInputEdgeAccum {
+pub(crate) struct InputEdgeAccum {
     pub(crate) fire_events: u8,
     pub(crate) target_scan_events: u8,
     pub(crate) waypoint_events: u8,
@@ -81,7 +83,7 @@ pub(crate) struct MpInputEdgeAccum {
     pub(crate) target_memory_scan: bool,
 }
 
-impl MpInputEdgeAccum {
+impl InputEdgeAccum {
     pub(crate) fn absorb(&mut self, generation: &cg_core::OracleGenerationInput) {
         self.fire_events = self
             .fire_events
@@ -107,17 +109,17 @@ impl MpInputEdgeAccum {
     }
 }
 
-/// Multiplayer input backlog owned by the mission input mapper. The special
-/// command wire format carries one command per record, so commands generated
-/// during a publication stall form a FIFO; end-of-mission jumps the queue
-/// because it is the terminal priority command in the ordinary mapper.
+/// Input-generation backlog owned by the mission input mapper. The packed
+/// format carries one command per record, so commands generated inside one
+/// generation form a FIFO; end-of-mission jumps the queue because it is the
+/// terminal priority command in the ordinary mapper.
 #[derive(Debug, Default)]
-pub(crate) struct MpInputBacklog {
-    pub(crate) edges: MpInputEdgeAccum,
+pub(crate) struct InputBacklog {
+    pub(crate) edges: InputEdgeAccum,
     pub(crate) commands: std::collections::VecDeque<cg_core::OracleSpecialCommand>,
 }
 
-impl MpInputBacklog {
+impl InputBacklog {
     pub(crate) fn push_command(&mut self, command: cg_core::OracleSpecialCommand) {
         if command.tag == cg_core::OracleControlFrame::COMMAND_END_MISSION {
             self.commands.push_front(command);

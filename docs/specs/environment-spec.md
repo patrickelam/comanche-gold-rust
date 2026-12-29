@@ -257,8 +257,10 @@ Terrain character/type byte values `>= 0xf0` (lane 1 of the packed terrain
 dword) encode the special/water class:
 
 - Flight/contact probes treat `>= 0xf0` cells as special: normal slope and
-  ground-contact handling is suppressed - consistent with unlandable water
-  (flight-model-spec §9.10, probe handling).
+  ground-contact handling is suppressed, so airframes submerge rather than
+  landing on the water surface (flight-model-spec §9.5). These character-byte
+  reads use truncating level-0 cell coordinates, unlike the nearest-cell
+  direct height probe.
 - `FUN_004a863a` (land/water explosion spawn): terrain byte `< 0xf0` selects
   type-2 land explosion, `>= 0xf0` selects type-3 water explosion
   [DECOMP]. `waterexp.wav` is the associated positional sound asset.

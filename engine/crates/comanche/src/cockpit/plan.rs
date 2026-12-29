@@ -237,7 +237,9 @@ fn panel_font<'a>(width: usize, fonts: &'a hud::HudFonts) -> Option<&'a FntFont>
 
 fn draw_centered_text(
     pixels: &mut [u8],
-    width: usize,
+    stride: usize,
+    scale_width: usize,
+    margin: usize,
     height: usize,
     logical_height: usize,
     layout: &CockpitLayout,
@@ -248,30 +250,34 @@ fn draw_centered_text(
     font: &FntFont,
 ) {
     let measured = measure_text(font, 0, 0, text);
-    let x = center_x * width as i32 / layout.design_width.max(1) - measured.max_x / 2;
+    let x = center_x * scale_width as i32 / layout.design_width.max(1) + margin as i32
+        - measured.max_x / 2;
     let y = design_y * logical_height as i32 / layout.design_height.max(1);
-    let _ = draw_text_indexed(pixels, width, width, height, font, x, y, text, pen);
+    let _ = draw_text_indexed(pixels, stride, stride, height, font, x, y, text, pen);
 }
 
 fn erase_display_holes(
     normal: &mut [u8],
     zones: &mut [u8],
-    width: usize,
+    stride: usize,
+    scale_width: usize,
+    margin: usize,
     height: usize,
     logical_height: usize,
     layout: &CockpitLayout,
 ) {
     for display in [layout.left_display, layout.right_display] {
-        let rect = scale_design_rect(layout, display, width as i32, logical_height as i32);
+        let rect = scale_design_rect(layout, display, scale_width as i32, logical_height as i32);
         for y in rect.y..rect.y + rect.h {
             if y < 0 || y as usize >= height {
                 continue;
             }
             for x in rect.x..rect.x + rect.w {
-                if x < 0 || x as usize >= width {
+                let x = x + margin as i32;
+                if x < 0 || x as usize >= stride {
                     continue;
                 }
-                let index = y as usize * width + x as usize;
+                let index = y as usize * stride + x as usize;
                 normal[index] = 0;
                 zones[index] = 0;
             }
@@ -279,40 +285,21 @@ fn erase_display_holes(
     }
 }
 
-fn assign_zones(
-    normal: &[u8],
-    zones: &mut [u8],
-    width: usize,
-    logical_height: usize,
-    layout: &CockpitLayout,
-) {
-    let windscreen_bottom = scale_design_length(
-        layout.world_bottom,
-        logical_height as i32,
-        layout.design_height,
+/// The oracle lights broad panel faces as one surface and assigns distinct
+/// directions to the four inside faces of a recessed display.
+fn bezel_light_zones(canvas: &mut Canvas<'_>, display: DesignRect) {
+    let DesignRect { x, y, w, h } = display;
+    let (right, bottom) = (x + w, y + h);
+    canvas.fill_poly(&[(x - 7, y - 6), (x, y), (x, bottom), (x - 7, bottom + 7)], 3);
+    canvas.fill_poly(
+        &[(right + 7, y - 6), (right, y), (right, bottom), (right + 7, bottom + 7)],
+        2,
     );
-    for (index, zone) in zones.iter_mut().enumerate() {
-        if normal[index] == 0 {
-            continue;
-        }
-        let x = (index % width) as i32;
-        let y = (index / width) as i32;
-        *zone = if y < windscreen_bottom {
-            if x < width as i32 / 3 {
-                2
-            } else if x > width as i32 * 2 / 3 {
-                3
-            } else {
-                1
-            }
-        } else if x < width as i32 / 3 {
-            6
-        } else if x > width as i32 * 2 / 3 {
-            7
-        } else {
-            5
-        };
-    }
+    canvas.fill_poly(&[(x - 7, y - 6), (right + 7, y - 6), (right, y), (x, y)], 4);
+    canvas.fill_poly(
+        &[(x - 7, bottom + 7), (right + 7, bottom + 7), (right, bottom), (x, bottom)],
+        5,
+    );
 }
 
 /// Horizontal cockpit-art displacement in screen pixels for a seat lateral
@@ -357,19 +344,42 @@ pub(crate) fn render_plan(
     fonts: &hud::HudFonts,
     adaptation: (u8, u8, [u8; 3]),
 ) -> (Vec<u8>, Vec<u8>) {
+    render_plan_margined(layout, plan, width, height, 0, palette, fonts, adaptation)
+}
+
+/// Margined variant of [`render_plan`]: rows are `width + 2 * margin` pixels
+/// wide with the artwork anchored `margin` columns in, so elements drawn
+/// past either design edge rasterize into the margins instead of clipping
+/// away. The seat-shift pipeline needs this because the strip vacated by
+/// the horizontal art shift can only be filled by content that originated
+/// beyond the design width. Scaling is unchanged: design coordinates still
+/// map against the unmargined `width`.
+pub(crate) fn render_plan_margined(
+    layout: &CockpitLayout,
+    plan: &CockpitPlan,
+    width: usize,
+    height: usize,
+    margin: usize,
+    palette: &[[u8; 3]; 256],
+    fonts: &hud::HudFonts,
+    adaptation: (u8, u8, [u8; 3]),
+) -> (Vec<u8>, Vec<u8>) {
+    let canvas_width = width + 2 * margin;
     let forward_extra_rows = (height + 16) >> 5;
     let packed_height = height + forward_extra_rows;
-    let mut normal = vec![0u8; width * packed_height];
-    let mut zones = vec![0u8; width * packed_height];
+    let mut normal = vec![0u8; canvas_width * packed_height];
+    let mut zones = vec![1u8; canvas_width * packed_height];
     let pens = Pens::resolve(palette, &plan.theme, adaptation);
     {
         let mut canvas = Canvas {
             pixels: &mut normal,
-            width,
+            width: canvas_width,
             height: packed_height,
             logical_height: height,
             design_width: layout.design_width,
             design_height: layout.design_height,
+            scale_width: width,
+            x_offset: margin as i32,
         };
         for element in &plan.elements {
             match *element {
@@ -465,7 +475,9 @@ pub(crate) fn render_plan(
             {
                 draw_centered_text(
                     &mut normal,
+                    canvas_width,
                     width,
+                    margin,
                     packed_height,
                     height,
                     layout,
@@ -478,17 +490,61 @@ pub(crate) fn render_plan(
             }
         }
     }
-    erase_display_holes(&mut normal, &mut zones, width, packed_height, height, layout);
-    assign_zones(&normal, &mut zones, width, height, layout);
+    {
+        let mut mask = Canvas {
+            pixels: &mut zones,
+            width: canvas_width,
+            height: packed_height,
+            logical_height: height,
+            design_width: layout.design_width,
+            design_height: layout.design_height,
+            scale_width: width,
+            x_offset: margin as i32,
+        };
+        for element in &plan.elements {
+            if let CockpitElement::DisplayBezel { display } = *element {
+                bezel_light_zones(&mut mask, display);
+            }
+        }
+    }
+    erase_display_holes(&mut normal, &mut zones, canvas_width, width, margin, packed_height, height, layout);
+    for (&pixel, zone) in normal.iter().zip(&mut zones) {
+        if pixel == 0 {
+            *zone = 0;
+        }
+    }
     if layout.panel_extension == PanelExtension::RepeatBottomRow && packed_height > height && height > 0 {
         for y in height..packed_height {
-            let source = (height - 1) * width;
-            let destination = y * width;
-            normal.copy_within(source..source + width, destination);
-            zones.copy_within(source..source + width, destination);
+            let source = (height - 1) * canvas_width;
+            let destination = y * canvas_width;
+            normal.copy_within(source..source + canvas_width, destination);
+            zones.copy_within(source..source + canvas_width, destination);
         }
     }
     (normal, zones)
+}
+
+/// Crop the center `out_width` columns of rows `canvas_width` pixels wide,
+/// dropping the margins added by [`render_plan_margined`]. Applied after the
+/// horizontal seat shift so margin content shifted into the visible window
+/// is preserved.
+pub(crate) fn crop_rows_horizontal(
+    pixels: &[u8],
+    canvas_width: usize,
+    margin: usize,
+    out_width: usize,
+) -> Vec<u8> {
+    if margin == 0 {
+        return pixels.to_vec();
+    }
+    let rows = pixels.len() / canvas_width.max(1);
+    let mut out = vec![0u8; rows * out_width];
+    for row in 0..rows {
+        let source = row * canvas_width + margin;
+        out[row * out_width..(row + 1) * out_width]
+            .copy_from_slice(&pixels[source..source + out_width]);
+    }
+    out
 }
 
 #[cfg(test)]

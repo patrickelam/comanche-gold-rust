@@ -75,8 +75,10 @@ network transport:
     no player lane is alive. After the local crash cinematic reaches its
     terminal spin, the client pins the spectator camera to the wingman /
     remote-player view for that death only.
-  - `hardcore_wipe`: the first player death ends the mission in a
-    shared loss.
+  - `hardcore_wipe`: the first player death latches both the shared loss
+    state and end-of-mission sequencing. Surviving lanes therefore advance
+    to the debrief with every other peer instead of remaining airborne
+    behind a loss banner they could ignore.
   The policy is editable while the lobby is waiting, fixed at `START`, and
   cannot change mid-epoch. It applies only to multi-lane epochs; a
   one-player epoch uses the single-player death-to-debrief flow. Lobby

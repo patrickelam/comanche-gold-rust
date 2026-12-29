@@ -102,6 +102,65 @@ fn player_waypoint_latch_fires_waypoint_rule_without_route_ordering() {
 }
 
 #[test]
+fn hellfire_ammo_rule_fires_for_capable_airframe_with_zero_count() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.weapons.hellfires = 0;
+    assert_eq!(sim.player_vehicle.disabled_weapons, 0);
+    let trigger_lines: Vec<String> = ["if", "hellfire, 0", "then", "win"]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 31;
+    sim.step(&SimInputs::default());
+    assert_eq!(
+        sim.mission_state, 1,
+        "a hellfire-capable airframe keeps the oracle's zero-count semantics"
+    );
+}
+
+#[test]
+fn hellfire_ammo_rule_is_suppressed_for_airframes_that_cannot_carry() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.weapons.hellfires = 0;
+    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::HELLFIRES;
+    let trigger_lines: Vec<String> = ["if", "hellfire, 0", "then", "win"]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 31;
+    sim.step(&SimInputs::default());
+    assert_eq!(
+        sim.mission_state, 0,
+        "an airframe authored unable to carry hellfires can never be 'out' of them"
+    );
+    // A parallel class the airframe does carry still evaluates normally:
+    // capability gating is per weapon class, not per airframe.
+    sim.mission_state = 0;
+    sim.weapons.rockets = 0;
+    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::ROCKETS;
+    let trigger_lines: Vec<String> = ["if", "rocket, 0", "then", "win"]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 63;
+    sim.step(&SimInputs::default());
+    assert_eq!(sim.mission_state, 0, "the rocket class is suppressed independently");
+    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::HELLFIRES;
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 95;
+    sim.step(&SimInputs::default());
+    assert_eq!(
+        sim.mission_state, 1,
+        "rockets remain live when only hellfires are disabled"
+    );
+}
+
+#[test]
 fn active_waypoint_cursor_advances_only_on_active_capture_and_wraps() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);

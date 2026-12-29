@@ -856,6 +856,312 @@ mod tests {
     }
 
     #[test]
+    fn pitched_object_tracks_terrain_projection_at_high_resolution() {
+        // Pitch uses two independent oracle quanta: terrain receives CA in
+        // ray-height units while objects receive DAT_00429936 in 8.8 screen
+        // rows. At low resolution a systematic focal mismatch can hide inside
+        // the contact tolerance; sweep pitch at a larger aperture so any
+        // proportional vertical stretch becomes visible.
+        use crate::voxel::{render, Camera, RenderParams};
+        use crate::Terrain;
+        let size = 64usize;
+        let heights = vec![10u8; size * size];
+        let colors = vec![3u8; size * size];
+        let characters = vec![0u8; size * size];
+        let terrain = Terrain::from_oracle_maps(size, &heights, &colors, &characters, 20);
+        let ground = 10i64 << 17;
+        let frame_w = 160i64;
+        let frame_h = 120i64;
+        let horizon = frame_h as i32 / 2;
+        let cam_x = 32i64 << 19;
+        let cam_z = 32i64 << 19;
+        let cam_alt = ground + (9i64 << 17);
+        let cz = 28i64 << 19;
+        let depth_key = (cz >> crate::voxel::OBJECT_DEPTH_SHIFT) as u32;
+        let (kx, ky, shear_a, shear_b) = rolled_projection_coefficients(frame_w, frame_h, 0);
+        let mut probes = 0usize;
+        for pitch in [
+            0u32,
+            cg_mission::oracle_angle_degrees(8),
+            0u32.wrapping_sub(cg_mission::oracle_angle_degrees(8)),
+            cg_mission::oracle_angle_degrees(16),
+            0u32.wrapping_sub(cg_mission::oracle_angle_degrees(16)),
+        ] {
+            let mut frame = Frame::new(frame_w as usize, frame_h as usize);
+            let vcam = Camera {
+                x: cam_x,
+                z: cam_z,
+                alt: cam_alt,
+                angle: 0,
+                roll: 0,
+                horizon,
+            };
+            let params = RenderParams {
+                camera_pitch: pitch,
+                ..RenderParams::default()
+            };
+            render(&mut frame, &terrain, &vcam, &params);
+            let object_pitch8 = crate::camera::presentation_object_pitch_displacement8(
+                frame_w,
+                frame_h,
+                1,
+                4,
+                0,
+                pitch,
+            );
+            let pcam = PolyCamera {
+                x: cam_x,
+                y: cam_alt,
+                z: cam_z,
+                yaw: 0,
+                object_lighting: None,
+                kx,
+                ky,
+                center_x8: frame_w * 128,
+                center_y8: ((horizon as i64) << 8) + object_pitch8 as i64,
+                shear_pivot_y8: (horizon as i64) << 8,
+                depth_scale: crate::camera::object_depth_scale_normalized(
+                    frame_w, frame_h, 1, 4, 0,
+                ),
+                pitch_roll_cos: 1 << 30,
+                roll_shear_a: shear_a,
+                roll_shear_b: shear_b,
+            };
+            for cx_cells in [-8i64, 0, 8] {
+                let cx = cx_cells << 19;
+                let cy = ground - cam_alt;
+                let screen_x = (pcam.center_x8 + (pcam.kx * cx) / cz) >> 8;
+                let base_row = (pcam.center_y8 + (pcam.ky * cy) / cz) >> 8;
+                if !(1..frame_w - 1).contains(&screen_x) || !(0..frame_h).contains(&base_row) {
+                    continue;
+                }
+                let mut contact_row = None;
+                for row in 0..frame_h as usize {
+                    let d = frame.depth[row * frame_w as usize + screen_x as usize];
+                    if d != u32::MAX && d <= depth_key {
+                        contact_row = Some(row as i64);
+                        break;
+                    }
+                }
+                let contact = contact_row.expect("pitched terrain ray must reach object depth");
+                probes += 1;
+                assert!(
+                    (contact - base_row).abs() <= 3,
+                    "pitch {pitch:#x} cx {cx_cells}: terrain contact row {contact} \
+                     vs object base row {base_row} at col {screen_x}"
+                );
+            }
+        }
+        assert!(probes >= 12, "too few flat-terrain pitch probes landed on screen: {probes}");
+    }
+
+    #[test]
+    fn pitched_object_tracks_sloped_bilinear_terrain_at_high_resolution() {
+        // Same registration probe as the flat-terrain pitch sweep, but with
+        // the object base placed on the rendered bilinear heightfield rather
+        // than a nearest-cell physics plane. This separates projection
+        // stretch from mission-authored/direct-height embedding.
+        use crate::voxel::{render, Camera, RenderParams};
+        use crate::Terrain;
+        let size = 64usize;
+        let heights: Vec<u8> = (0..size * size)
+            .map(|i| {
+                let x = (i % size) as i32;
+                let z = (i / size) as i32;
+                (30 + x * 2 - z).clamp(8, 120) as u8
+            })
+            .collect();
+        let colors = vec![3u8; size * size];
+        let characters = vec![0u8; size * size];
+        let terrain = Terrain::from_oracle_maps(size, &heights, &colors, &characters, 20);
+        let frame_w = 320i64;
+        let frame_h = 240i64;
+        let horizon = frame_h as i32 / 2;
+        let cam_x = 32i64 << 19;
+        let cam_z = 32i64 << 19;
+        let cam_alt = 134i64 << 17;
+        let (kx, ky, shear_a, shear_b) = rolled_projection_coefficients(frame_w, frame_h, 0);
+        let mut probes = 0usize;
+        for pitch in [
+            0u32,
+            cg_mission::oracle_angle_degrees(12),
+            0u32.wrapping_sub(cg_mission::oracle_angle_degrees(12)),
+        ] {
+            let mut frame = Frame::new(frame_w as usize, frame_h as usize);
+            let vcam = Camera {
+                x: cam_x,
+                z: cam_z,
+                alt: cam_alt,
+                angle: 0,
+                roll: 0,
+                horizon,
+            };
+            let params = RenderParams {
+                camera_pitch: pitch,
+                ..RenderParams::default()
+            };
+            render(&mut frame, &terrain, &vcam, &params);
+            let object_pitch8 = crate::camera::presentation_object_pitch_displacement8(
+                frame_w,
+                frame_h,
+                1,
+                4,
+                0,
+                pitch,
+            );
+            let pcam = PolyCamera {
+                x: cam_x,
+                y: cam_alt,
+                z: cam_z,
+                yaw: 0,
+                object_lighting: None,
+                kx,
+                ky,
+                center_x8: frame_w * 128,
+                center_y8: ((horizon as i64) << 8) + object_pitch8 as i64,
+                shear_pivot_y8: (horizon as i64) << 8,
+                depth_scale: crate::camera::object_depth_scale_normalized(
+                    frame_w, frame_h, 1, 4, 0,
+                ),
+                pitch_roll_cos: 1 << 30,
+                roll_shear_a: shear_a,
+                roll_shear_b: shear_b,
+            };
+            for (cx_cells, cz_cells) in [(-6i64, 24i64), (0, 28), (6, 32)] {
+                let world_x = cam_x + (cx_cells << 19);
+                let world_z = cam_z - (cz_cells << 19);
+                let ground = terrain.height_world(world_x as i32, world_z as i32) as i64;
+                let cx = cx_cells << 19;
+                let cz = cz_cells << 19;
+                let cy = ground - cam_alt;
+                let screen_x = (pcam.center_x8 + (pcam.kx * cx) / cz) >> 8;
+                let base_row = (pcam.center_y8 + (pcam.ky * cy) / cz) >> 8;
+                if !(1..frame_w - 1).contains(&screen_x) || !(0..frame_h).contains(&base_row) {
+                    continue;
+                }
+                let depth_key = (cz >> crate::voxel::OBJECT_DEPTH_SHIFT) as u32;
+                let mut contact_row = None;
+                for row in 0..frame_h as usize {
+                    let d = frame.depth[row * frame_w as usize + screen_x as usize];
+                    if d != u32::MAX && d <= depth_key {
+                        contact_row = Some(row as i64);
+                        break;
+                    }
+                }
+                let contact = contact_row.expect("sloped terrain ray must reach object depth");
+                probes += 1;
+                assert!(
+                    (contact - base_row).abs() <= 3,
+                    "pitch {pitch:#x} probe ({cx_cells},{cz_cells}): terrain contact row {contact} \
+                     vs bilinear object base row {base_row} at col {screen_x}"
+                );
+            }
+        }
+        assert!(probes >= 6, "too few sloped-terrain pitch probes landed on screen: {probes}");
+    }
+
+    #[test]
+    fn pitched_banked_object_tracks_terrain_projection_at_high_resolution() {
+        // The zero-pitch bank probes do not exercise the interaction between
+        // CA pitch in the terrain ray seeds and the roll-scaled DAT_00429936
+        // object displacement. Sweep both pitch signs at a nonzero bank using
+        // the same production-style projection construction as the mission.
+        use crate::voxel::{render, Camera, RenderParams};
+        use crate::Terrain;
+        let size = 64usize;
+        let heights = vec![10u8; size * size];
+        let colors = vec![3u8; size * size];
+        let characters = vec![0u8; size * size];
+        let terrain = Terrain::from_oracle_maps(size, &heights, &colors, &characters, 20);
+        let ground = 10i64 << 17;
+        let frame_w = 160i64;
+        let frame_h = 120i64;
+        let horizon = frame_h as i32 / 2;
+        let cam_x = 32i64 << 19;
+        let cam_z = 32i64 << 19;
+        let cam_alt = ground + (9i64 << 17);
+        let roll = 0x1000_0000u32; // 22.5 degrees
+        let mut probes = 0usize;
+        for pitch in [
+            cg_mission::oracle_angle_degrees(8),
+            0u32.wrapping_sub(cg_mission::oracle_angle_degrees(8)),
+            cg_mission::oracle_angle_degrees(16),
+            0u32.wrapping_sub(cg_mission::oracle_angle_degrees(16)),
+        ] {
+            let mut frame = Frame::new(frame_w as usize, frame_h as usize);
+            let vcam = Camera {
+                x: cam_x,
+                z: cam_z,
+                alt: cam_alt,
+                angle: 0,
+                roll,
+                horizon,
+            };
+            let params = RenderParams {
+                camera_pitch: pitch,
+                ..RenderParams::default()
+            };
+            render(&mut frame, &terrain, &vcam, &params);
+            let (kx, ky, shear_a, shear_b) =
+                rolled_projection_coefficients(frame_w, frame_h, roll);
+            let object_pitch8 = crate::camera::presentation_object_pitch_displacement8(
+                frame_w,
+                frame_h,
+                1,
+                4,
+                roll,
+                pitch,
+            );
+            let pcam = PolyCamera {
+                x: cam_x,
+                y: cam_alt,
+                z: cam_z,
+                yaw: 0,
+                object_lighting: None,
+                kx,
+                ky,
+                center_x8: frame_w * 128,
+                center_y8: ((horizon as i64) << 8) + object_pitch8 as i64,
+                shear_pivot_y8: (horizon as i64) << 8,
+                depth_scale: crate::camera::object_depth_scale_normalized(
+                    frame_w, frame_h, 1, 4, roll,
+                ),
+                pitch_roll_cos: 1 << 30,
+                roll_shear_a: shear_a,
+                roll_shear_b: shear_b,
+            };
+            for (cx_cells, cz_cells) in [(-8i64, 28i64), (0, 28), (8, 28), (-5, 34), (5, 34)] {
+                let cx = cx_cells << 19;
+                let cz = cz_cells << 19;
+                let cy = ground - cam_alt;
+                let (screen_x8, screen_y8, _) = oracle_project_camera_point(&pcam, (cx, cy, cz));
+                let screen_x = screen_x8 >> 8;
+                let base_row = screen_y8 >> 8;
+                if !(1..frame_w - 1).contains(&screen_x) || !(0..frame_h).contains(&base_row) {
+                    continue;
+                }
+                let depth_key = (cz >> crate::voxel::OBJECT_DEPTH_SHIFT) as u32;
+                let mut contact_row = None;
+                for row in 0..frame_h as usize {
+                    let d = frame.depth[row * frame_w as usize + screen_x as usize];
+                    if d != u32::MAX && d <= depth_key {
+                        contact_row = Some(row as i64);
+                        break;
+                    }
+                }
+                let contact = contact_row.expect("pitched/banked terrain ray must reach object depth");
+                probes += 1;
+                assert!(
+                    (contact - base_row).abs() <= 3,
+                    "pitch {pitch:#x} probe ({cx_cells},{cz_cells}): terrain contact row {contact} \
+                     vs object base row {base_row} at col {screen_x}"
+                );
+            }
+        }
+        assert!(probes >= 8, "too few pitched/banked probes landed on screen: {probes}");
+    }
+
+    #[test]
     fn banked_object_tracks_direct_roll_terrain_projection() {
         // The roll transform is consumed inside both projections now, not by
         // a framebuffer warp afterward. A ground point must therefore occupy
@@ -926,6 +1232,255 @@ mod tests {
             (contact - base_row).abs() <= 2,
             "banked terrain contact row {contact} vs object base row {base_row} at col {screen_x}"
         );
+    }
+
+    #[test]
+    fn aperture_extension_rows_continue_object_terrain_projection() {
+        // A transparent lower cockpit opening must continue the same pilot-eye
+        // scanline fan. Place flat-ground contacts in rows below the unextended
+        // aperture and compare the terrain depth frontier with the polygon
+        // projection at zero and nonzero roll.
+        use crate::voxel::{render, Camera, RenderParams};
+        use crate::Terrain;
+        let size = 64usize;
+        let heights = vec![10u8; size * size];
+        let colors = vec![3u8; size * size];
+        let characters = vec![0u8; size * size];
+        let terrain = Terrain::from_oracle_maps(size, &heights, &colors, &characters, 20);
+        let ground = 10i64 << 17;
+        let frame_w = 160i64;
+        let frame_h = 120i64;
+        let optical_h = 90i64;
+        let horizon = optical_h as i32 / 2;
+        let cam_x = 32i64 << 19;
+        let cam_z = 32i64 << 19;
+        let cam_alt = ground + (9i64 << 17);
+        let mut extension_probes = 0usize;
+        for roll in [0u32, 0x1000_0000, 0u32.wrapping_sub(0x1000_0000)] {
+            let mut frame = Frame::new(frame_w as usize, frame_h as usize);
+            let vcam = Camera {
+                x: cam_x,
+                z: cam_z,
+                alt: cam_alt,
+                angle: 0,
+                roll,
+                horizon,
+            };
+            let params = RenderParams {
+                viewport_width: frame_w,
+                viewport_height: frame_h,
+                optical_viewport_height: optical_h,
+                ..RenderParams::default()
+            };
+            render(&mut frame, &terrain, &vcam, &params);
+            let (kx, ky, shear_a, shear_b) =
+                rolled_projection_coefficients(frame_w, frame_h, roll);
+            let pcam = PolyCamera {
+                x: cam_x,
+                y: cam_alt,
+                z: cam_z,
+                yaw: 0,
+                object_lighting: None,
+                kx,
+                ky,
+                center_x8: frame_w * 128,
+                center_y8: (horizon as i64) << 8,
+                shear_pivot_y8: (horizon as i64) << 8,
+                depth_scale: crate::camera::object_depth_scale_normalized(
+                    frame_w, frame_h, 1, 4, roll,
+                ),
+                pitch_roll_cos: 1 << 30,
+                roll_shear_a: shear_a,
+                roll_shear_b: shear_b,
+            };
+            for (cx_cells, cz_cells) in [(0i64, 3i64), (4, 4), (-4, 5), (2, 3), (-2, 4)] {
+                let cx = cx_cells << 19;
+                let cz = cz_cells << 19;
+                let cy = ground - cam_alt;
+                let (screen_x8, screen_y8, _) = oracle_project_camera_point(&pcam, (cx, cy, cz));
+                let screen_x = screen_x8 >> 8;
+                let base_row = screen_y8 >> 8;
+                if !(1..frame_w - 1).contains(&screen_x) || !(optical_h..frame_h).contains(&base_row) {
+                    continue;
+                }
+                extension_probes += 1;
+                let depth_key = (cz >> crate::voxel::OBJECT_DEPTH_SHIFT) as u32;
+                let mut contact_row = None;
+                for row in 0..frame_h as usize {
+                    let d = frame.depth[row * frame_w as usize + screen_x as usize];
+                    if d != u32::MAX && d <= depth_key {
+                        contact_row = Some(row as i64);
+                        break;
+                    }
+                }
+                let contact = contact_row.expect("extension terrain ray must reach object depth");
+                assert!(
+                    (contact - base_row).abs() <= 3,
+                    "roll {roll:#x} probe ({cx_cells},{cz_cells}): extension terrain contact row {contact} \
+                     vs object base row {base_row} at col {screen_x}"
+                );
+            }
+        }
+        assert!(
+            extension_probes >= 6,
+            "too few probes landed in the aperture extension: {extension_probes}"
+        );
+    }
+
+    fn assert_aperture_extension_preserves_terrain_overlap(roll: u32) {
+        // Chin-window cockpit layouts extend only the clipping aperture. The
+        // pilot-eye center and therefore the terrain/object registration in
+        // the original aperture must remain unchanged under bank.
+        use crate::voxel::{render, Camera, RenderParams};
+        use crate::Terrain;
+        let size = 64usize;
+        let heights: Vec<u8> = (0..size * size)
+            .map(|i| (20 + ((i % size) as i32) * 2).clamp(20, 140) as u8)
+            .collect();
+        let colors: Vec<u8> = (0..size * size)
+            .map(|i| if (i % size) % 4 < 2 { 3 } else { 80 })
+            .collect();
+        let characters = vec![0u8; size * size];
+        let terrain = Terrain::from_oracle_maps(size, &heights, &colors, &characters, 20);
+        let frame_w = 64i64;
+        let frame_h = 63i64;
+        let optical_h = 48i64;
+        let horizon = 24i32;
+        let target_cell_x = 42i64;
+        let target_cell_z = 12i64;
+        let ground = heights[(target_cell_z as usize) * size + target_cell_x as usize] as i64;
+        let ground_world = ground << 17;
+        let cam_x = 32i64 << 19;
+        let cam_z = 32i64 << 19;
+        let cam_alt = ground_world + (9i64 << 17);
+
+        let (kx, ky, shear_a, shear_b) =
+            rolled_projection_coefficients(frame_w, frame_h, roll);
+        let pcam = PolyCamera {
+            x: cam_x,
+            y: cam_alt,
+            z: cam_z,
+            yaw: 0,
+            object_lighting: None,
+            kx,
+            ky,
+            center_x8: frame_w * 128,
+            center_y8: (horizon as i64) << 8,
+            shear_pivot_y8: (horizon as i64) << 8,
+            depth_scale: crate::camera::object_depth_scale_normalized(
+                frame_w, frame_h, 1, 4, 0,
+            ),
+            pitch_roll_cos: roll_cos30(roll),
+            roll_shear_a: shear_a,
+            roll_shear_b: shear_b,
+        };
+        let cx = 10i64 << 19;
+        let cz = 20i64 << 19;
+        let cy = ground_world - cam_alt;
+        let xraw = (pcam.kx * cx) / cz;
+        let yr = (pcam.ky * cy) / cz;
+        let ybase = yr + projection_shear_term(pcam.roll_shear_a, xraw);
+        let screen_x8 =
+            pcam.center_x8 + xraw - projection_shear_term(pcam.roll_shear_b, ybase);
+        let screen_x = screen_x8 >> 8;
+        let base_row = (pcam.shear_pivot_y8 + ybase) >> 8;
+        assert!(
+            (2..frame_w - 2).contains(&screen_x) && (2..optical_h - 2).contains(&base_row),
+            "probe must land inside the unextended aperture: col {screen_x}, row {base_row}"
+        );
+        let depth_key = (cz >> crate::voxel::OBJECT_DEPTH_SHIFT) as u32;
+        let mut contacts = Vec::new();
+        let mut frames = Vec::new();
+        for viewport_height in [optical_h, frame_h] {
+            let mut frame = Frame::new(frame_w as usize, frame_h as usize);
+            let vcam = Camera {
+                x: cam_x,
+                z: cam_z,
+                alt: cam_alt,
+                angle: 0,
+                roll,
+                horizon,
+            };
+            let params = RenderParams {
+                viewport_width: frame_w,
+                viewport_height,
+                optical_viewport_height: optical_h,
+                ..RenderParams::default()
+            };
+            render(&mut frame, &terrain, &vcam, &params);
+            let mut contact_row = None;
+            for row in 0..optical_h as usize {
+                let d = frame.depth[row * frame_w as usize + screen_x as usize];
+                if d != u32::MAX && d <= depth_key {
+                    contact_row = Some(row as i64);
+                    break;
+                }
+            }
+            contacts.push(
+                contact_row.expect("terrain must reach the probe depth in the overlap"),
+            );
+            frames.push(frame);
+        }
+        let extension_depth_writes = frames[1].depth[optical_h as usize * frame_w as usize..]
+            .iter()
+            .filter(|&&depth| depth != u32::MAX)
+            .count();
+        assert!(
+            extension_depth_writes > 0,
+            "extended aperture must still expose terrain below the optical aperture"
+        );
+        let overlap_len = optical_h as usize * frame_w as usize;
+        let pixel_diffs = frames[0].pixels[..overlap_len]
+            .iter()
+            .zip(&frames[1].pixels[..overlap_len])
+            .filter(|(a, b)| a != b)
+            .count();
+        let mut depth_diffs = 0usize;
+        let mut max_depth_delta = 0u32;
+        for (&a, &b) in frames[0].depth[..overlap_len]
+            .iter()
+            .zip(&frames[1].depth[..overlap_len])
+        {
+            if a != b {
+                depth_diffs += 1;
+                if a != u32::MAX && b != u32::MAX {
+                    max_depth_delta = max_depth_delta.max(a.abs_diff(b));
+                }
+            }
+        }
+        let unextended = contacts[0];
+        let extended = contacts[1];
+        assert!(
+            max_depth_delta <= 0x200,
+            "banked overlap depth moved by at most {max_depth_delta:#x} \
+             (contacts {unextended}/{extended}, object base row {base_row}, col {screen_x})"
+        );
+        assert!(
+            pixel_diffs <= 32,
+            "banked terrain stripes moved in {pixel_diffs}/{overlap_len} overlap pixels \
+             (depth diffs {depth_diffs}, max depth delta {max_depth_delta:#x}, \
+             contacts {unextended}/{extended}, object base row {base_row}, col {screen_x})"
+        );
+        assert!(
+            (extended - unextended).abs() <= 2,
+            "banked overlap moved when the aperture extended: {unextended} vs {extended} \
+             (object base row {base_row}, col {screen_x})"
+        );
+        assert!(
+            (unextended - base_row).abs() <= 4 && (extended - base_row).abs() <= 4,
+            "terrain contact rows {unextended}/{extended} vs object base row {base_row}"
+        );
+    }
+
+    #[test]
+    fn aperture_extension_preserves_terrain_overlap_across_roll() {
+        assert_aperture_extension_preserves_terrain_overlap(0);
+        assert_aperture_extension_preserves_terrain_overlap(0x0800_0000);
+        assert_aperture_extension_preserves_terrain_overlap(0u32.wrapping_sub(0x0800_0000));
+        assert_aperture_extension_preserves_terrain_overlap(0x1000_0000);
+        assert_aperture_extension_preserves_terrain_overlap(0u32.wrapping_sub(0x1000_0000));
+        assert_aperture_extension_preserves_terrain_overlap(0x1800_0000);
+        assert_aperture_extension_preserves_terrain_overlap(0u32.wrapping_sub(0x1800_0000));
     }
 
     #[test]

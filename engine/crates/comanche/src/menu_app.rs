@@ -919,6 +919,11 @@ struct GameApp {
     /// of the loadout walk-through; launch resolves it against the registry
     /// with a Comanche fallback. Session state only - never persisted.
     helicopter_selection: String,
+    /// Aircraft whose default ordnance target has been installed in the
+    /// active preflight loadout. `None` forces exactly one initialization on
+    /// entry; afterwards only an actual selection change resets the pilot's
+    /// manual edits.
+    preflight_loadout_aircraft: Option<String>,
     /// Oracle modal-loop cadence divider: `loadout_screen_run` 004bc380
     /// runs one redraw+dispatch iteration per ~33 ms - it spins until
     /// DAT_004e8590 advances 4 of its 120 Hz units - while the shell feeds
@@ -1171,16 +1176,52 @@ fn mp_text(text: &str) -> String {
         .collect()
 }
 
+/// Install one airframe's preflight loadout constraints before any counts
+/// are restored or reset. The ordering matters: hardpoint geometry and caps
+/// must already reflect the aircraft when a server-mirrored manual loadout
+/// is rebuilt, or stores legal on that aircraft can be clipped against the
+/// Comanche's smaller oracle table.
+fn configure_preflight_loadout_airframe(
+    loadout: &mut cg_mission::LoadoutState,
+    profile: cg_core::VehicleProfile,
+) {
+    loadout.set_efams_capable(profile.efams_capable);
+    loadout.set_hardpoint_geometry(
+        usize::from(profile.base_hardpoints),
+        usize::from(profile.efams_hardpoints),
+    );
+    let cap_lane = |value: i64| value.clamp(0, i64::from(u16::MAX)) as u16;
+    if let Some(caps) = profile.store_caps {
+        loadout.set_store_caps([
+            cap_lane(caps.hellfires),
+            cap_lane(caps.stingers),
+            cap_lane(caps.rockets),
+        ]);
+    } else {
+        loadout.set_store_caps([u16::MAX; 3]);
+    }
+}
+
+/// Restore one previously published loadout against its owning airframe.
+/// Keeping the constraint install and store rebuild in one ordered primitive
+/// prevents the oracle Comanche's smaller default geometry from clipping a
+/// wide manual fit before the correct airframe is active.
+fn restore_preflight_loadout_for_airframe(
+    loadout: &mut cg_mission::LoadoutState,
+    profile: cg_core::VehicleProfile,
+    stores: cg_mission::LoadoutStores,
+) {
+    configure_preflight_loadout_airframe(loadout, profile);
+    loadout.apply_stores(stores);
+}
+
 /// Compact lobby display for one store selection. Absent means the
-/// mission-header default loadout rather than an empty aircraft.
+/// construction default loadout rather than an empty aircraft.
 fn loadout_summary(stores: Option<cg_mission::LoadoutStores>) -> String {
     match stores {
         Some(stores) => format!(
-            "R{} S{} H{}{}",
-            stores.rockets,
-            stores.stingers,
-            stores.hellfires,
-            if stores.show_efams { " EFAMS" } else { "" }
+            "R{} S{} H{}",
+            stores.rockets, stores.stingers, stores.hellfires
         ),
         None => "default".to_string(),
     }
@@ -1540,6 +1581,7 @@ impl GameApp {
             // at the Comanche and the pilot picks the airframe in the
             // loadout flow. Nothing of the choice persists to comanche.cfg.
             helicopter_selection: crate::helicopters::COMANCHE_ID.to_string(),
+            preflight_loadout_aircraft: None,
             preflight_tick_phase: false,
             preflight_pending_events: Vec::new(),
             preflight_pending_mouse: cg_shell::MouseState::default(),

@@ -59,6 +59,7 @@ use super::*;
                 x: object.x,
                 z: object.z,
                 alt: object.alt,
+                source: None,
             }],
             "oracle WING mode-0 fire reports AX=0x0c02 through 0040db7e"
         );
@@ -161,6 +162,7 @@ use super::*;
                 x: object.x,
                 z: object.z,
                 alt: object.alt,
+                source: None,
             }],
             "oracle HELO/CHIN mode-0 fire reports AX=0x0702 inside 004a8ac5"
         );
@@ -906,11 +908,12 @@ use super::*;
     fn enhanced_rocket_guidance_turn_rate_is_bounded() {
         // Per-tick attitude change never exceeds the guidance slew, in
         // either axis, even against a ~63° initial bearing error. The slew
-        // itself is pinned at a 30% boost over the original enhanced rate.
+        // itself is pinned 20% below the prior 1.3x boost, leaving only a
+        // 4% boost over the original enhanced rate.
         assert_eq!(
             crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
-            9_882_715 * 13 / 10,
-            "enhanced rocket guidance slew must carry the 30% turn-rate boost"
+            9_882_715 * 26 / 25,
+            "enhanced rocket guidance slew must carry the reduced turn rate"
         );
         let (mut sim, _player) = enhanced_guidance_sim();
         let target_id = guidance_target(&mut sim, 800 * 87_381, -400 * 87_381, 0);
@@ -921,7 +924,7 @@ use super::*;
         assert_eq!(
             (first.0.wrapping_sub(last.0) as i32).abs(),
             crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
-            "large bearing error must saturate yaw at the boosted slew"
+            "large bearing error must saturate yaw at the guidance slew"
         );
         last = first;
         let mut saw_turn = false;

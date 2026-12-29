@@ -25,12 +25,12 @@ pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_YAW_LIMIT: i32 = degree_fraction
 pub(in crate::sim) const ENHANCED_ROCKET_SLEW: i32 = ROCKET_PITCH_SLEW * 13 / 10;
 /// Enhanced-rocket in-flight tracking (`Sim::rocket_guidance`) - a host
 /// enhancement with no oracle counterpart. The tracker uses a bounded
-/// per-tick slew of ~1.08° on each axis (1.3x the original enhancement's
+/// per-tick slew of ~0.86° on each axis (1.04x the original enhancement's
 /// ~0.83°/tick), applied every tick. Launch now consumes the small
 /// fire-control aim offsets, so tracking owns only the residual correction;
 /// thrust, gravity, drag, damage, and lifetime are untouched. The denser
 /// enhanced collision cadence below is separate from this tracking law.
-pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715 * 13 / 10;
+pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715 * 26 / 25;
 /// Proportional band for the tracking servo - equal to the slew so the
 /// halving correction inside the band never exceeds the saturated rate.
 pub(in crate::sim) const ROCKET_GUIDANCE_BAND: i32 = ROCKET_GUIDANCE_SLEW;

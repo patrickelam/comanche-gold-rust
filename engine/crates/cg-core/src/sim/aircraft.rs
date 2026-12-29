@@ -347,6 +347,9 @@ pub(super) fn integrate_helicopter_object_arm(
     // spawn hooks use, kept distinct from `flight_services.terrain_height`'s packed-cell
     // lane. `None` falls back to the flight services probe.
     ground_contact_height: Option<&dyn Fn(i32, i32) -> i32>,
+    // Type-record +0x9c upper vertical extent for the oracle water
+    // full-submersion test.
+    case_d_upper_extent: i64,
     // Pre-arm FUN_0044fccd result on the tick's entry lanes. The arm
     // applies it only inside the airborne arm - the contact path never
     // reaches the oracle's collision region.
@@ -454,6 +457,15 @@ pub(super) fn integrate_helicopter_object_arm(
         let tick = sim_tick + 1;
         let collisions = collisions_enabled;
         let packed_terrain_height = (flight_services.terrain_height)(object.x as i32, object.z as i32);
+        let centre_is_water = flight_services
+            .terrain_character
+            .as_ref()
+            .map(|probe| probe(object.x as i32, object.z as i32) >= WATER_TERRAIN_CHARACTER_MIN)
+            .unwrap_or(false);
+        let terrain_contact = crate::helicopter_dynamics::CaseDTerrainContact {
+            water: centre_is_water,
+            upper_extent: case_d_upper_extent,
+        };
         let mut dynamics = object.dynamics;
         // Oracle caseD ended-ai_state block at `LAB_004aabb4`
         // (004aaaef/004a7ec0): once `DAT_004b3ba0 == 2` every object whose
@@ -507,6 +519,7 @@ pub(super) fn integrate_helicopter_object_arm(
             |a| flight_services.sin_table.sin(a),
             |a| flight_services.sin_table.cos(a),
             align_probe,
+            terrain_contact,
             case_d_collision,
             vehicle,
         );
@@ -1718,6 +1731,7 @@ impl Sim {
                     x: spawn_position.0,
                     z: spawn_position.1,
                     alt: spawn_position.2,
+                    source: None,
                 });
                 ai_state.cannon_noise = 4;
             }
@@ -1731,6 +1745,7 @@ impl Sim {
                     x: spawn_position.0,
                     z: spawn_position.1,
                     alt: spawn_position.2,
+                    source: None,
                 });
             }
             // 004a8b16..004a8b47 / 004a8c36..004a8c67: both type-7 tracer
@@ -2265,6 +2280,7 @@ impl Sim {
             x: spawn_position.0,
             z: spawn_position.1,
             alt: spawn_position.2,
+            source: None,
         });
         // 0x4a9eb6..0x4a9f2c: the round's attitude is the airframe attitude
         // plus the live gun-servo offsets (472d80/478d80); the -0xd5552
@@ -2354,6 +2370,7 @@ impl Sim {
                     x: object.x,
                     z: object.z,
                     alt: object.alt,
+                    source: None,
                 });
             }
             let rail_step = if ai_state.gear_reversing {
@@ -2574,6 +2591,7 @@ impl Sim {
                     x: object.x,
                     z: object.z,
                     alt: object.alt,
+                    source: None,
                 });
             }
         }
@@ -2656,6 +2674,7 @@ impl Sim {
                     x: object.x,
                     z: object.z,
                     alt: object.alt,
+                    source: None,
                 });
             }
             let rail_step = if ai_state.wing_aux_reversing {
@@ -2692,6 +2711,7 @@ impl Sim {
                         x: object.x,
                         z: object.z,
                         alt: object.alt,
+                        source: None,
                     });
                 }
                 let rail_step = if ai_state.gear_reversing {

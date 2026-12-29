@@ -772,6 +772,104 @@ fn memory_scan_uses_45_degree_aperture_without_vertical_tolerance() {
 }
 
 #[test]
+fn wide_scan_envelope_admits_side_and_rear_quarter_but_not_rear_cone() {
+    let mut sim = Sim::new();
+    sim.player_vehicle.target_scan_rear_blind_half_angle =
+        Some(cg_mission::oracle_angle_degrees_signed(45));
+    spawn_player(&mut sim);
+
+    // Directly abeam at yaw zero: outside every stock scan because the
+    // forward projection is zero, but outside the Black Hawk-style 45° rear
+    // blind cone.
+    let mut side = target_at(0, 0x40);
+    side.x = 5_000_000;
+    let side_id = sim.objects.spawn(side);
+    let priority_diag =
+        sim.diagnose_player_scan_candidate(side_id.index, ScanDiagnosticMode::PriorityAny);
+    assert!(
+        priority_diag.accepted,
+        "wide priority scan accepts an abeam target: {priority_diag:?}"
+    );
+    let memory_diag =
+        sim.diagnose_player_scan_candidate(side_id.index, ScanDiagnosticMode::Memory);
+    assert!(
+        memory_diag.accepted,
+        "wide memory scan accepts an abeam target: {memory_diag:?}"
+    );
+    let circular_diag =
+        sim.diagnose_player_scan_candidate(side_id.index, ScanDiagnosticMode::Circular);
+    assert_eq!(
+        circular_diag.first_rejection,
+        Some(ScanRejectReason::HorizontalAperture),
+        "the pilot-directed circular heading scan remains deliberately narrow"
+    );
+
+    // Rear quarter: behind the nose plane, but farther from the tail than
+    // the blind cone boundary. Stock rejects it as behind; wide accepts it.
+    let mut rear_quarter = target_at(-2_000_000, 0x40);
+    rear_quarter.x = 3_000_000;
+    let rear_quarter_id = sim.objects.spawn(rear_quarter);
+    let rear_quarter_diag =
+        sim.diagnose_player_scan_candidate(rear_quarter_id.index, ScanDiagnosticMode::PriorityAny);
+    assert!(
+        rear_quarter_diag.accepted,
+        "wide scan accepts rear-quarter geometry outside the blind cone: {rear_quarter_diag:?}"
+    );
+
+    // Narrowly aft: inside the 45-degree cone directly behind the aircraft.
+    let mut rear_cone = target_at(-3_000_000, 0x40);
+    rear_cone.x = 2_000_000;
+    let rear_cone_id = sim.objects.spawn(rear_cone);
+    let rear_cone_diag =
+        sim.diagnose_player_scan_candidate(rear_cone_id.index, ScanDiagnosticMode::PriorityAny);
+    assert_eq!(rear_cone_diag.first_rejection, Some(ScanRejectReason::BehindObserver));
+    assert!(!rear_cone_diag.accepted);
+}
+
+#[test]
+fn wide_priority_scan_ranks_rear_quarter_by_horizontal_range() {
+    let mut sim = Sim::new();
+    sim.player_vehicle.target_scan_rear_blind_half_angle =
+        Some(cg_mission::oracle_angle_degrees_signed(45));
+    spawn_player(&mut sim);
+    // Spawn the nearer rear-quarter target first. If its negative forward
+    // projection were cast directly into the stock unsigned nearness key,
+    // the farther ahead target would overwrite it. Wide-envelope ordering
+    // must use horizontal range instead.
+    let mut rear_quarter = target_at(-1_000_000, 0x40);
+    rear_quarter.x = 3_000_000;
+    let rear_quarter_id = sim.objects.spawn(rear_quarter);
+    let ahead_id = sim.objects.spawn(target_at(4_000_000, 0x40));
+    assert!(ahead_id.index > rear_quarter_id.index);
+
+    sim.step(&SimInputs { tm_priority: true, ..SimInputs::default() });
+    cycle_once(&mut sim);
+
+    assert_eq!(
+        sim.current_target,
+        Some(rear_quarter_id),
+        "the nearer rear-quarter target outranks the farther ahead target"
+    );
+}
+
+#[test]
+fn wide_memory_scan_memorizes_rear_quarter_without_vertical_tolerance() {
+    let mut sim = Sim::new();
+    sim.player_vehicle.target_scan_rear_blind_half_angle =
+        Some(cg_mission::oracle_angle_degrees_signed(45));
+    spawn_player(&mut sim);
+    let mut rear_quarter = target_at(-1_000_000, 0x40);
+    rear_quarter.x = 3_000_000;
+    rear_quarter.alt = 25_000_000;
+    let rear_quarter_id = sim.objects.spawn(rear_quarter);
+
+    sim.step(&SimInputs { tm_hold: true, ..SimInputs::default() });
+
+    assert_eq!(sim.target_memory.valid_count, 1);
+    assert_eq!(sim.current_target, Some(rear_quarter_id));
+}
+
+#[test]
 fn scanners_have_no_independent_hp_or_alive_prefilter() {
     // Oracle scans rely entirely on classification bits. A not-yet-
     // retemplated object with dead hitpoints or inactive host lifetime

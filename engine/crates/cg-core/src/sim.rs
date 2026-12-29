@@ -47,7 +47,8 @@ use ground::{
     WHEELED_AVOID_STEER_CONTROL, WHEELED_SLOPE_STEER_CONTROL, WHEELED_STEER_CONTROL,
 };
 pub use ordnance::{
-    chase_player_weapon_servos, enhanced_rocket_solution_point_from_state,
+    cannon_fire_cadence_window, chase_player_weapon_servos,
+    enhanced_rocket_solution_point_from_state,
     OrdnanceCollisionShape, BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS,
     PROJECTILE_RADIUS, ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
 };
@@ -352,8 +353,10 @@ pub struct FlightServices {
     pub tuning: FlightTuning,
     pub sin_table: SinTable,
     pub terrain_height: Box<dyn Fn(i32, i32) -> i32>,
-    /// Terrain character/type byte probe. Values >= 0xf0 are the oracle's
-    /// special/water class; absent probes conservatively mean land.
+    /// Terrain character/type byte probe at the oracle's truncating cell
+    /// coordinate (unlike the nearest-cell direct height reader). Values
+    /// >= 0xf0 are the special/water class; absent probes conservatively
+    /// mean land.
     pub terrain_character: Option<Box<dyn Fn(i32, i32) -> u8>>,
 }
 
@@ -698,8 +701,8 @@ pub struct Sim {
     pub active_player_count: u32,
     /// Master switch for player/helicopter collision damage and response.
     /// When false (`--collisions-off`): terrain impacts cost no hull or
-    /// gear health (the positional ground clamp still holds so the
-    /// airframe cannot sink through the heightfield), and object impacts
+    /// gear health (the positional land clamp still holds, while water
+    /// damping/submersion continues without hull loss), and object impacts
     /// apply neither the momentum impulse nor the cadenced damage - the
     /// helicopter flies through buildings. Testing affordance only.
     pub collisions_enabled: bool,
@@ -1316,6 +1319,15 @@ impl Sim {
         self.control_pulses_delivered |= 2;
     }
 
+    /// Return control ownership to the live semantic input path after replay
+    /// takeover's final input-ring frame has been applied. The packed lane is
+    /// replay-only in this host split; leaving it installed would mask every
+    /// later semantic input because the latch is persistent by design.
+    pub fn clear_oracle_control_latch(&mut self) {
+        self.oracle_control_record = None;
+        self.control_pulses_delivered = 0;
+    }
+
     pub fn merge_oracle_control_frame(
         &mut self,
         frame: &crate::replay::OracleControlFrame,
@@ -1426,6 +1438,13 @@ impl Sim {
     /// opens the debrief identically on every peer.
     pub fn mission_ended(&self) -> bool {
         self.mission_ended
+    }
+
+    /// Latch the end-of-mission sequencing bit without implying either a
+    /// win or loss trigger. Server-owned multiplayer death policies use this
+    /// when their rules make the mission terminal for every lane.
+    pub fn force_mission_end(&mut self) {
+        self.mission_ended = true;
     }
 
     /// Scale one hull-damage payload destined for the object at
@@ -2849,6 +2868,16 @@ impl Sim {
         }
     }
 
+    /// Canonical disabled-weapon mask for trigger aircraft-capability gates -
+    /// slot 0's lane airframe in multiplayer so every client agrees, the
+    /// single airframe otherwise.
+    pub(crate) fn canonical_disabled_weapons(&self) -> u8 {
+        match self.player_slots.first() {
+            Some(lane) => lane.vehicle.disabled_weapons,
+            None => self.player_vehicle.disabled_weapons,
+        }
+    }
+
     /// Canonical current-target link for TARG trigger conditions - slot 0's.
     pub(crate) fn canonical_current_target(&self) -> Option<ObjectId> {
         match self.player_slots.first() {
@@ -3282,6 +3311,10 @@ impl Sim {
                         // caseD-entry lanes: the object-collision query runs
                         // inside the same tick before position integration.
                         let case_d_entry = (object.x, object.z, object.alt);
+                        let case_d_upper_extent = ordnance_type_profiles
+                            .get(&object_index)
+                            .map(|profile| profile.upper_extent)
+                            .unwrap_or_else(|| CollisionProfile::fallback(object.behavior).upper_extent);
                         aircraft::integrate_helicopter_object_arm(
                             object,
                             is_player,
@@ -3298,6 +3331,7 @@ impl Sim {
                             mission_ended,
                             if is_player { control_record } else { None },
                             ground_contact_height,
+                            case_d_upper_extent,
                             // Player lanes run `run_player_object_scan_turn`
                             // ahead of this pass and are excluded from it;
                             // caseD NPC hulls are never scan subjects.

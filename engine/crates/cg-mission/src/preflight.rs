@@ -156,6 +156,10 @@ pub struct LoadoutStores {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadoutState {
     counts: [CountCycle; 3],
+    /// Mission-header default targets in family index order. Aircraft-specific
+    /// targets can replace the active count lanes, but switching back to an
+    /// aircraft without its own default restores these originals.
+    mission_targets: [u8; 3],
     default_show_efams: bool,
     show_efams: bool,
     occupants: [Option<OrdnanceFamily>; MAX_HARDPOINTS],
@@ -193,6 +197,7 @@ impl LoadoutState {
                 CountCycle::new(header.stingers as u8),
                 CountCycle::new(header.rockets as u8),
             ],
+            mission_targets: [header.hellfire as u8, header.stingers as u8, header.rockets as u8],
             default_show_efams: header.show_efams,
             show_efams: header.show_efams,
             occupants: [None; MAX_HARDPOINTS],
@@ -226,6 +231,26 @@ impl LoadoutState {
 
     pub fn efams_capable(&self) -> bool {
         self.efams_capable
+    }
+
+    /// Install active default targets in family order. The next
+    /// `reset_to_defaults` allocates toward these counts; manual edits after
+    /// that reset still belong to the pilot.
+    pub fn set_default_targets(&mut self, hellfires: u8, stingers: u8, rockets: u8) {
+        self.counts[0].target = hellfires;
+        self.counts[1].target = stingers;
+        self.counts[2].target = rockets;
+    }
+
+    /// Restore the mission-header targets after an aircraft-specific default
+    /// was active. This preserves the oracle behavior of aircraft such as the
+    /// Comanche family that have no authored ordnance override.
+    pub fn restore_mission_default_targets(&mut self) {
+        self.set_default_targets(
+            self.mission_targets[0],
+            self.mission_targets[1],
+            self.mission_targets[2],
+        );
     }
 
     /// Oracle Reset/entry initialization 004bdf37. Counts restart at zero and
@@ -726,6 +751,26 @@ mod tests {
         // from the fuselage center line.
         assert!(layout[2].x < layout[0].x);
         assert!(layout.iter().all(|slot| slot.area == HardpointArea::Internal));
+    }
+
+    #[test]
+    fn aircraft_default_targets_replace_and_restore_mission_targets() {
+        let mut state = LoadoutState::from_mission_header(&header(2, 2, 44, true, 0));
+        state.set_efams_capable(false);
+        state.set_hardpoint_geometry(16, 0);
+        state.set_store_caps([16, u16::MAX, 76]);
+        state.set_default_targets(16, 0, 0);
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Hellfires), 16);
+        assert_eq!(state.count(OrdnanceFamily::Stingers), 0);
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 0);
+        assert!(!state.increment_enabled(), "sixteen Hellfire packages fill the Apache pylons");
+
+        state.restore_mission_default_targets();
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Hellfires), 2);
+        assert_eq!(state.count(OrdnanceFamily::Stingers), 2);
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 44);
     }
 
     #[test]

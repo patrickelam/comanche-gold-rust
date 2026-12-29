@@ -12,13 +12,14 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "apache";
 pub const DISPLAY_NAME: &str = "AH-64D Apache Longbow";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(1200, 76, 16);
     VehicleProfile {
         model_asset: "APACHE.AI",
         // The Apache's gear is fixed, it has no internal weapons bay, and it
@@ -68,8 +69,9 @@ pub fn profile() -> VehicleProfile {
         // 30mm-class guns report with the heavier GUN.WAV; 20mm and under
         // keep the stock CANNON.WAV.
         cannon_sound: "GUN.WAV",
-        store_caps: caps(1200, 76, 16),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(16, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -382,8 +384,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

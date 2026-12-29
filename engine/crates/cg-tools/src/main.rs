@@ -1,3 +1,4 @@
+mod aircraft_dashboard;
 mod capture_compress;
 mod fb;
 mod fnt;
@@ -31,6 +32,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
+  cg-tools aircraft dashboard <output.svg>
   cg-tools pff info <archive>
   cg-tools pff check <archive>
   cg-tools pff list <archive> [filter]
@@ -122,6 +124,9 @@ fn run(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::Usage);
     }
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    if argv.len() >= 2 && argv[0] == "aircraft" && argv[1] == "dashboard" {
+        return emit(aircraft_dashboard::aircraft_dashboard_command(&argv[2..]));
+    }
     if argv.len() >= 3 && argv[0] == "replay" && argv[1] == "compare-checkpoints" {
         return emit_cli(compare_replay_checkpoints(&argv[2..]));
     }

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 cg-asset = { version = "0.1.0", path = "../cg-asset" }
+cg-aircraft = { version = "0.1.0", path = "../cg-aircraft" }
 cg-core = { version = "0.1.0", path = "../cg-core" }
 cg-harness = { version = "0.1.0", path = "../cg-harness" }
 cg-mission = { version = "0.1.0", path = "../cg-mission" }

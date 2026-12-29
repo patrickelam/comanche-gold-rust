@@ -29,8 +29,8 @@ pub use config::{
     Config, FlightModel, FlightTuning, Keybinds, PilotAssists, CYCLIC_AFT, CYCLIC_FORWARD,
     CYCLIC_LEFT, CYCLIC_LIMIT_OVERRIDE, CYCLIC_RIGHT, DEBRIEF_EXIT, DEBRIEF_PLAYBACK,
     DEBRIEF_RESTART, FIRE, MENU_ACCEPT, MENU_BACK, MENU_DOWN, MENU_LEFT, MENU_RIGHT, MENU_UP,
-    MISSION_END, MISSION_EXIT, PEDAL_LEFT, PEDAL_RIGHT, TARGET_BREAK, TARGET_CYCLE,
-    TEAM_MATE_ORDERS,
+    MISSION_END, MISSION_EXIT, PEDAL_LEFT, PEDAL_RIGHT, REPLAY_TAKEOVER, TARGET_BREAK,
+    TARGET_CYCLE, TEAM_MATE_ORDERS,
 };
 pub use flight::{flight_tick, FlightInput, SinTable};
 pub use object::{object_flags, Object, ObjectArena, ObjectId};
@@ -53,7 +53,7 @@ pub use sim::{
     WING_DIRECT_FIRE_SOUND,
 };
 pub use vehicle::{scale_fixed, VehicleProfile, FIXED_ONE};
-pub use weapons::{WeaponSlot, WeaponStores};
+pub use weapons::{OrdnanceLoadout, WeaponSlot, WeaponStores};
 
 /// The sim tick rate - locked, inviolable.
 pub const TICK_HZ: u32 = 60;

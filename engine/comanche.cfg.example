@@ -440,6 +440,8 @@ mission_end = E
 debrief_restart = 1
 debrief_exit = 2
 debrief_playback = 3
+# State-6 mission playback takeover: truncate the replay and resume live input.
+replay_takeover = Alt+T
 # Multiplayer manual_respawn death policy: wreck-view respawn request.
 mp_respawn = T
 

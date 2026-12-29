@@ -229,6 +229,17 @@ pub struct VehicleProfile {
     /// the aircraft flies. Large unshaped airframes cannot mask completely;
     /// zero (stock) means nap-of-earth flight can hide the aircraft fully.
     pub stealth_floor: i32,
+    /// Optional wide target-acquisition envelope override, expressed as the
+    /// half-angle of the blind cone directly behind the aircraft. `None`
+    /// preserves the oracle's mode-specific scan geometry exactly. `Some`
+    /// applies to the priority and target-memory acquisition scans (not the
+    /// deliberately narrow heading/circular scan): horizontally, every
+    /// bearing outside the rear blind cone is eligible, including abeam and
+    /// rear-quarter bearings; vertically, the oracle's generous
+    /// quarter-distance tolerance is measured against horizontal range
+    /// rather than forward projection so abeam targets do not vanish.
+    /// Acquisition only - lock retention remains geometry-independent.
+    pub target_scan_rear_blind_half_angle: Option<i32>,
 
     // ---- equipment ----
     /// Whether the landing gear retracts in flight. Fixed-gear aircraft
@@ -273,9 +284,9 @@ pub struct VehicleProfile {
     /// azimuth and to elevation around the tilted bore. Trainable mounts
     /// ignore it - they articulate to the min/max limits instead.
     pub cannon_fixed_arc: i32,
-    /// Cannon fire-report asset name. Presentation metadata only - the
-    /// deterministic sim never reads it; the host audio pass stages this
-    /// asset for the ownship fire voice instead of the stock `CANNON.WAV`.
+    /// Cannon fire-report asset name. The host audio pass stages this asset
+    /// for the flat ownship fire voice; multiplayer also maps it to the
+    /// canonical numbered sound table for positional remote-player reports.
     pub cannon_sound: &'static str,
     /// `.AI` type-record asset the airframe's visual model loads from
     /// (oracle `PLAYER.AI` - the 24-part articulated COMA layout). Kept in
@@ -353,6 +364,12 @@ pub struct VehicleProfile {
     /// replaces that count before lobby ammunition scaling, gameplay tuning,
     /// and the airframe store cap. `None` preserves stock mission behavior.
     pub default_cannon_rounds: Option<i64>,
+    /// Airframe-authored default expendable ordnance. This is the starting
+    /// and reset loadout for rockets, Stingers, and Hellfires before lobby
+    /// ammunition scaling, gameplay tuning, and store caps; manual preflight
+    /// edits still override it. `None` preserves the mission-header defaults
+    /// exactly, as the Comanche family requires.
+    pub default_ordnance_loadout: Option<crate::weapons::OrdnanceLoadout>,
     /// Per-class store caps independent of the mission loadout. `None`
     /// means the mission header counts apply uncapped (stock Comanche
     /// behavior). Caps clamp both the runtime stores and the FARP
@@ -417,6 +434,20 @@ impl VehicleProfile {
         (166_i64 * i64::from(self.flapback_onset) / 218_584) as i32
     }
 
+    /// Numbered-sound table identity `(sound_number, range_class)` used when
+    /// this aircraft's cannon report is emitted as a positional multiplayer
+    /// event. The direct-fire NPC constructors pin these mappings: sound 7 is
+    /// `GUN.WAV`, sound 10 is `TANKBOOM.WAV`, and sound 12 is `CANNON.WAV`.
+    pub fn cannon_positional_sound(&self) -> (u8, u8) {
+        if self.cannon_sound.eq_ignore_ascii_case("GUN.WAV") {
+            (7, 2)
+        } else if self.cannon_sound.eq_ignore_ascii_case("TANKBOOM.WAV") {
+            (10, 1)
+        } else {
+            (12, 2)
+        }
+    }
+
     /// The RAH-66 Comanche: the oracle's own values verbatim. Every
     /// multiplier is exactly 1.0 and every constant matches the hardcoded
     /// value the caseD integrator used before parameterization, so this
@@ -459,6 +490,7 @@ impl VehicleProfile {
         detection_scale: FIXED_ONE,
         sensor_range_scale: FIXED_ONE,
         stealth_floor: 0,
+        target_scan_rear_blind_half_angle: None,
 
         retractable_gear: true,
         internal_bay: true,
@@ -494,6 +526,7 @@ impl VehicleProfile {
         ],
         disabled_weapons: 0,
         default_cannon_rounds: None,
+        default_ordnance_loadout: None,
         store_caps: None,
         seat_lateral_offset: 0,
     };
@@ -527,6 +560,8 @@ mod tests {
         assert!(v.retractable_gear && v.internal_bay && v.efams_capable && v.trainable_cannon);
         assert_eq!(v.hull_override, None);
         assert_eq!(v.default_cannon_rounds, None);
+        assert_eq!(v.default_ordnance_loadout, None);
         assert_eq!(v.store_caps, None);
+        assert_eq!(v.target_scan_rear_blind_half_angle, None);
     }
 }

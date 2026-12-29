@@ -29,7 +29,8 @@ use cg_asset::AssetSource;
 use cg_core::config::{ALTITUDE_LOCK_ENTRY, CHAT_CHEAT, MP_RESPAWN, SIM_PAUSE};
 use cg_core::{
     FlightInput, Keybinds, CYCLIC_LIMIT_OVERRIDE, DEBRIEF_EXIT, DEBRIEF_PLAYBACK, DEBRIEF_RESTART,
-    FIRE, MISSION_END, MISSION_EXIT, TARGET_BREAK, TARGET_CYCLE, TEAM_MATE_ORDERS,
+    FIRE, MISSION_END, MISSION_EXIT, REPLAY_TAKEOVER, TARGET_BREAK, TARGET_CYCLE,
+    TEAM_MATE_ORDERS,
 };
 use cg_render::text::{draw_text as draw_fnt_text, draw_text_baseline, measure_text};
 use cg_render::{
@@ -45,11 +46,13 @@ mod debrief;
 mod mfd_tads;
 mod multiplayer;
 mod pause;
+mod replay;
 mod types;
 mod view;
 
 pub(crate) use audio_runtime::{FireFeedback, WarnlockCadence};
 pub(crate) use cheats::*;
+pub(crate) use replay::*;
 pub(crate) use types::*;
 pub(crate) use view::*;
 
@@ -282,6 +285,20 @@ pub(crate) struct MissionSession {
     /// The BAR0 handler runs outside either staging scope, so the pending
     /// latch carries the command across that boundary.
     pub(crate) end_mission_command_pending: bool,
+    /// Oracle demo recorder owned directly while the live mission is being
+    /// recorded. During playback ownership moves into `replay_pump` so the
+    /// pump can consume and mutate camera bytes; after TAKE the same pump
+    /// remains the recorder owner to preserve its input-ring frame.
+    pub(crate) demo_recorder: Option<cg_core::OracleDemo>,
+    /// Active replay pump for REVP/RECP playback. Kept after TAKE until any
+    /// consumed-but-unapplied ring frame has released into the sim.
+    pub(crate) replay_pump: Option<cg_core::OracleReplayPump>,
+    /// Edge counts and special commands accumulated between the oracle's
+    /// five-generation-per-second recording boundaries.
+    pub(crate) recording_input_backlog: InputBacklog,
+    /// Oracle scoring gate: any session entered through playback - or any
+    /// mission that uses playback - can no longer mint career progress.
+    pub(crate) playback_entered: bool,
     /// Latched multiplayer respawn request under the `manual_respawn`
     /// death policy: set by the MP_RESPAWN key edge while the local hull
     /// is dead, re-emitted on every input quantum until the lane
@@ -337,7 +354,7 @@ pub(crate) struct MissionSession {
     /// input publication is possible. Emptied only when a wire record is
     /// actually published, so fire/scan/command edges are consumed exactly
     /// once even while baseline or prediction state is unavailable.
-    pub(crate) mp_input_backlog: MpInputBacklog,
+    pub(crate) mp_input_backlog: InputBacklog,
     /// Interactive thin-client diagnostics - accumulated per
     /// quantum and flushed to the netplay log every 120 frames. Kept off
     /// the simulation path entirely.
@@ -900,6 +917,65 @@ impl MissionSession {
             + panel_slide
     }
 
+    /// Fill never-written holes in the chin-window aperture extension rows.
+    /// The voxel fan leaves zero bytes in columns whose rays terminate
+    /// early, so transparent lower-panel openings would otherwise show raw
+    /// black holes with canopy frame members hanging over void. Smearing the
+    /// nearest written pixel downward in the same screen column continues
+    /// close terrain (or sky) plausibly. Confined to rows below the
+    /// unextended aperture bottom: oracle-aperture rows are never touched,
+    /// so layouts without the extension keep byte-exact behavior.
+    fn fill_aperture_extension_holes(&mut self) {
+        if self.camera_system.mode() != camera::MODE_FORWARD_COCKPIT
+            || !crate::cockpit_custom::aperture_extends_to_frame_bottom(self.cockpit_style)
+        {
+            return;
+        }
+        let width = self.frame.width as i32;
+        let height = self.frame.height as i32;
+        let viewport = crate::cockpit_custom::viewport_rects_for_style(
+            self.cockpit_style,
+            width,
+            height,
+            self.seat_lateral_offset,
+        )
+        .forward_world;
+        let fill_top = viewport.y + self.unextended_aperture_height();
+        if fill_top >= height {
+            return;
+        }
+        let x0 = viewport.x.max(0);
+        let x1 = (viewport.x + viewport.w).min(width);
+        for x in x0..x1 {
+            // Seed with the nearest written pixel at or above the extension
+            // boundary; columns whose aperture content is entirely holes
+            // stay untouched.
+            let mut last = 0u8;
+            let mut seeded = false;
+            let mut y = fill_top - 1;
+            while y >= viewport.y {
+                let value = self.frame.pixels[(y * width + x) as usize];
+                if value != 0 {
+                    last = value;
+                    seeded = true;
+                    break;
+                }
+                y -= 1;
+            }
+            if !seeded {
+                continue;
+            }
+            for y in fill_top..height {
+                let index = (y * width + x) as usize;
+                if self.frame.pixels[index] == 0 {
+                    self.frame.pixels[index] = last;
+                } else {
+                    last = self.frame.pixels[index];
+                }
+            }
+        }
+    }
+
     /// Current world aperture in source-framebuffer pixels. Forward cockpit
     /// uses the byte-exact fixed-top/panel-slid-height aperture; every other
     /// viewport shape currently presents world through the whole frame.
@@ -1064,6 +1140,10 @@ impl FrameSource for MissionSession {
             return true;
         }
 
+        // State-6 playback leaves camera/menu input live but locks gameplay
+        // controls until TAKE converts the recording back to live input.
+        let replay_input_locked = self.playback_active();
+
         // Scan 0x13 (R) enters the oracle multiplayer-chat line. The open
         // branch compares only BL=0x13 and separately rejects the keyboard
         // BIOS control-key bit (`test byte ptr [004b7f80],2`): Shift and Alt
@@ -1075,6 +1155,7 @@ impl FrameSource for MissionSession {
         let ctrl_down =
             input.down(cg_shell::Key::ControlLeft) || input.down(cg_shell::Key::ControlRight);
         if !cheat_was_active
+            && !replay_input_locked
             && input::action_edge(input, &self.keybinds, CHAT_CHEAT)
             && !ctrl_down
             && self.altitude_modal.is_none()
@@ -1132,6 +1213,7 @@ impl FrameSource for MissionSession {
         let team_orders_edge = input::action_edge(input, &self.keybinds, TEAM_MATE_ORDERS);
         let wingman_modal_was_active = self.wingman_orders_modal;
         if !wingman_modal_was_active
+            && !replay_input_locked
             && !cheat_modal_capturing
             && team_orders_edge
             && self.altitude_modal.is_none()
@@ -1176,7 +1258,7 @@ impl FrameSource for MissionSession {
         let altitude_toggle_edge =
             input::action_edge(input, &self.keybinds, "altitude_lock_toggle");
         let modal_was_active = self.altitude_modal.is_some();
-        if !modal_was_active && !wingman_modal_capturing && altitude_entry_edge {
+        if !modal_was_active && !replay_input_locked && !wingman_modal_capturing && altitude_entry_edge {
             self.altitude_modal = Some(input::AltitudeEntryModal::default());
         }
         let modal_capturing =
@@ -1197,14 +1279,17 @@ impl FrameSource for MissionSession {
         }
         if let Some(value) = modal_commit {
             let parameter = input::altitude_command_parameter(value);
+            let command = cg_core::OracleSpecialCommand {
+                tag: cg_core::OracleControlFrame::COMMAND_EXTERNAL_ALTITUDE_TARGET,
+                parameter,
+            };
             if mp_session_active(&self.active_mp_session) {
-                mp_command = Some(cg_core::OracleSpecialCommand {
-                    tag: cg_core::OracleControlFrame::COMMAND_EXTERNAL_ALTITUDE_TARGET,
-                    parameter,
-                });
-            } else if let Some(player) = self.sim.player.and_then(|id| self.sim.objects.get_mut(id))
-            {
-                player.dynamics.external_altitude_target = parameter as i32;
+                mp_command = Some(command);
+            } else {
+                if let Some(player) = self.sim.player.and_then(|id| self.sim.objects.get_mut(id)) {
+                    player.dynamics.external_altitude_target = parameter as i32;
+                }
+                self.queue_recording_command(command);
             }
             self.altitude_lock_active = true;
         }
@@ -1227,7 +1312,7 @@ impl FrameSource for MissionSession {
         // Unmodified K posts the current clearance channel as command 0x0d;
         // unmodified L toggles byte6 bit 0x10. Alt-modified forms never reach
         // this path because they own the numeric modal above.
-        if !modal_capturing && !alt_down && altitude_set_edge {
+        if !modal_capturing && !replay_input_locked && !alt_down && altitude_set_edge {
             // The posted clearance channel is live ownship state: in
             // thin-client mode it must come from the predicted/replicated view, not the
             // unstepped startup sim.
@@ -1235,18 +1320,21 @@ impl FrameSource for MissionSession {
                 .presentation_player_object()
                 .map(|player| player.dynamics.agl)
                 .unwrap_or(0);
+            let command = cg_core::OracleSpecialCommand {
+                tag: cg_core::OracleControlFrame::COMMAND_EXTERNAL_ALTITUDE_TARGET,
+                parameter: current_agl as u32,
+            };
             if mp_session_active(&self.active_mp_session) {
-                mp_command = Some(cg_core::OracleSpecialCommand {
-                    tag: cg_core::OracleControlFrame::COMMAND_EXTERNAL_ALTITUDE_TARGET,
-                    parameter: current_agl as u32,
-                });
-            } else if let Some(player) = self.sim.player.and_then(|id| self.sim.objects.get_mut(id))
-            {
-                player.dynamics.external_altitude_target = current_agl;
+                mp_command = Some(command);
+            } else {
+                if let Some(player) = self.sim.player.and_then(|id| self.sim.objects.get_mut(id)) {
+                    player.dynamics.external_altitude_target = current_agl;
+                }
+                self.queue_recording_command(command);
             }
             self.altitude_lock_active = true;
         }
-        if !modal_capturing && !alt_down && altitude_toggle_edge {
+        if !modal_capturing && !replay_input_locked && !alt_down && altitude_toggle_edge {
             self.altitude_lock_active = !self.altitude_lock_active;
         }
 
@@ -1321,6 +1409,13 @@ impl FrameSource for MissionSession {
             fl_pitch_up,
             fl_recenter,
         );
+
+        // TAKE/Alt+T is a mission-input key parallel to the camera table:
+        // playback stops at the current read offset and the same input loop
+        // resumes live control without a mission restart.
+        if replay_input_locked && input::action_edge(input, &self.keybinds, REPLAY_TAKEOVER) {
+            self.takeover_playback();
+        }
 
         // HMD color is byte-decoded cyclic state. Resolve the new standard
         // color pair through the mission palette on each configured edge.
@@ -1568,10 +1663,10 @@ impl FrameSource for MissionSession {
         // Fixed-gear airframes have no actuator at all: the sim drops the
         // toggle pulse and the host must not play the mechanism sound.
         // Bayless airframes likewise have no door mechanism.
-        if gear_toggle && self.sim.player_vehicle.retractable_gear {
+        if !replay_input_locked && gear_toggle && self.sim.player_vehicle.retractable_gear {
             self.play_kda_detached("GEAR.KDA");
         }
-        if stores_toggle && self.sim.player_vehicle.internal_bay {
+        if !replay_input_locked && stores_toggle && self.sim.player_vehicle.internal_bay {
             self.play_kda_detached("DOOR.KDA");
         }
 
@@ -1634,6 +1729,15 @@ impl FrameSource for MissionSession {
             debrief_armed && input::action_edge(input, &self.keybinds, DEBRIEF_EXIT);
         let playback_pressed =
             debrief_armed && input::action_edge(input, &self.keybinds, DEBRIEF_PLAYBACK);
+
+        if !mp_session_active(&self.active_mp_session) {
+            if let Some(order) = wingman_order {
+                self.queue_recording_command(cg_core::OracleSpecialCommand {
+                    tag: cg_core::OracleControlFrame::COMMAND_WINGMAN_ORDER,
+                    parameter: order,
+                });
+            }
+        }
 
         if mp_session_active(&self.active_mp_session) {
             // Network ingress is deferred until after input production and
@@ -1987,27 +2091,90 @@ impl FrameSource for MissionSession {
         } else {
             let end_mission_command =
                 end_pressed || std::mem::take(&mut self.end_mission_command_pending);
-            self.step_simulation(&cg_core::SimInputs {
+            if end_mission_command {
+                self.queue_recording_command(cg_core::OracleSpecialCommand {
+                    tag: cg_core::OracleControlFrame::COMMAND_END_MISSION,
+                    parameter: 0,
+                });
+            }
+
+            // Live recording consumes the same generation-level input shape
+            // as multiplayer packing. Byte-7 mode bits are absolute levels,
+            // so apply this quantum's semantic key transitions to the lane's
+            // current modes before sampling the boundary state.
+            let mut tm_memory_mode = self.sim.tm_memory_mode;
+            let mut tm_priority_mode = self.sim.tm_priority_mode;
+            if tm_heading {
+                tm_memory_mode = false;
+                tm_priority_mode = false;
+            }
+            if tm_priority {
+                tm_priority_mode = true;
+                tm_memory_mode = false;
+            }
+            if tm_toggle {
+                if !tm_memory_mode {
+                    tm_priority_mode = !tm_priority_mode;
+                }
+                tm_memory_mode = false;
+            }
+            if tm_hold_plain || tm_hold_modified {
+                tm_memory_mode = true;
+            }
+            let generation = cg_core::OracleGenerationInput {
                 flight: axes,
-                trigger: fire,
-                trigger_events: fire_edges,
-                weapon_select,
-                weapon_cycle,
-                target_cycle,
+                fire_events: fire_edges.min(15) as u8,
+                target_scan_events: target_cycle as u8,
+                waypoint_events: waypoint_cycle_events.min(3) as u8,
+                trigger_held: fire,
+                ctrl_held: ctrl_down,
+                altitude_lock: self.altitude_lock_active,
+                gear_pulse: gear_toggle,
+                rotor_pulse: rotor_toggle,
+                stores_pulse: stores_toggle,
+                weapon_class: weapon_select.unwrap_or(self.sim.selected_weapon).index() as u8,
                 target_break,
-                tm_heading,
-                tm_priority,
-                tm_toggle,
-                tm_hold: tm_hold_plain,
-                tm_hold_modified,
-                rotor_toggle,
-                gear_toggle,
-                stores_toggle,
-                wingman_order,
-                waypoint_cycle_events,
-                end_mission_command,
-                oracle_control: None,
-            });
+                target_memory_scan: tm_hold_plain,
+                target_memory_mode: tm_memory_mode,
+                target_priority_mode: tm_priority_mode,
+                map_zoom_in: input::action_down(input, &self.keybinds, "mfd_zoom_in"),
+                map_zoom_out: input::action_down(input, &self.keybinds, "mfd_zoom_out"),
+                map_mode: (self.map_detail as u8) << 3,
+                special_command: None,
+            };
+            self.record_live_input_generation(&generation);
+
+            let playback_active = self.playback_active();
+            self.begin_oracle_replay_tick();
+            if playback_active {
+                // Packed post-assist replay input is injected below the
+                // semantic mapper. Live stick/weapon input is deliberately
+                // not double-processed while the recording owns the lane.
+                self.step_simulation(&cg_core::SimInputs::default());
+            } else {
+                self.step_simulation(&cg_core::SimInputs {
+                    flight: axes,
+                    trigger: fire,
+                    trigger_events: fire_edges,
+                    weapon_select,
+                    weapon_cycle,
+                    target_cycle,
+                    target_break,
+                    tm_heading,
+                    tm_priority,
+                    tm_toggle,
+                    tm_hold: tm_hold_plain,
+                    tm_hold_modified,
+                    rotor_toggle,
+                    gear_toggle,
+                    stores_toggle,
+                    wingman_order,
+                    waypoint_cycle_events,
+                    end_mission_command,
+                    oracle_control: None,
+                });
+            }
+            self.finish_oracle_replay_tick();
         }
 
         let presentation_update_start = std::time::Instant::now();
@@ -2677,6 +2844,7 @@ impl FrameSource for MissionSession {
             viewport_y: world_viewport.y as i64,
             viewport_width: world_viewport.w as i64,
             viewport_height: world_viewport.h as i64,
+            optical_viewport_height: projection_center_h as i64,
             cloud_scroll_x: (mission_view.tick as i32).wrapping_mul(131_072),
             ..Default::default()
         };
@@ -3489,6 +3657,11 @@ impl FrameSource for MissionSession {
         // needed only when a visible page-1 variant actually selects the
         // sensor feed; TADS, rotor-instrument, damage, moving-map-only, and
         // panel-hidden presentations leave the scratch empty.
+        // Chin-window coverage: the world passes are complete here, so any
+        // zero bytes left inside the extension rows are fan holes. Fill them
+        // before the sensor-feed copy and panel compositing so transparent
+        // lower-panel openings never show raw void.
+        self.fill_aperture_extension_holes();
         let sensor_copy_start = std::time::Instant::now();
         let mut pre_panel_pixels = std::mem::take(&mut self.pre_panel_scratch);
         pre_panel_pixels.clear();
@@ -3649,10 +3822,20 @@ impl FrameSource for MissionSession {
                 } else {
                     None
                 };
+                let mut lighting_rows = cockpit_lighting.rows;
+                if view.panel_displays
+                    && self.cockpit_style != crate::cli_config::CockpitStyle::Comanche
+                {
+                    // Procedural paints are flat fills, so a full oracle
+                    // shade swing reads as a color jump on the larger faces.
+                    for row in &mut lighting_rows[1..] {
+                        *row = (49 + *row) / 3;
+                    }
+                }
                 composite_cockpit(
                     &mut self.frame,
                     cockpit,
-                    &cockpit_lighting.rows,
+                    &lighting_rows,
                     panel_slide,
                     coverage,
                 );
@@ -3685,20 +3868,30 @@ impl FrameSource for MissionSession {
                 .map(|entry| entry.object.alive)
                 .unwrap_or(false)
         });
+        let hud_player_lane = hud_subject_id
+            .and_then(|subject_id| mission_view.player_slot_for_object(subject_id));
+        // Network player aircraft carry a small reconstructed AircraftAiState
+        // for stores-rail articulation. That presentation shim must not make a
+        // remote pilot look like an NPC fire-control lane: whenever a player
+        // lane owns the subject, its replicated selection/targeting state wins.
         let hud_subject_ai = hud_subject_id
             .filter(|id| Some(*id) != mission_view.player)
+            .filter(|_| hud_player_lane.is_none())
             .and_then(|id| mission_view.aircraft_ai(id));
         // Weapon byte `[edi*8+0x46ed87] & 7`: for the player lane the host
         // selection state; for an AI airframe the fire-control mode byte
         // (modes 0..=3 map cannon/rockets/Stingers/Hellfires in the same
-        // order as the weapon slots, ai-aircraft-spec §7).
+        // order as the weapon slots, ai-aircraft-spec §7). A remote player
+        // lane carries its authoritative selection in the replicated lane
+        // entry, so team-mate/spectator HUDs follow what that pilot actually
+        // has selected instead of falling back to cannon.
         let hud_weapon = if let Some(ai) = hud_subject_ai {
             cg_core::WeaponSlot::from_index(ai.controls.weapon_class())
                 .unwrap_or(cg_core::WeaponSlot::Cannon)
         } else if hud_subject_id.is_some() && hud_subject_id != mission_view.player {
-            // Remote-player team-mate lanes carry no host selection state;
-            // the zero mode byte is the lane-neutral fallback.
-            cg_core::WeaponSlot::Cannon
+            hud_player_lane
+                .map(|lane| lane.selected_weapon)
+                .unwrap_or(cg_core::WeaponSlot::Cannon)
         } else if self.mp_mission_view.is_some() {
             // Multiplayer: the authoritative lane projection lags a
             // local selection keypress by a network round trip plus the 10 Hz
@@ -3757,7 +3950,7 @@ impl FrameSource for MissionSession {
                 level_center_y8: world_viewport
                     .y
                     .wrapping_mul(256)
-                    .wrapping_add(world_viewport.h.wrapping_mul(128)),
+                    .wrapping_add(projection_center_h.wrapping_mul(128)),
                 kx: projection_kx,
                 ky: projection_ky,
                 pitch_displacement8: object_pitch8,
@@ -3775,6 +3968,31 @@ impl FrameSource for MissionSession {
             let project_hud_rotated = |lateral: i32, depth: i32, vertical: i32| {
                 hud_projection.project_rotated(lateral, depth, vertical)
             };
+            // GPU object rendering rotates points with the full floating-point
+            // camera basis and lets the hardware viewport/output scaler place
+            // them. Target symbology is indexed-overlay vector art drawn before
+            // that scaler, so project it into the same source-space aperture;
+            // the shell's shared aspect-fit scale then keeps it registered with
+            // the GPU model. Other world-anchored HUD primitives intentionally
+            // keep the byte-decoded software projection above.
+            let gpu_target_projection = gpu_fast_world.then(|| {
+                crate::mission_gpu::projection::GpuObjectProjection {
+                    camera_x: view.x,
+                    camera_z: view.z,
+                    camera_alt: view.alt,
+                    yaw: view.yaw,
+                    pitch: view.pitch as u32,
+                    roll: view.roll as u32,
+                    zoom_focal_scale: self.camera_system.zoom_focal_scale_q16() as f32 / 65536.0,
+                    viewport_x: world_viewport.x,
+                    viewport_y: world_viewport.y,
+                    viewport_width: world_viewport.w,
+                    viewport_height: world_viewport.h,
+                }
+            });
+            let project_gpu_target = |world_x: i64, world_y: i64, world_z: i64| {
+                gpu_target_projection.and_then(|projection| projection.project(world_x, world_y, world_z))
+            };
             let hover_hold_active = mission_view.hover_hold_assist;
 
             // Hellfire range-to-go bar, oracle 004b0b13..004b0c4a: use the
@@ -3790,6 +4008,8 @@ impl FrameSource for MissionSession {
                     let missile = &mission_view.object(missile_index)?.object;
                     let subject_has_target = if let Some(ai) = hud_subject_ai {
                         ai.target.is_some()
+                    } else if let Some(lane) = hud_player_lane {
+                        lane.current_target.is_some()
                     } else {
                         mission_view.current_target.is_some()
                     };
@@ -3812,13 +4032,22 @@ impl FrameSource for MissionSession {
             // positions are the slots' memorized triples and the active target
             // is excluded from the small-marker pass.
             let mut memory_targets: [Option<hud::MemoryTargetSymbol<'_>>; 6] = [None; 6];
-            if mission_view.tm_memory_mode {
+            let subject_target_memory = hud_player_lane
+                .map(|lane| &lane.target_memory)
+                .unwrap_or(&mission_view.target_memory);
+            let subject_tm_memory_mode = hud_player_lane
+                .map(|lane| lane.tm_memory_mode)
+                .unwrap_or(mission_view.tm_memory_mode);
+            let subject_current_target = hud_player_lane
+                .map(|lane| lane.current_target)
+                .unwrap_or(mission_view.current_target);
+            if subject_tm_memory_mode {
                 for (slot_index, (out, slot)) in memory_targets
                     .iter_mut()
-                    .zip(mission_view.target_memory.slots.iter())
+                    .zip(subject_target_memory.slots.iter())
                     .enumerate()
                 {
-                    if slot.id.is_some() && slot.id != mission_view.current_target {
+                    if slot.id.is_some() && slot.id != subject_current_target {
                         let label = slot.id.and_then(|id| {
                             self.object_models
                                 .iter()
@@ -3831,14 +4060,16 @@ impl FrameSource for MissionSession {
                                 z: slot.position.2,
                                 alt: slot.position.1,
                             },
-                            revealed: mission_view.target_memory.presentation_countdown
+                            revealed: subject_target_memory.presentation_countdown
                                 < slot_index as i32 + 1,
                             label,
                         });
                     }
                 }
             }
-            let target_visible = mission_view.owner_target_tracking.valid != 0;
+            let target_visible = hud_player_lane
+                .map(|lane| lane.owner_target_tracking.valid != 0)
+                .unwrap_or(mission_view.owner_target_tracking.valid != 0);
             let dynamics = &player.dynamics;
             let target_in_envelope = match hud_weapon {
                 cg_core::WeaponSlot::Cannon => {
@@ -3885,6 +4116,8 @@ impl FrameSource for MissionSession {
             // or the AI subject's owner-target lane.
             let subject_target_id = if hud_subject_ai.is_some() {
                 hud_subject_ai.and_then(|ai| ai.target)
+            } else if let Some(lane) = hud_player_lane {
+                lane.current_target
             } else {
                 mission_view.current_target
             };
@@ -4102,6 +4335,24 @@ impl FrameSource for MissionSession {
                             name,
                         ))
                     })
+            } else if let Some(lane) = hud_player_lane {
+                lane.current_target.and_then(|target_id| {
+                    let object = &mission_view.object_by_generation(target_id)?.object;
+                    let name = self
+                        .object_models
+                        .iter()
+                        .find(|binding| binding.id == target_id)
+                        .map(|binding| binding.display_name.clone())
+                        .unwrap_or_else(|| format!("{:?}", object.behavior).to_uppercase());
+                    let tracking = lane.owner_target_tracking;
+                    let (x, alt, z) = hud_target_position_for_renderer(
+                        self.renderer_mode,
+                        lane.tm_memory_mode,
+                        (tracking.x, tracking.y, tracking.z),
+                        (object.x, object.alt, object.z),
+                    );
+                    Some((x, z, alt + self.target_vertical_center(target_id), name))
+                })
             } else {
                 target_info.clone()
             };
@@ -4173,6 +4424,11 @@ impl FrameSource for MissionSession {
                 optical_zoom_scalar: self.camera_system.zoom_scalar(),
                 camera_position: (self.cam.x, self.cam.z, self.cam.alt),
                 project_world: &project_hud,
+                target_project_world: if gpu_fast_world {
+                    Some(&project_gpu_target)
+                } else {
+                    None
+                },
                 project_rotated: Some(&project_hud_rotated),
                 alt_rate_marker: self.hud_agl_marker,
                 radar: radar_input,
@@ -4211,13 +4467,17 @@ impl FrameSource for MissionSession {
                             cg_core::WeaponSlot::Hellfires => i64::from(ai.ammo[2]),
                             _ => 500,
                         }
+                    } else if let Some(lane) = hud_player_lane {
+                        lane.weapons.ammunition(hud_weapon)
                     } else {
                         mission_view.weapons.ammunition(hud_weapon)
                     };
                     let status_input = hud::WeaponStatusInput {
                         state: hud_weapon.index() as u8,
                         count: status_count,
-                        stores_rail: mission_view.stores_rail,
+                        stores_rail: hud_player_lane
+                            .map(|lane| lane.stores_rail)
+                            .unwrap_or(mission_view.stores_rail),
                         // Bayless airframes carry stores externally - the
                         // count renders primary at any rail position. NPC
                         // subjects never have the Comanche's internal bay.
@@ -4228,10 +4488,18 @@ impl FrameSource for MissionSession {
                         // set - externally-mounted Hellfires fire regardless
                         // of the bay rail. The byte is global in the oracle,
                         // not per-subject.
-                        hellfire_count_no_dim: mission_view.efams,
-                        target_priority: mission_view.tm_priority_mode,
-                        target_hold: mission_view.tm_memory_mode,
-                        target_hold_count: mission_view.target_memory.valid_count,
+                        hellfire_count_no_dim: hud_player_lane
+                            .map(|lane| lane.efams)
+                            .unwrap_or(mission_view.efams),
+                        target_priority: hud_player_lane
+                            .map(|lane| lane.tm_priority_mode)
+                            .unwrap_or(mission_view.tm_priority_mode),
+                        target_hold: hud_player_lane
+                            .map(|lane| lane.tm_memory_mode)
+                            .unwrap_or(mission_view.tm_memory_mode),
+                        target_hold_count: hud_player_lane
+                            .map(|lane| lane.target_memory.valid_count)
+                            .unwrap_or(mission_view.target_memory.valid_count),
                         link_state,
                     };
                     hud::draw_weapon_status_block(
@@ -4985,6 +5253,19 @@ impl<'a> DirectMissionHost<'a> {
         self.display_palette = gamma_scaled_palette(&palette, self.applied_gamma);
         self.palette = palette;
     }
+
+    /// Oracle REVP/debrief-playback restart: preserve the outgoing session's
+    /// in-memory recording across the mission rebuild, then enter state-6
+    /// playback in the fresh mission before its first presented frame.
+    fn rebuild_mission_for_playback(&mut self) {
+        let recording = self.session.recording_snapshot();
+        self.rebuild_mission();
+        if let Some(recording) = recording {
+            if let Err(error) = self.session.begin_revp_playback(recording) {
+                eprintln!("warning: could not start mission playback: {error:?}");
+            }
+        }
+    }
 }
 
 impl FrameSource for DirectMissionHost<'_> {
@@ -5074,6 +5355,15 @@ impl FrameSource for DirectMissionHost<'_> {
                 self.rebuild_mission();
                 return true;
             }
+            Some(MissionHostRequest::PlaybackMission) => {
+                if self.net.is_some() {
+                    return true;
+                }
+                self.width = self.session.configured_resolution.0;
+                self.height = self.session.configured_resolution.1;
+                self.rebuild_mission_for_playback();
+                return true;
+            }
             Some(MissionHostRequest::SaveMissionObjects(bytes)) => {
                 // The direct-mission host receives only an object-safe asset
                 // reader, not the install directory owned by the menu shell.
@@ -5132,6 +5422,18 @@ impl FrameSource for DirectMissionHost<'_> {
                     self.width = self.session.configured_resolution.0;
                     self.height = self.session.configured_resolution.1;
                     self.rebuild_mission();
+                    true
+                }
+            }
+            MissionEndCommand::Playback => {
+                if self.net.is_some() {
+                    // Playback/restart keys do not exist against a server-owned
+                    // multiplayer epoch; consume the digit and keep flying.
+                    session_running
+                } else {
+                    self.width = self.session.configured_resolution.0;
+                    self.height = self.session.configured_resolution.1;
+                    self.rebuild_mission_for_playback();
                     true
                 }
             }
@@ -6384,11 +6686,13 @@ mod tests {
             events: Vec::new(),
             quit: false,
             gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
         }
     }
 
     #[cfg(feature = "asset-tests")]
-    fn pad_input(buttons: u32) -> InputState {
+    fn pad_input(buttons: u64) -> InputState {
         InputState {
             gamepad: cg_shell::GamepadState {
                 connected: true,
@@ -6632,7 +6936,7 @@ mod tests {
     /// order with end-of-mission jumping to the front.
     #[test]
     fn mp_input_backlog_accumulates_edges_exactly_once() {
-        let mut backlog = MpInputBacklog::default();
+        let mut backlog = InputBacklog::default();
         let edge = |fire: u8, gear: bool| {
             let mut generation = cg_core::OracleGenerationInput::default();
             generation.fire_events = fire;
@@ -6668,7 +6972,7 @@ mod tests {
             tag: cg_core::OracleControlFrame::COMMAND_END_MISSION,
             parameter: 0,
         };
-        let mut backlog = MpInputBacklog::default();
+        let mut backlog = InputBacklog::default();
         backlog.push_command(wingman);
         backlog.push_command(altitude);
         assert_eq!(backlog.commands.pop_front(), Some(wingman));

@@ -18,7 +18,7 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
 use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
@@ -27,6 +27,7 @@ pub const ID: &str = "gazelle";
 pub const DISPLAY_NAME: &str = "SA-342 Gazelle";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(2400, 24, 0);
     VehicleProfile {
         model_asset: "GAZELLE.AI",
         retractable_gear: false,
@@ -34,23 +35,25 @@ pub fn profile() -> VehicleProfile {
         efams_capable: false,
         // Side-by-side cabin, pilot in the RIGHT seat (type-certificated RH
         // seat at STA +1440mm). Attachment units, roughly 350k per meter.
-        seat_lateral_offset: 175000,
+        seat_lateral_offset: 210000,
         // Light scout: two stores stations, four slots.
         base_hardpoints: 4,
         efams_hardpoints: 0,
         hardpoint_count: 2,
-        hull_override: Some(12),
-        // gzbh_bod.3do: attachment 3/4 at +232k right side matches the M621
-        // 20mm cannon's real right-fuselage mount. The multi-gun fit mirrors
-        // that point on the left wing root and gives each gun its own limited
-        // training solution. The stores pair is attachments 5/6.
+        hull_override: Some(16),
+        // gzbh_bod.3do's authored right-fuselage gun point is only +232k,
+        // almost directly below the right-seat camera. The twin-gun gameplay
+        // fit instead uses a pylon-line position one foot outside the stores
+        // stations' lateral reach (attachments 5/6) so the fire visibly
+        // originates outside the side-by-side cockpit; vertical/longitudinal
+        // position still comes from the gun.
         trainable_cannon: true,
         gun_azimuth_min: -deg(3.0),
         gun_azimuth_max: deg(3.0),
         gun_elevation_min: -deg(3.0),
         gun_elevation_max: deg(3.0),
         cannon_fixed_arc: deg(4.0),
-        gun_mount_attachment: [232408, -116616, -270936],
+        gun_mount_attachment: [377864, -116616, -270936],
         ordnance_attachments: [
             [-301123, -50421, -346112],
             [312328, -50421, -346112],
@@ -92,13 +95,14 @@ pub fn profile() -> VehicleProfile {
         detection_scale: scale(0.88),
         sensor_range_scale: scale(0.75),
         cannon_payload: 1,
+        cannon_sound: "GUN.WAV",
         cannon_rof_scale: scale(4.0),
         cannon_fire_control_refresh_period: 1,
         cannon_rounds_per_shot: 1,
         // Left wing-root gun. It trains independently from the same target,
         // so close-range parallax produces distinct left/right reticles.
         secondary_cannon_mount: Some(CannonMountProfile {
-            attachment: [-232408, -116616, -270936],
+            attachment: [-366659, -116616, -270936],
             trainable: true,
             azimuth_min: -deg(3.0),
             azimuth_max: deg(3.0),
@@ -115,7 +119,8 @@ pub fn profile() -> VehicleProfile {
         default_cannon_rounds: Some(2400),
         // No Hellfires for non-American airframes - rockets and Stingers only.
         disabled_weapons: weapon_toggle::HELLFIRES,
-        store_caps: caps(2400, 24, 0),
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(4, store_caps),
         ..VehicleProfile::COMANCHE
     }
 }
@@ -138,8 +143,8 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 400,
-    left_display: DesignRect::new(196, 352, 116, 88),
-    right_display: DesignRect::new(322, 352, 116, 88),
+    left_display: DesignRect::new(193, 345, 106, 102),
+    right_display: DesignRect::new(336, 345, 106, 102),
     rotor_instrument_fill_height: true,
     extend_aperture_to_frame_bottom: true,
     panel_extension: PanelExtension::RepeatBottomRow,
@@ -152,16 +157,12 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
     elements.extend([
         thick_line(4, 118, 60, 20, 5, Rubber),
         thick_line(60, 20, 152, 0, 5, Rubber),
-        thick_line(636, 96, 574, 16, 6, Rubber),
-        thick_line(574, 16, 470, 0, 6, Rubber),
         thick_line(8, 400, 30, 210, 4, Rubber),
         thick_line(30, 210, 4, 118, 4, Rubber),
-        thick_line(632, 400, 614, 200, 5, Rubber),
-        thick_line(614, 200, 636, 96, 5, Rubber),
+        // The side posts continue down the frame edges into the sill line
+        // of the footwell openings instead of ending in open glass.
+        thick_line(8, 400, 2, 452, 4, Rubber),
     ]);
-    for (x, y) in [(58, 24), (18, 190), (577, 20), (620, 180)] {
-        elements.push(circle(x, y, 2, Edge));
-    }
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -208,10 +209,16 @@ fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
         dark: PanelDark,
         light: Panel,
     });
+    // The shelf edge seam only reads as structure where the shelf survives:
+    // the flanks are erased to footwell glass, so seam segments outside the
+    // pedestal span would float as unconnected wires across open canopy.
     for pair in contour[..12].windows(2) {
         let (x0, y0) = pair[0];
         let (x1, y1) = pair[1];
-        elements.push(line(x0, y0, x1, y1, Rubber));
+        let mid_x = (x0 + x1) / 2;
+        if (180..=460).contains(&mid_x) {
+            elements.push(line(x0, y0, x1, y1, Rubber));
+        }
     }
 }
 
@@ -288,9 +295,25 @@ fn push_corner_openings(elements: &mut Vec<CockpitElement>) {
             thick_line(flip(0), 452, flip(56), 446, 4, Rubber),
             thick_line(flip(56), 446, flip(128), 443, 5, Rubber),
             thick_line(flip(128), 443, flip(198), 444, 5, Rubber),
-            line(flip(60), 449, flip(130), 446, Edge),
         ]);
     }
+}
+
+fn push_right_door(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // One curved jamb and a low sill leave the side glass undivided.
+    let jamb = [(470, -4), (560, 12), (621, 64), (648, 143),
+        (649, 259), (638, 452)];
+    for pair in jamb.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        elements.push(thick_line(x0, y0, x1, y1, 10, Rubber));
+        elements.push(thick_line(x0 + 2, y0, x1 + 2, y1, 3, Panel));
+    }
+    elements.extend([
+        poly(&[(638, 452), (742, 411), (742, 540), (692, 540), (666, 485)], PanelDark),
+        thick_line(638, 452, 742, 411, 8, Rubber),
+    ]);
 }
 
 fn push_side_details(elements: &mut Vec<CockpitElement>) {
@@ -318,6 +341,7 @@ pub fn cockpit_plan() -> CockpitPlan {
     // The corner erase follows the shell so the shelf fill opens up; the
     // pedestal and stick then paint back over the center.
     push_corner_openings(&mut elements);
+    push_right_door(&mut elements);
     push_pedestal(&mut elements);
     push_side_details(&mut elements);
     elements.extend([
@@ -338,8 +362,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 100,
-    preview_raise: 0,
+    preview_zoom: 110,
+    preview_raise: 8,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

@@ -226,6 +226,184 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
     }
 
     #[test]
+    fn gpu_target_projection_matches_object_camera_under_combined_pitch_and_bank() {
+        let projection = super::projection::GpuObjectProjection {
+            camera_x: 0,
+            camera_z: 0,
+            camera_alt: 0,
+            yaw: 0x1234_5678,
+            pitch: 0x0800_0000,
+            roll: 0x0800_0000,
+            zoom_focal_scale: 1.37,
+            viewport_x: 23,
+            viewport_y: 31,
+            viewport_width: 301,
+            viewport_height: 181,
+        };
+        let quarter_cell = WORLD_UNITS_PER_CELL as i64 / 4;
+        let target = (
+            -9 * quarter_cell,
+            5 * quarter_cell,
+            -34 * quarter_cell,
+        );
+        let continuous = projection
+            .project_continuous(target.0, target.1, target.2)
+            .expect("off-center target is in front of the object near plane");
+        assert!(
+            continuous.2 > 0.25,
+            "fixture must exercise a perspective divide beyond the near plane: {continuous:?}"
+        );
+        assert_eq!(
+            projection.project(target.0, target.1, target.2),
+            Some((210, 140)),
+            "combined pitch/bank projection must match the GPU object viewport transform"
+        );
+        let viewport_center = (
+            23.0 + 301.0 * 0.5,
+            31.0 + 181.0 * 0.5,
+        );
+        assert!(
+            (continuous.0 - viewport_center.0).abs() > 1.0
+                && (continuous.1 - viewport_center.1).abs() > 1.0,
+            "fixture must be off-center in both axes: {continuous:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_target_projection_uses_object_near_plane_and_rejects_behind_camera() {
+        let cell = WORLD_UNITS_PER_CELL as i64;
+        let projection = super::projection::GpuObjectProjection {
+            camera_x: 0,
+            camera_z: 8 * cell,
+            camera_alt: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 64,
+            viewport_height: 64,
+        };
+        let at_near_plane = (0, 0, 8 * cell - cell / 4);
+        assert!(
+            projection
+                .project(at_near_plane.0, at_near_plane.1, at_near_plane.2)
+                .is_some(),
+            "a point exactly on the object near plane remains projectable"
+        );
+        let inside_near_plane = (0, 0, 8 * cell - (cell / 4 - 1));
+        assert_eq!(
+            projection.project(inside_near_plane.0, inside_near_plane.1, inside_near_plane.2),
+            None,
+            "a point inside the object near plane is suppressed rather than projected through the clip singularity"
+        );
+        let behind_camera = (0, 0, 9 * cell);
+        assert_eq!(
+            projection.project(behind_camera.0, behind_camera.1, behind_camera.2),
+            None,
+            "a point behind the camera is suppressed"
+        );
+    }
+
+    #[test]
+    fn gpu_target_projection_registers_with_rendered_model_when_adapter_is_available() {
+        let cell = WORLD_UNITS_PER_CELL as i64;
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![8u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        palette[1] = [255, 0, 0];
+        palette[3] = [0, 255, 0];
+        palette[4] = [112, 142, 158];
+        palette[5] = [78, 116, 174];
+        let target = (8 * cell + cell / 2, 6 * cell, 10 * cell);
+        let scene = GpuScene {
+            camera_x: 8 * cell,
+            camera_z: 14 * cell,
+            camera_alt: 4 * cell,
+            yaw: 0x1234_5678,
+            pitch: 0x0800_0000,
+            roll: 0x0800_0000,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            objects: vec![GpuSceneObjectPart {
+                model: Rc::new(centered_billboard_model(1)),
+                x: target.0,
+                z: target.2,
+                y: target.1,
+                entries: Vec::new(),
+                anim_regs: [0; 8],
+                scale: OBJECT_SCALE,
+                face_offset: 0,
+                world_vertices: None,
+            }],
+        };
+        let Some(pixels) = render_test_frame(&terrain, &scene, &palette, false) else {
+            return;
+        };
+        let projection = super::projection::GpuObjectProjection {
+            camera_x: scene.camera_x,
+            camera_z: scene.camera_z,
+            camera_alt: scene.camera_alt,
+            yaw: scene.yaw,
+            pitch: scene.pitch,
+            roll: scene.roll,
+            zoom_focal_scale: scene.zoom_focal_scale,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 64,
+            viewport_height: 64,
+        };
+        let (projected_x, projected_y, _) = projection
+            .project_continuous(target.0, target.1, target.2)
+            .expect("target control model is in front of the camera");
+        let local_positions = positions_rgb(&pixels, [255, 0, 0])
+            .into_iter()
+            .filter(|position| {
+                (position.0 as f32 + 0.5 - projected_x).abs() <= 3.0
+                    && (position.1 as f32 + 0.5 - projected_y).abs() <= 3.0
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !local_positions.is_empty(),
+            "centered target marker control model must render near ({projected_x},{projected_y})"
+        );
+        let rendered_x = local_positions
+            .iter()
+            .map(|position| position.0 as f32 + 0.5)
+            .sum::<f32>()
+            / local_positions.len() as f32;
+        let rendered_y = local_positions
+            .iter()
+            .map(|position| position.1 as f32 + 0.5)
+            .sum::<f32>()
+            / local_positions.len() as f32;
+        assert!(
+            (rendered_x - projected_x).abs() <= 1.5
+                && (rendered_y - projected_y).abs() <= 1.5,
+            "rendered model centroid ({rendered_x},{rendered_y}) must register with target projection ({projected_x},{projected_y}); local positions {local_positions:?}"
+        );
+        assert!(
+            projected_x > 32.0 && projected_y < 32.0,
+            "fixture must be off-center right/up under the combined pitch and bank pose"
+        );
+    }
+
+    #[test]
     fn gpu_pipelines_validate_when_adapter_is_available() {
         let _gpu_lock = gpu_test_lock();
         let Some((_adapter, device, _queue)) = test_device() else {
@@ -568,6 +746,52 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                 cg_asset::three_do::Vertex { x: 6 * foot16, y: 0, z: 0, u: 0, v: 0 },
                 cg_asset::three_do::Vertex { x: 6 * foot16, y: 0, z: 12 * foot16, u: 0, v: 0 },
                 cg_asset::three_do::Vertex { x: -6 * foot16, y: 0, z: 12 * foot16, u: 0, v: 0 },
+            ],
+            triangles: vec![
+                cg_asset::three_do::Triangle {
+                    flags: 0,
+                    face: 0,
+                    verts: [0, 1, 2],
+                    normals: [0, 0, 0],
+                },
+                cg_asset::three_do::Triangle {
+                    flags: 0,
+                    face: 0,
+                    verts: [0, 2, 3],
+                    normals: [0, 0, 0],
+                },
+            ],
+            normals: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn centered_billboard_model(color: u8) -> Model {
+        let half_extent16 = 2i32 << 16;
+        cg_asset::three_do::Model {
+            name: "centered-test".to_string(),
+            header_dwords: [0; 7],
+            faces: vec![cg_asset::three_do::Face {
+                texture: String::new(),
+                tex_wlog2: 0,
+                tex_hlog2: 0,
+                transparency_key: 0,
+                rgb: [0, 0, 0],
+                specular_enable: 0,
+                specular_cache_index: 0,
+                flags: 0,
+                flat_color: color,
+                texture_pixels: None,
+                texture_width: 0,
+                texture_height: 0,
+                anim_frames: 0,
+                anim_register: 0,
+            }],
+            vertices: vec![
+                cg_asset::three_do::Vertex { x: -half_extent16, y: 0, z: -half_extent16, u: 0, v: 0 },
+                cg_asset::three_do::Vertex { x: half_extent16, y: 0, z: -half_extent16, u: 0, v: 0 },
+                cg_asset::three_do::Vertex { x: half_extent16, y: 0, z: half_extent16, u: 0, v: 0 },
+                cg_asset::three_do::Vertex { x: -half_extent16, y: 0, z: half_extent16, u: 0, v: 0 },
             ],
             triangles: vec![
                 cg_asset::three_do::Triangle {

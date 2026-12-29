@@ -1107,6 +1107,7 @@ impl Sim {
                     x,
                     z,
                     alt,
+                    source: None,
                 });
             }
             DeathEvent::AirExplosion { x, z, alt } => {
@@ -1123,6 +1124,7 @@ impl Sim {
                     x,
                     z,
                     alt,
+                    source: None,
                 });
             }
             DeathEvent::NukeExplosion { x, z, alt } => {
@@ -1137,6 +1139,7 @@ impl Sim {
                     x,
                     z,
                     alt,
+                    source: None,
                 });
             }
             DeathEvent::FallPitchKick { index } => {

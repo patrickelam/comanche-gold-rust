@@ -388,13 +388,21 @@ impl MissionView {
         self.player.and_then(|id| self.object_by_generation(id))
     }
 
+    /// Multiplayer lane owning this object, resolved with full generation
+    /// identity. Remote-player HUD presentation uses the lane's replicated
+    /// weapon/targeting state rather than the local player's workspace.
+    pub(crate) fn player_slot_for_object(&self, id: ObjectId) -> Option<&PlayerSlotState> {
+        self.player_slots
+            .iter()
+            .find(|lane| lane.object == Some(id))
+    }
+
     /// Whether a current player lane owns this object and selected the EFAMS
     /// external-stores loadout. Lane object references carry full generation
     /// identity, so a recycled slot cannot inherit the prior occupant's wings.
     pub(crate) fn player_lane_efams(&self, id: ObjectId) -> bool {
-        self.player_slots
-            .iter()
-            .any(|lane| lane.object == Some(id) && lane.efams)
+        self.player_slot_for_object(id)
+            .is_some_and(|lane| lane.efams)
     }
 
     /// Visual ground-articulation channel resolved exactly like

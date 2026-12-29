@@ -13,7 +13,7 @@ pub fn profile() -> VehicleProfile {
     VehicleProfile {
         hull_override: Some(40),
         model_asset: "PLAYXTRM.AI",
-        cannon_fire_control_refresh_period: 4,
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }

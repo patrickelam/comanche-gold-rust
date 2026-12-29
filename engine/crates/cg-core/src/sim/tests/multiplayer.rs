@@ -62,6 +62,38 @@ fn multiplayer_slot_loadout_is_lane_local_scaled_and_snapshotted() {
     assert!(snapshot.efams, "respawn restores the selected EFAMS boundary");
 }
 
+/// Full-width aircraft-authored ordnance sources pass through the same
+/// oracle capacity/runtime byte split as byte preflight lanes, then become
+/// the lane respawn snapshot.
+#[test]
+fn multiplayer_slot_ordnance_counts_keep_capacity_runtime_split() {
+    let (mut sim, _) = two_player_sim(1);
+    let baseline = sim.player_slots[0].weapons;
+    assert!(sim.set_player_slot_ordnance_counts(
+        1,
+        crate::OrdnanceLoadout {
+            rockets: 300,
+            stingers: 12,
+            hellfires: 16,
+        },
+        false,
+        1.0,
+    ));
+
+    let lane = &sim.player_slots[1];
+    assert_eq!(lane.weapon_capacity.rockets, 300);
+    assert_eq!(lane.weapons.rockets, 44, "300 truncates through the runtime byte lane");
+    assert_eq!(lane.weapon_capacity.stingers, 12);
+    assert_eq!(lane.weapons.stingers, 12);
+    assert_eq!(lane.weapon_capacity.hellfires, 16);
+    assert_eq!(lane.weapons.hellfires, 16);
+    assert_eq!(sim.player_slots[0].weapons, baseline);
+    assert_eq!(sim.weapon_capacity.rockets, 300, "the local lane installs into the workspace");
+    assert_eq!(sim.weapons.rockets, 44);
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapon_capacity.rockets, 300);
+    assert_eq!(sim.player_slot_spawn_lanes[1].weapons.rockets, 44);
+}
+
 /// With Enhanced Hellfires START-enabled, a pilot's custom finite Hellfire
 /// count remains in the normal Hellfire lane; the enhancement changes launch
 /// guidance rather than loadout order or rearm ownership.
@@ -104,6 +136,47 @@ fn multiplayer_slot_cannon_rounds_are_lane_local_and_snapshotted() {
     assert_eq!(sim.player_slot_spawn_lanes[1].weapons.cannon, 2000);
     assert_eq!(sim.player_slot_spawn_lanes[1].weapon_capacity.cannon, 2000);
     assert!(!sim.set_player_slot_cannon_rounds(2, 2000), "missing lanes reject the install");
+}
+
+/// Multiplayer player cannon acceptance emits a lane-sourced positional
+/// report using that pilot's airframe sound. The firing peer filters this
+/// authoritative copy because its flat ownship report already plays; remote
+/// peers positionally mix the event. Single-player keeps the oracle's empty
+/// constructor-report lane.
+#[test]
+fn multiplayer_player_cannon_reports_lane_vehicle_sound_with_source() {
+    let (mut sim, [slot0_id, _]) = two_player_sim(1);
+    assert!(sim.set_player_slot_vehicle(
+        0,
+        crate::vehicle::VehicleProfile {
+            cannon_sound: "GUN.WAV",
+            ..crate::vehicle::VehicleProfile::COMANCHE
+        },
+    ));
+    sim.tick = 7;
+    let fire_record: [u8; 8] = [0, 0, 0, 0, 0x01, 0, 0x80, 0x80];
+    let neutral_record: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];
+    sim.step_multiplayer(&[fire_record, neutral_record]);
+
+    let events = sim.drain_positional_sound_events();
+    assert_eq!(events.len(), 1, "only slot 0's accepted cannon shot reports");
+    let event = events[0];
+    assert_eq!(event.spec.sound_number, 7, "GUN.WAV uses the numbered direct-fire sound");
+    assert_eq!(event.spec.range_class, 2);
+    assert_eq!(event.source, Some(slot0_id));
+    assert!(sim.objects.iter().any(|object| object.behavior == Behavior::Bullet));
+
+    let mut solo = Sim::new();
+    solo.flight = Some(flat_flight_services());
+    spawn_player(&mut solo);
+    solo.weapons.cannon = 500;
+    solo.tick = 7;
+    solo.step(&SimInputs { trigger: true, trigger_events: 1, ..SimInputs::default() });
+    assert!(solo.objects.iter().any(|object| object.behavior == Behavior::Bullet));
+    assert!(
+        solo.drain_positional_sound_events().is_empty(),
+        "single-player keeps the byte-evident player cannon path silent"
+    );
 }
 
 /// Identical packed control feeds must produce identical digests on

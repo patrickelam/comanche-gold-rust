@@ -907,6 +907,13 @@ impl OracleReplayPump {
         self.mission_tick
     }
 
+    /// True while a consumed generation is still waiting for its input-ring
+    /// application tick. TAKE keeps this frame alive even though the demo
+    /// state has already converted back to recording.
+    pub fn has_pending_frame(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn finished(&self) -> bool {
         self.finished
     }

@@ -1,5 +1,6 @@
 use crate::cli_config::{
-    cli_collisions_off, cli_flight_model, cli_show_fps, configured_cockpit_style, CockpitStyle,
+    cli_collisions_off, cli_flight_model, cli_show_fps, configured_cockpit_style,
+    effective_seat_lateral, CockpitStyle,
 };
 use crate::cockpit_light::CockpitPanel;
 use crate::input::FlightInputIntegrator;
@@ -1246,10 +1247,10 @@ pub(crate) fn build_mission_session_multiplayer(
 /// Multiplayer construction carrying the START-locked per-lane aircraft
 /// selections: `lane_aircraft` is parallel to the sorted lane order with
 /// each entry the roster aircraft id (embedded shared roster) or `None`
-/// for the oracle Comanche. Unresolvable ids fall back to the Comanche -
-/// the server validates selections at locking time, so this is defense in
-/// depth against a truncated/migrated roster. The baked shared roster is
-/// the only authority here.
+/// for the roster Comanche. Unresolvable ids fall back to the same roster
+/// Comanche - the server validates selections at locking time, so this is
+/// defense in depth against a truncated/migrated roster. The baked shared
+/// roster is the only authority here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_mission_session_multiplayer_with_aircraft(
     assets: &mut dyn AssetSource,
@@ -1269,7 +1270,7 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
                 .get(lane)
                 .and_then(|id| id.as_deref())
                 .and_then(cg_aircraft::resolve_profile)
-                .unwrap_or(cg_core::VehicleProfile::COMANCHE)
+                .unwrap_or_else(cg_aircraft::comanche_profile)
         })
         .collect();
     // The local lane's airframe drives ownship presentation: model asset,
@@ -1278,7 +1279,7 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
     let local_vehicle = slot_vehicles
         .get(local_slot)
         .copied()
-        .unwrap_or(cg_core::VehicleProfile::COMANCHE);
+        .unwrap_or_else(cg_aircraft::comanche_profile);
     let (mut session, palette) = build_mission_session_inner(
         assets,
         stem,
@@ -1707,7 +1708,7 @@ fn build_mission_session_inner(
         height,
         cockpit_style,
         &hud_fonts,
-        vehicle.seat_lateral_offset,
+        effective_seat_lateral(&vehicle),
     );
     let cockpit_left = load_cockpit_pair_named(
         assets,
@@ -1935,7 +1936,7 @@ fn build_mission_session_inner(
         cockpit_style,
         width as i32,
         height as i32,
-        vehicle.seat_lateral_offset,
+        effective_seat_lateral(&vehicle),
     )
     .forward_world
     .h
@@ -1943,7 +1944,7 @@ fn build_mission_session_inner(
     .max(1);
     let mut camera_system = camera::CameraSystem::new();
     camera_system.see_blades_from_inside = see_blades_from_inside;
-    camera_system.set_seat_lateral_offset(vehicle.seat_lateral_offset);
+    camera_system.set_seat_lateral_offset(effective_seat_lateral(&vehicle));
     let shade_table = clouds
         .as_ref()
         .map(|clouds| std::sync::Arc::new(clouds.shade_table.clone()));
@@ -1954,6 +1955,15 @@ fn build_mission_session_inner(
     let mut world_frame = Frame::new(width, height);
     world_frame.blend_table = Some(blend_table.clone());
     world_frame.shade_table = shade_table.clone();
+    // Recording starts with the mission itself in the oracle. Generation
+    // zero is written before the first input quantum so a restarted playback
+    // has the same startup preload shape as the live recording stream.
+    let demo_recorder = crate::mission_session::new_interactive_recorder(
+        stem,
+        &sim,
+        512,
+        camera_system.mode(),
+    );
     let session = MissionSession {
         // Immutable mission-load configuration must be captured before the
         // `sim` move below; multiplayer thin-client mode reads it instead of the
@@ -2040,6 +2050,10 @@ fn build_mission_session_inner(
             .and_then(crate::mission_end::DebriefPages::from_tables),
         pilot_name: String::new(),
         end_mission_command_pending: false,
+        demo_recorder,
+        replay_pump: None,
+        recording_input_backlog: crate::mission_session::InputBacklog::default(),
+        playback_entered: false,
         mp_respawn_requested: false,
         mp_death_noticed: false,
         mp_spectator_camera_restore_mode: None,
@@ -2050,7 +2064,7 @@ fn build_mission_session_inner(
         mp_roster_names: Vec::new(),
         player_dead_since: -1,
         active_mp_session: None,
-        mp_input_backlog: crate::mission_session::MpInputBacklog::default(),
+        mp_input_backlog: crate::mission_session::InputBacklog::default(),
         mp_diag_frames: 0,
         mp_diag_advance_micros: 0,
         mp_diag_advance_max_micros: 0,
@@ -2089,7 +2103,7 @@ fn build_mission_session_inner(
             .unwrap_or_default(),
         cockpit_adaptation,
         cockpit_style,
-        seat_lateral_offset: vehicle.seat_lateral_offset,
+        seat_lateral_offset: effective_seat_lateral(&vehicle),
         cockpit,
         cockpit_left,
         cockpit_right,

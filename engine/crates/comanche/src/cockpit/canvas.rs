@@ -84,11 +84,19 @@ pub(crate) struct Canvas<'a> {
     pub logical_height: usize,
     pub design_width: i32,
     pub design_height: i32,
+    /// Horizontal scaling reference. Normally identical to `width`; the
+    /// margined seat-shift canvas widens the rows without rescaling the
+    /// artwork, so scaling keys off the unmargined width instead.
+    pub scale_width: usize,
+    /// Device-column offset added to every mapped design x. The margined
+    /// canvas anchors design x=0 one margin width inside the wider rows so
+    /// artwork drawn past either design edge has somewhere to live.
+    pub x_offset: i32,
 }
 
 impl Canvas<'_> {
     pub(crate) fn sx(&self, x: i32) -> i32 {
-        x * self.width as i32 / self.design_width.max(1)
+        x * self.scale_width as i32 / self.design_width.max(1) + self.x_offset
     }
 
     pub(crate) fn sy(&self, y: i32) -> i32 {
@@ -208,7 +216,7 @@ impl Canvas<'_> {
             self.circle(x0, y0, thickness.max(1), pen);
             return;
         }
-        let scaled_thickness = ((thickness * self.width as i32 / self.design_width.max(1)).max(1)) as f32;
+        let scaled_thickness = ((thickness * self.scale_width as i32 / self.design_width.max(1)).max(1)) as f32;
         let half = scaled_thickness / 2.0;
         let nx = -dy / length * half;
         let ny = dx / length * half;
@@ -225,7 +233,7 @@ impl Canvas<'_> {
 
     pub(crate) fn circle(&mut self, cx: i32, cy: i32, radius: i32, pen: u8) {
         let (cx, cy) = self.point((cx, cy));
-        let rx = (radius * self.width as i32 / self.design_width.max(1)).max(1);
+        let rx = (radius * self.scale_width as i32 / self.design_width.max(1)).max(1);
         let ry = (radius * self.logical_height as i32 / self.design_height.max(1)).max(1);
         for yy in -ry..=ry {
             let vertical = yy as i64 * yy as i64;
@@ -256,7 +264,7 @@ impl Canvas<'_> {
             self.height,
             self.sx(cx),
             self.sy(cy),
-            (radius * self.width as i32 / self.design_width.max(1)).max(1),
+            (radius * self.scale_width as i32 / self.design_width.max(1)).max(1),
             (radius * self.logical_height as i32 / self.design_height.max(1)).max(1),
             pen,
         );

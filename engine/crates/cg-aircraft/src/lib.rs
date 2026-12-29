@@ -116,6 +116,13 @@ pub fn resolve_profile(id: &str) -> Option<VehicleProfile> {
     resolve(id).map(|spec| (spec.profile)())
 }
 
+/// The gameplay roster's Comanche profile. This intentionally differs from
+/// `cg_core::VehicleProfile::COMANCHE`, which remains the byte-exact oracle
+/// baseline for replay and regression comparisons.
+pub fn comanche_profile() -> VehicleProfile {
+    (ROSTER[0].profile)()
+}
+
 /// Every roster id, Comanche first, in menu order. Multiplayer selection
 /// UIs and validation iterate this list.
 pub fn roster_ids() -> Vec<&'static str> {
@@ -165,6 +172,27 @@ pub(crate) fn caps(cannon: i64, rockets: i64, hellfires: i64) -> Option<cg_core:
     })
 }
 
+/// Default ordnance policy shared by the non-Comanche roster: fill with
+/// Hellfires first (one round per hardpoint package), then use the remaining
+/// hardpoint packages for rockets at the preflight four-per-slot quantum.
+/// Stingers default to zero; individual aircraft can still override this
+/// field with a bespoke loadout because the profile stores explicit counts.
+pub(crate) fn max_hellfires_then_rockets(
+    hardpoints: i64,
+    caps: Option<cg_core::WeaponStores>,
+) -> Option<cg_core::OrdnanceLoadout> {
+    let caps = caps?;
+    let hardpoints = hardpoints.max(0);
+    let hellfires = caps.hellfires.max(0).min(hardpoints);
+    let remaining_slots = hardpoints - hellfires;
+    let rockets = (caps.rockets.max(0).min(remaining_slots * 4) / 4) * 4;
+    Some(cg_core::OrdnanceLoadout {
+        rockets,
+        stingers: 0,
+        hellfires,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +203,7 @@ mod tests {
         assert_eq!(
             (ROSTER[0].profile)(),
             VehicleProfile {
-                cannon_fire_control_refresh_period: 4,
+                cannon_fire_control_refresh_period: 1,
                 ..VehicleProfile::COMANCHE
             }
         );
@@ -208,9 +236,9 @@ mod tests {
             let profile = (spec.profile)();
             assert!(!profile.model_asset.is_empty(), "{} carries a model asset", spec.id);
             assert!(profile.hardpoint_count >= 1, "{} hardpoint count", spec.id);
-            assert!(
-                profile.cannon_fire_control_refresh_period <= 4,
-                "{} cannon fire control refreshes at least every four ticks",
+            assert_eq!(
+                profile.cannon_fire_control_refresh_period, 1,
+                "{} cannon fire control refreshes every tick",
                 spec.id
             );
             assert!(
@@ -260,6 +288,79 @@ mod tests {
     }
 
     #[test]
+    fn default_ordnance_loadout_pins() {
+        let expected = |rockets, hellfires| {
+            Some(cg_core::OrdnanceLoadout {
+                rockets,
+                stingers: 0,
+                hellfires,
+            })
+        };
+        for spec in ROSTER {
+            let profile = (spec.profile)();
+            let loadout = match spec.id {
+                "comanche" | "buff" | "xtrm" => None,
+                "apache" | "blackhawk" => expected(0, 16),
+                "gazelle" => expected(16, 0),
+                "havoc" | "werewolf" => expected(80, 0),
+                "hind" => expected(128, 0),
+                "mi8" => expected(192, 0),
+                "rooivalk" => expected(64, 0),
+                "scobra" | "tiger" => expected(16, 8),
+                other => panic!("unhandled roster aircraft {other}"),
+            };
+            assert_eq!(
+                profile.default_ordnance_loadout, loadout,
+                "{} default ordnance package",
+                spec.id
+            );
+            if let Some(loadout) = loadout {
+                let caps = profile.store_caps.expect("defaulted aircraft carry caps");
+                assert!(loadout.hellfires <= caps.hellfires, "{} Hellfire cap", spec.id);
+                assert!(loadout.rockets <= caps.rockets, "{} rocket cap", spec.id);
+                assert_eq!(loadout.rockets % 4, 0, "{} rockets use whole packages", spec.id);
+                assert!(
+                    loadout.hellfires <= i64::from(u8::MAX)
+                        && loadout.stingers <= i64::from(u8::MAX)
+                        && loadout.rockets <= i64::from(u8::MAX),
+                    "{} default package remains representable in the oracle preflight byte lanes",
+                    spec.id
+                );
+                let occupied_slots = loadout.hellfires + loadout.rockets / 4;
+                assert!(
+                    occupied_slots <= i64::from(profile.base_hardpoints),
+                    "{} default package fits its hardpoint table",
+                    spec.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_scan_envelope_pins() {
+        assert_eq!(
+            resolve_profile("comanche").unwrap().target_scan_rear_blind_half_angle,
+            None,
+            "the stock airframe keeps the oracle mode-specific scan geometry"
+        );
+        assert_eq!(
+            resolve_profile("blackhawk").unwrap().target_scan_rear_blind_half_angle,
+            Some(deg(45.0)),
+            "the Black Hawk excludes only a ±45-degree blind sector dead aft"
+        );
+        for spec in ROSTER {
+            if spec.id != "blackhawk" {
+                assert_eq!(
+                    (spec.profile)().target_scan_rear_blind_half_angle,
+                    None,
+                    "{} keeps stock target-scan geometry",
+                    spec.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tuned_armament_pins() {
         let hind = resolve_profile("hind").unwrap();
         assert!(hind.trainable_cannon);
@@ -276,18 +377,44 @@ mod tests {
         assert!(hind_upper.attachment[2] > hind.gun_mount_attachment[2]);
         assert_eq!(hind_upper.rof_scale, scale(0.6));
 
+        let hip = resolve_profile("mi8").unwrap();
+        assert_eq!(hip.cannon_payload, 25);
+        assert_eq!(hip.pedal_gain, 3104);
+        assert_eq!(hip.cannon_rof_scale, scale(0.325));
+        assert_eq!(hip.cannon_sound, "TANKBOOM.WAV");
+
+        let havoc = resolve_profile("havoc").unwrap();
+        assert_eq!(havoc.hull_override, Some(30));
+        assert_eq!(havoc.gun_azimuth_min, -deg(100.0));
+        assert_eq!(havoc.gun_azimuth_max, deg(100.0));
+
+        let werewolf = resolve_profile("werewolf").unwrap();
+        assert_eq!(werewolf.hull_override, Some(28));
+        assert_eq!(werewolf.pedal_gain, 5358);
+        assert_eq!(werewolf.cannon_rof_scale, scale(1.1));
+
+        let scobra = resolve_profile("scobra").unwrap();
+        assert_eq!(scobra.hull_override, Some(20));
+
+        let rooivalk = resolve_profile("rooivalk").unwrap();
+        assert_eq!(rooivalk.cannon_rof_scale, scale(1.2));
+
         let gazelle = resolve_profile("gazelle").unwrap();
+        assert_eq!(gazelle.hull_override, Some(16));
         assert!(gazelle.trainable_cannon);
         assert_eq!(gazelle.default_cannon_rounds, Some(2400));
         assert_eq!(gazelle.store_caps.unwrap().cannon, 2400);
         assert_eq!(gazelle.cannon_fire_control_refresh_period, 1);
+        assert_eq!(gazelle.cannon_sound, "GUN.WAV");
         let gazelle_left = gazelle.secondary_cannon_mount.unwrap();
         assert_eq!(gazelle_left.aim, cg_core::vehicle::CannonMountAim::Independent);
         assert_eq!(gazelle_left.cadence_phase_offset, 128);
-        assert_eq!(gazelle_left.attachment[0], -gazelle.gun_mount_attachment[0]);
+        assert_eq!(gazelle.gun_mount_attachment[0], 377864);
+        assert_eq!(gazelle_left.attachment[0], -366659);
         let blackhawk = resolve_profile("blackhawk").unwrap();
         assert_eq!(blackhawk.default_cannon_rounds, Some(3000));
         assert_eq!(blackhawk.store_caps.unwrap().cannon, 3000);
+        assert_eq!(blackhawk.cannon_sound, "CANNON.WAV");
         assert_eq!(
             blackhawk.cannon_battery_mode,
             cg_core::vehicle::CannonBatteryMode::SideExclusive

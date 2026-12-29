@@ -234,6 +234,10 @@ impl FrameSource for GameApp {
                         mission_transition = Some((MissionEndCommand::Restart, size));
                         running = true;
                     }
+                    Some(MissionHostRequest::PlaybackMission) => {
+                        mission_transition = Some((MissionEndCommand::Playback, size));
+                        running = true;
+                    }
                     Some(MissionHostRequest::SaveMissionObjects(bytes)) => {
                         // SMIS targets the mission's object-placement file,
                         // `<mission>.POS` beside the installed game data. The
@@ -290,7 +294,9 @@ impl FrameSource for GameApp {
                         // networked session only the exit command (0x0e) is
                         // live. A restart digit is consumed and ignored
                         // rather than treated as an exit.
-                        if net.is_some() && command == MissionEndCommand::Restart {
+                        if net.is_some()
+                            && matches!(command, MissionEndCommand::Restart | MissionEndCommand::Playback)
+                        {
                             command = MissionEndCommand::None;
                         }
                         if command != MissionEndCommand::None {
@@ -364,25 +370,34 @@ impl FrameSource for GameApp {
                         session.sim.mission_objectives_destroyed(),
                         session.cheat_counter,
                         player_alive,
+                        session.playback_entered,
                     ))
                 }
                 AppMode::Menu | AppMode::Cinematic(_) => None,
             };
             let mut completion_cinematic = None;
-            if let Some((kind, ticks, kill_stats, mission_target_kills, cheat_counter, player_alive)) = unwind {
-                self.record_mission_unwind(
-                    kind,
-                    ticks,
-                    kill_stats,
-                    mission_target_kills,
-                    cheat_counter,
-                );
-                completion_cinematic = cinematic::campaign_completion_asset(
-                    &self.mission_token,
-                    kind == Some(MissionEndKind::Win),
-                    player_alive,
-                    !was_networked,
-                );
+            if let Some((kind, ticks, kill_stats, mission_target_kills, cheat_counter, player_alive, entered_playback)) = unwind {
+                // Oracle DAT_004be5fc gate: once playback machinery is used,
+                // the run can no longer mint career progress. The first
+                // playback transition itself already trips that gate, even
+                // though the outgoing live session's flag is still false.
+                if entered_playback || command == MissionEndCommand::Playback {
+                    self.persist();
+                } else {
+                    self.record_mission_unwind(
+                        kind,
+                        ticks,
+                        kill_stats,
+                        mission_target_kills,
+                        cheat_counter,
+                    );
+                    completion_cinematic = cinematic::campaign_completion_asset(
+                        &self.mission_token,
+                        kind == Some(MissionEndKind::Win),
+                        player_alive,
+                        !was_networked,
+                    );
+                }
             } else {
                 self.persist();
             }
@@ -467,9 +482,9 @@ impl FrameSource for GameApp {
                 }
                 MissionEndCommand::Restart => {
                     // Oracle debrief digit 1 (and BAR0 RMIS) reinitializes the
-                    // same mission and starts a fresh recording. Recording is
-                    // not yet implemented; the mission machine itself is
-                    // rebuilt here, threaded with the selected token. A BAR0
+                    // same mission and starts a fresh recording. The mission
+                    // machine itself is rebuilt here, threaded with the
+                    // selected token. A BAR0
                     // VIDEO edit is already persisted by the host drain above,
                     // so rereading the configuration is also the resolution
                     // change application point.
@@ -489,6 +504,45 @@ impl FrameSource for GameApp {
                         .save_files
                         .career
                         .pilot_name(self.save_files.career.selected_pilot as usize);
+                    install_mission_audio(&mut session, &mut self.assets);
+                    self.mode = AppMode::Mission {
+                        session,
+                        palette,
+                        net: None,
+                    };
+                    self.applied_gamma = u8::MAX;
+                }
+                MissionEndCommand::Playback => {
+                    // Oracle debrief digit 3 (and BAR0 REVP) first performs
+                    // the same mission restart as RMIS, then converts the
+                    // preserved in-memory recording to state-6 playback.
+                    // Capture the recording before replacing the outgoing
+                    // session; state 6 keeps camera input live during replay.
+                    let recording = match &self.mode {
+                        AppMode::Mission { session, .. } => session.recording_snapshot(),
+                        AppMode::Menu | AppMode::Cinematic(_) => None,
+                    };
+                    let (width, height) = mission_resolution(None);
+                    let vehicle = self.selected_vehicle_profile();
+                    let (mut session, palette) = build_mission_session_sized_with_loadout(
+                        &mut self.assets,
+                        &self.mission_token.clone(),
+                        width,
+                        height,
+                        preflight_stores,
+                        vehicle,
+                    );
+                    session.renderer_mode = configured_renderer();
+                    session.apply_preference_block(&self.save_files.prefs);
+                    session.pilot_name = self
+                        .save_files
+                        .career
+                        .pilot_name(self.save_files.career.selected_pilot as usize);
+                    if let Some(recording) = recording {
+                        if let Err(error) = session.begin_revp_playback(recording) {
+                            eprintln!("warning: could not start mission playback: {error:?}");
+                        }
+                    }
                     install_mission_audio(&mut session, &mut self.assets);
                     self.mode = AppMode::Mission {
                         session,

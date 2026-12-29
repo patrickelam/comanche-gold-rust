@@ -1449,9 +1449,9 @@ pub struct PreflightFlow {
     /// the app shell observes it and persists changes.
     pub aircraft_rows: Vec<String>,
     pub aircraft_index: usize,
-    /// False in the multiplayer loadout editor - aircraft are pinned to
-    /// the Comanche there, so the page installs straight through to the
-    /// oracle loadout chain exactly like a single-aircraft registry.
+    /// False when aircraft selection is forbidden - the page installs
+    /// straight through to the oracle loadout chain exactly like a
+    /// single-aircraft registry.
     pub aircraft_enabled: bool,
     /// Rendered portrait of the selected airframe in the menu palette,
     /// refreshed by the app shell when the selection changes.

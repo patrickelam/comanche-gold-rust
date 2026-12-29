@@ -251,9 +251,10 @@ pub(crate) fn draw_target_symbol(
     colors: HudColors,
     input: &HudInput<'_>,
 ) {
+    let project_target = input.target_project_world.unwrap_or(input.project_world);
     for memory in input.memory_targets.iter().flatten() {
         if let Some((screen_x, screen_y)) =
-            (input.project_world)(memory.symbol.x, memory.symbol.alt, memory.symbol.z)
+            project_target(memory.symbol.x, memory.symbol.alt, memory.symbol.z)
         {
             let (left, top, right, bottom) = td_box_clipped_rect(frame, screen_x, screen_y);
             // DAT_004adb40 staged presentation: before the one-based slot
@@ -282,7 +283,7 @@ pub(crate) fn draw_target_symbol(
     }
 
     let Some(target) = input.target else { return };
-    let Some((screen_x, screen_y)) = (input.project_world)(target.x, target.alt, target.z)
+    let Some((screen_x, screen_y)) = project_target(target.x, target.alt, target.z)
     else {
         return;
     };

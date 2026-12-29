@@ -12,11 +12,11 @@
 //! This module implements the oracle category-bar structure with the
 //! single-player functional subset of the submenus:
 //!
-//! - GAME (BAR1): Exit Menu~_ESC · Restart Mission~RMIS · End Mission~ABRT
-//!   · Disconnect~DISC (multiplayer only) · Exit Game~EXIT. REVP/TAKE are
-//!   gated on recording/playback machinery - absent rather than
-//!   dead-buttoned, matching the oracle idiom of conditional line
-//!   visibility.
+//! - GAME (BAR1): Exit Menu~_ESC · Restart Mission~RMIS · Mission
+//!   Playback~REVP · Takeover Playback~TAKE · About~ABOU · End Mission~ABRT ·
+//!   Disconnect~DISC (multiplayer only) · Exit Game~EXIT. REVP and TAKE use
+//!   the oracle idiom of conditional line visibility: REVP needs recording
+//!   payload, TAKE needs active playback.
 //! - OPTIONS (BAR4): the flight-model selector and pilot-assist toggles,
 //!   written live into the running sim's tuning exactly as the oracle menu
 //!   writes variables I/Q mid-mission. HMD help labels and the full-screen
@@ -71,7 +71,7 @@
 //! while the D-pad's left/right edges stay on the highlighted row's value.
 //!
 //! Oracle inventory gaps that remain: BAR6's `640x480 Menus` frontend
-//! variable, the BAR5 recording tokens (RECL/RECP/REVP/RECI/RECW), ECLR's
+//! variable, the BAR5 recording tokens (RECL/RECP/RECI/RECW), ECLR's
 //! object-table wipe cascade, JOYC's joystick recalibration, and the
 //! dispatcher's frontend-internal tokens MAIN/MEOW/SMNU which no
 //! in-mission row carries.
@@ -97,6 +97,12 @@ pub enum PauseCommand {
     Resume,
     /// `RMIS` - restart the current mission.
     Restart,
+    /// `REVP` - restart the current mission into state-6 playback of the
+    /// in-memory recording, leaving camera control live.
+    MissionPlayback,
+    /// `TAKE` - truncate active playback at the current input generation and
+    /// continue flying/recording without a mission restart.
+    TakeoverPlayback,
     /// `ABRT` - end mission: the oracle injects command tag 0x0f (0x0e when
     /// already in debrief) through the control frame and returns to the
     /// mission so the normal end-of-mission flow runs. It is NOT an
@@ -314,6 +320,10 @@ pub struct OptionsState {
     /// True while the session has a staged multiplayer link - gates BAR1's
     /// DISC row exactly like the oracle's MP-link condition.
     pub multiplayer: bool,
+    /// In-memory recording payload exists for BAR1 REVP.
+    pub recording_available: bool,
+    /// Playback state is active, making BAR1 TAKE meaningful.
+    pub playback_active: bool,
     /// Host-only eight-step source-category trim indices.
     pub rotor_trim: u8,
     pub weapons_trim: u8,
@@ -444,6 +454,16 @@ fn single_player_only(options: &OptionsState) -> bool {
     !options.multiplayer
 }
 
+/// REVP needs a single-player in-memory recording payload.
+fn mission_playback_available(options: &OptionsState) -> bool {
+    single_player_only(options) && options.recording_available
+}
+
+/// TAKE exists only while playback is the active input owner.
+fn takeover_available(options: &OptionsState) -> bool {
+    single_player_only(options) && options.playback_active
+}
+
 /// One BAR0 category: the bar cell label and its vertical submenu items in
 /// oracle order.
 struct Category {
@@ -452,8 +472,8 @@ struct Category {
 }
 
 /// BAR1 functional subset in oracle order, then the BAR4 flight-option
-/// subset. Playback/takeover are recording-dependent expansion points;
-/// DISC is visible only while a multiplayer session is staged.
+/// subset. DISC is visible only while a multiplayer session is staged;
+/// playback rows follow the recording state machine's conditional visibility.
 const GAME_ITEMS: &[BarItem] = &[
     item("Exit Menu", "_ESC", PauseCommand::Resume),
     BarItem {
@@ -461,6 +481,20 @@ const GAME_ITEMS: &[BarItem] = &[
         token: "RMIS",
         command: PauseCommand::Restart,
         visible: single_player_only,
+        enabled: always_enabled,
+    },
+    BarItem {
+        label: "Mission Playback",
+        token: "REVP",
+        command: PauseCommand::MissionPlayback,
+        visible: mission_playback_available,
+        enabled: always_enabled,
+    },
+    BarItem {
+        label: "Takeover Playback",
+        token: "TAKE",
+        command: PauseCommand::TakeoverPlayback,
+        visible: takeover_available,
         enabled: always_enabled,
     },
     item("About Comanche Gold", "ABOU", PauseCommand::About),
@@ -1558,6 +1592,8 @@ mod tests {
             terrain_distance_level: 0,
             object_distance_level: 0,
             multiplayer: false,
+            recording_available: false,
+            playback_active: false,
             rotor_trim: 7,
             weapons_trim: 6,
             explosions_trim: 7,
@@ -1573,19 +1609,64 @@ mod tests {
     fn game_items_are_oracle_ordered_functional_subset() {
         assert_eq!(GAME_ITEMS[0].token, "_ESC");
         assert_eq!(GAME_ITEMS[1].token, "RMIS");
-        // ABOU sits between the (absent) REVP/TAKE playback rows and ABRT
-        // in the retail BAR1 row order.
-        assert_eq!(GAME_ITEMS[2].token, "ABOU");
-        assert_eq!(GAME_ITEMS[3].token, "ABRT");
-        assert_eq!(GAME_ITEMS[4].token, "DISC");
-        assert_eq!(GAME_ITEMS[5].token, "EXIT");
+        assert_eq!(GAME_ITEMS[2].token, "REVP");
+        assert_eq!(GAME_ITEMS[3].token, "TAKE");
+        assert_eq!(GAME_ITEMS[4].token, "ABOU");
+        assert_eq!(GAME_ITEMS[5].token, "ABRT");
+        assert_eq!(GAME_ITEMS[6].token, "DISC");
+        assert_eq!(GAME_ITEMS[7].token, "EXIT");
         assert!(
-            !(GAME_ITEMS[4].visible)(&options()),
+            !(GAME_ITEMS[6].visible)(&options()),
             "DISC is gated on the multiplayer options bit"
         );
         let mut mp_options = options();
         mp_options.multiplayer = true;
-        assert!((GAME_ITEMS[4].visible)(&mp_options));
+        assert!((GAME_ITEMS[6].visible)(&mp_options));
+        assert!(
+            !(GAME_ITEMS[2].visible)(&options()),
+            "REVP is hidden until recording payload exists"
+        );
+        let mut recording_options = options();
+        recording_options.recording_available = true;
+        assert!((GAME_ITEMS[2].visible)(&recording_options));
+        assert!(
+            !(GAME_ITEMS[3].visible)(&recording_options),
+            "TAKE follows active playback, not mere recording availability"
+        );
+        recording_options.playback_active = true;
+        assert!((GAME_ITEMS[3].visible)(&recording_options));
+    }
+
+    #[test]
+    fn playback_rows_dispatch_revp_and_take_when_visible() {
+        let keybinds = Keybinds::defaults();
+        let enter = key_input(cg_shell::Key::Enter);
+        let down = key_input(cg_shell::Key::ArrowDown);
+
+        let mut recording_options = options();
+        recording_options.recording_available = true;
+        let mut overlay = PauseOverlay::default();
+        overlay.update(&empty_input(), &keybinds, &recording_options, &NO_MOUSE);
+        for _ in 0..3 {
+            overlay.update(&down, &keybinds, &recording_options, &NO_MOUSE);
+        }
+        assert_eq!(
+            overlay.update(&enter, &keybinds, &recording_options, &NO_MOUSE),
+            PauseCommand::MissionPlayback,
+            "third Game row is REVP when TAKE is hidden"
+        );
+
+        recording_options.playback_active = true;
+        let mut overlay = PauseOverlay::default();
+        overlay.update(&empty_input(), &keybinds, &recording_options, &NO_MOUSE);
+        for _ in 0..4 {
+            overlay.update(&down, &keybinds, &recording_options, &NO_MOUSE);
+        }
+        assert_eq!(
+            overlay.update(&enter, &keybinds, &recording_options, &NO_MOUSE),
+            PauseCommand::TakeoverPlayback,
+            "the visible TAKE row sits between REVP and ABOU"
+        );
     }
 
     #[test]
@@ -1969,7 +2050,7 @@ mod tests {
         );
         assert_eq!(
             overlay.item_count(),
-            39,
+            41,
             "retail X=0 hides the final BAR5 category; the host-only Cheats rows are visible"
         );
         assert_eq!(
@@ -2008,7 +2089,7 @@ mod tests {
         let enabled = PauseOverlay::new(true);
         assert_eq!(enabled.categories().len(), 7);
         assert_eq!(enabled.categories().last().unwrap().label, " Edit ");
-        assert_eq!(enabled.item_count(), 42);
+        assert_eq!(enabled.item_count(), 44);
         assert_eq!(
             enabled.dispatch.lookup("SMIS"),
             Some(&PauseCommand::SaveMissionObjects),
@@ -2140,6 +2221,8 @@ mod tests {
             terrain_distance_level: 6,
             object_distance_level: 3,
             multiplayer: false,
+            recording_available: false,
+            playback_active: false,
             rotor_trim: 7,
             weapons_trim: 6,
             explosions_trim: 7,

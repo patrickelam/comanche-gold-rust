@@ -37,6 +37,34 @@ fn sideslip_drag_force(sideslip_sin: i32, airspeed: i32, response_flags: i32) ->
 /// is fully proven - this is the byte-observed value, config-tunable.
 pub const GRAVITY_BIAS: i32 = -1_552;
 
+/// Terrain-contact classification consumed by the caseD centre probe.
+/// `water` is the oracle packed-cell character test (`byte >= 0xf0`) at
+/// the pre-integration object centre. `upper_extent` is the type-record
+/// +0x9c vertical extent used by the oracle's full-submersion test.
+#[derive(Debug, Clone, Copy)]
+pub struct CaseDTerrainContact {
+    pub water: bool,
+    pub upper_extent: i64,
+}
+
+impl CaseDTerrainContact {
+    /// Direct integrator users normally have no mission type record; the
+    /// behavior-compatible helicopter fallback is twelve feet.
+    pub const fn land() -> Self {
+        Self {
+            water: false,
+            upper_extent: feet(12),
+        }
+    }
+
+    pub const fn water(upper_extent: i64) -> Self {
+        Self {
+            water: true,
+            upper_extent,
+        }
+    }
+}
+
 /// Object-collision response payload for the caseD airborne arm
 /// (004ac4fb..004ac761). caseD's `call 0044fccd` sweep runs inside the
 /// verb on the tick's entry lanes; when it reports a cylinder overlap
@@ -489,10 +517,10 @@ fn next_rng(rng_state: &mut u32) -> u32 {
 /// lookup by angle >> 0x17 as throughout the oracle. `terrain_h` is the
 /// direct world-unit cell height under the object (collision spec §3: the
 /// collision terrain probe is the cell reader, not the bilinear sampler).
-/// `collisions` gates collision DAMAGE only - the ground-contact positional
-/// clamp and velocity response always run so the airframe cannot sink
-/// through the heightfield; with collisions off a hard impact is a
-/// damage-free firm landing.
+/// `collisions` gates collision DAMAGE only - land contact keeps its
+/// positional clamp and velocity response, and water contact keeps its
+/// damping/submersion response. With collisions off a hard land impact is a
+/// damage-free firm landing and water submersion does not consume hull.
 pub fn integrate_airframe(
     object: &mut Object,
     dynamics: &mut HelicopterDynamics,
@@ -511,8 +539,8 @@ pub fn integrate_airframe(
     let mut rng_state = dynamics.rng;
     let flat_terrain = |_: i32, _: i32| terrain_h;
     integrate_airframe_impl(
-        object, dynamics, control, tick, terrain_h, collisions, 0, 0, &mut rng_state, sin, cos, &flat_terrain, None,
-        &crate::vehicle::VehicleProfile::COMANCHE,
+        object, dynamics, control, tick, terrain_h, collisions, 0, 0, &mut rng_state, sin, cos, &flat_terrain,
+        CaseDTerrainContact::land(), None, &crate::vehicle::VehicleProfile::COMANCHE,
     );
     dynamics.rng = rng_state;
 }
@@ -539,12 +567,13 @@ pub fn integrate_airframe_with_wind(
     sin: impl Fn(u32) -> i32,
     cos: impl Fn(u32) -> i32,
     terrain_sample: &dyn Fn(i32, i32) -> i32,
+    terrain_contact: CaseDTerrainContact,
     case_d_collision: Option<CaseDObjectCollision>,
     vehicle: &crate::vehicle::VehicleProfile,
 ) {
     integrate_airframe_impl(
         object, dynamics, control, tick, terrain_h, collisions, wind_x, wind_z, master_rng, sin, cos,
-        terrain_sample, case_d_collision, vehicle,
+        terrain_sample, terrain_contact, case_d_collision, vehicle,
     );
 }
 
@@ -562,6 +591,7 @@ fn integrate_airframe_impl(
     sin: impl Fn(u32) -> i32,
     cos: impl Fn(u32) -> i32,
     terrain_sample: &dyn Fn(i32, i32) -> i32,
+    terrain_contact: CaseDTerrainContact,
     case_d_collision: Option<CaseDObjectCollision>,
     vehicle: &crate::vehicle::VehicleProfile,
 ) {
@@ -939,7 +969,8 @@ fn integrate_airframe_impl(
     let raw_lift = dynamics.lift_inst;
 
     let contact_plane = terrain_h as i64 - dynamics.gear_offset as i64;
-    if object.alt <= contact_plane {
+    let water_contact = terrain_contact.water && object.alt <= contact_plane;
+    if object.alt <= contact_plane && !terrain_contact.water {
         // Player contact path 004ac1b3: `call 004a82f1` writes the
         // slope-derived pitch/roll - probed through the bilinear sampler
         // 0042caf6, never the packed-cell reader that produced
@@ -1037,6 +1068,66 @@ fn integrate_airframe_impl(
         return;
     }
 
+    // Water centre contact (004ac0c0..004ac1f8): terrain character bytes
+    // >= 0xf0 bypass `ground_contact_align` and the gear-offset positional
+    // clamp entirely. The airframe continues through the ordinary force
+    // construction below after strong low-speed damping, so it submerges
+    // instead of landing on the surface.
+    let mut water_contact_latch = false;
+    if water_contact {
+        // Oracle compare at 004ac107: the object centre dies at or below
+        // `terrain_height - type+0x9c`. Build that threshold with wrapping
+        // dword arithmetic before the signed comparison.
+        let upper_extent = cg_mission::signed_dword(terrain_contact.upper_extent);
+        let submersion_threshold = cg_mission::signed_dword_add(i64::from(terrain_h), -upper_extent);
+        if cg_mission::signed_dword(object.alt) <= submersion_threshold && collisions {
+            // Full-submersion terminal branch: hull is zeroed and caseD
+            // returns before force construction or integration.
+            object.hull = 0;
+            dynamics.ground_contact_prev = true;
+            return;
+        }
+
+        // Partial submersion hull loss is cadenced by the master tick low
+        // nibble. `collisions` is a host testing switch outside the oracle
+        // model and suppresses this damage lane only; the positional water
+        // response still runs.
+        if collisions && tick & 0xf == 0 {
+            object.hull -= 1;
+            if object.hull <= 0 {
+                water_contact_latch = true;
+            }
+        }
+
+        // aa9ad80 vertical damping: the shift selector is the oracle's
+        // sign test on `vy >> 4`, not merely a sign test on `vy`. Negative
+        // (descending) velocity loses a sixteenth; non-negative velocity
+        // loses a sixty-fourth.
+        let velocity_y = object.vy as i32;
+        let vertical_decay = if (velocity_y >> 4) >= 0 {
+            velocity_y >> 6
+        } else {
+            velocity_y >> 4
+        };
+        object.vy = i64::from(velocity_y.wrapping_sub(vertical_decay));
+        // The force/integration tail below reads the velocity lane after
+        // this in-place water write; keep the local pre-contact copy in
+        // sync rather than accidentally resurrecting the undamped value.
+        vertical_velocity = object.vy as i32;
+        // Horizontal water drag is a sixteenth per axis per tick.
+        object.vx = i64::from((object.vx as i32).wrapping_sub((object.vx as i32) >> 4));
+        object.vz = i64::from((object.vz as i32).wrapping_sub((object.vz as i32) >> 4));
+        // The same water arm damps the attitude lanes in place: oracle
+        // 80d80 toward zero and 82d80 toward +0x2d82d8, both by 1/128 of
+        // the signed angular error. There is no attitude snap or yaw write.
+        let pitch = object.pitch as i32;
+        object.pitch = pitch.wrapping_sub(pitch >> 7) as u32;
+        let roll = object.roll as i32;
+        object.roll = roll
+            .wrapping_sub(roll.wrapping_sub(0x2d82d8) >> 7)
+            as u32;
+    }
+
     // The contact-latch gate above already skipped the attitude writes a
     // freeze overlay would undo: on an airborne tick whose latch was set at
     // entry the oracle leaves pitch/roll/yaw/yaw_rate untouched entirely
@@ -1079,18 +1170,20 @@ fn integrate_airframe_impl(
     // here - after the scan region, before the §9.9 force adds and
     // position integration - so the impulse is visible in the same
     // tick's integrated position.
-    if let Some(collision) = case_d_collision {
-        if collision.damaging {
-            // FUN_0040db62 with ax=0x2703 - the contact-report sound
-            // draw, byte-ordered ahead of the kick writes at 004ac6cf.
-            let _ = next_rng(rng_state);
-            object.hull -= collision.subject_pulse;
-            object.damage += collision.subject_pulse;
-            dynamics.stability_health -= collision.scan_vclass;
-            dynamics.yaw_rate = 1 << 24;
+    if !entry_contact {
+        if let Some(collision) = case_d_collision {
+            if collision.damaging {
+                // FUN_0040db62 with ax=0x2703 - the contact-report sound
+                // draw, byte-ordered ahead of the kick writes at 004ac6cf.
+                let _ = next_rng(rng_state);
+                object.hull -= collision.subject_pulse;
+                object.damage += collision.subject_pulse;
+                dynamics.stability_health -= collision.scan_vclass;
+                dynamics.yaw_rate = 1 << 24;
+            }
+            object.vx += i64::from(collision.push_x);
+            object.vz += i64::from(collision.push_z);
         }
-        object.vx += i64::from(collision.push_x);
-        object.vz += i64::from(collision.push_z);
     }
 
     // ---- §9.9 force application + integration
@@ -1159,8 +1252,14 @@ fn integrate_airframe_impl(
     // than an eager post-integration clamp would produce.
     // DAT_004a2d80 for the next tick is this tick's pre-integration contact
     // test - a pure one-tick delay, verified against the oracle liftoff
-    // transition.
-    dynamics.ground_contact_prev = entry_contact;
+    // transition. Water is deliberately not ground contact: the latch is
+    // set only by the oracle's fatal water branches, while nonfatal partial
+    // submersion leaves the airframe in the airborne regime.
+    dynamics.ground_contact_prev = if water_contact {
+        water_contact_latch
+    } else {
+        entry_contact
+    };
     // Flag bit 0x10 is template classification (air-class), not airborne
     // state - the oracle lane never observes a per-tick rewrite.
 }
@@ -1321,6 +1420,29 @@ mod tests {
         ControlFrame { roll_cyclic: 0, pitch_cyclic: 0, pedal: 0, collective, control_flags: 0, response_flags: 0 }
     }
 
+    fn integrate_water_tick(object: &mut Object, dynamics: &mut HelicopterDynamics, tick: i64, upper_extent: i64) {
+        let table = SinTable::new();
+        let sampler = |_: i32, _: i32| 0;
+        let mut rng_state = dynamics.rng;
+        integrate_airframe_with_wind(
+            object,
+            dynamics,
+            &control_frame(0x80),
+            tick,
+            0,
+            true,
+            0,
+            0,
+            &mut rng_state,
+            |angle| table.sin(angle),
+            |angle| table.cos(angle),
+            &sampler,
+            CaseDTerrainContact::water(upper_extent),
+            None,
+            &crate::vehicle::VehicleProfile::COMANCHE,
+        );
+    }
+
     #[test]
     fn internal_axis_byte_conversion_matches_oracle_rounding_and_endpoint() {
         assert_eq!(oracle_axis_control_byte(0x3fc), 0x7f);
@@ -1414,6 +1536,7 @@ mod tests {
                 |angle| table.sin(angle),
                 |angle| table.cos(angle),
                 &sampler,
+                CaseDTerrainContact::land(),
                 None,
                 vehicle,
             );
@@ -1534,6 +1657,81 @@ mod tests {
         );
         assert_eq!(dynamics.yaw_rate, 0x9e000, "contact path forces the ground yaw rate");
         assert!(dynamics.ground_contact_prev, "contact sets the latch for next tick");
+    }
+
+    #[test]
+    fn water_contact_suppresses_land_clamp_and_damps_motion() {
+        let upper_extent = cg_mission::position_units_for_feet(12);
+        let mut object = heli();
+        object.alt = 0;
+        object.vx = 0x10000;
+        object.vy = -0x10000;
+        object.pitch = 0x0100_0000;
+        object.roll = 0x0100_0000;
+        let mut dynamics = HelicopterDynamics::default();
+        // Keep the attitude/force producer lanes frozen so this regression
+        // isolates the oracle water arm's own damping writes.
+        dynamics.ground_contact_prev = true;
+
+        integrate_water_tick(&mut object, &mut dynamics, 1, upper_extent);
+
+        assert!(
+            object.alt < 0,
+            "water must not snap the airframe to the land contact plane: alt={:#x}",
+            object.alt
+        );
+        assert!(
+            !dynamics.ground_contact_prev,
+            "nonfatal partial submersion leaves the contact latch clear"
+        );
+        assert_eq!(object.x, 0xf000, "water-damped horizontal velocity integrates before the normal tail");
+        assert_eq!(object.vx, 0xef10, "water drag then ordinary integration damping compose exactly");
+        assert!(
+            object.vy > -0x10000,
+            "the force tail must consume the water-damped vertical lane, not the stale entry value: vy={:#x}",
+            object.vy
+        );
+        assert_eq!(object.pitch, 0x00fe_0000, "oracle 80d80 damps toward zero by 1/128");
+        let roll = 0x0100_0000i32;
+        let expected_roll = roll.wrapping_sub(roll.wrapping_sub(0x2d82d8) >> 7) as u32;
+        assert_eq!(object.roll, expected_roll, "oracle 82d80 damps toward +0x2d82d8 by 1/128");
+    }
+
+    #[test]
+    fn water_contact_full_submersion_zeroes_hull_before_integration() {
+        let upper_extent = cg_mission::position_units_for_feet(12);
+        let mut object = heli();
+        object.alt = -upper_extent;
+        object.vx = 0x1234;
+        object.vy = -0x4000;
+        let mut dynamics = HelicopterDynamics::default();
+
+        integrate_water_tick(&mut object, &mut dynamics, 1, upper_extent);
+
+        assert_eq!(object.hull, 0, "the oracle terminal water branch zeroes hull");
+        assert!(dynamics.ground_contact_prev, "terminal submersion sets the contact latch");
+        assert_eq!(object.alt, -upper_extent, "the terminal branch returns before integration");
+        assert_eq!(object.vx, 0x1234, "the terminal branch returns before damping");
+        assert_eq!(object.vy, -0x4000);
+    }
+
+    #[test]
+    fn water_contact_cadenced_hull_loss_sets_latch_only_when_fatal() {
+        let upper_extent = cg_mission::position_units_for_feet(12);
+        let mut object = heli();
+        object.alt = 0;
+        object.hull = 2;
+        let mut dynamics = HelicopterDynamics::default();
+        dynamics.ground_contact_prev = true;
+
+        integrate_water_tick(&mut object, &mut dynamics, 16, upper_extent);
+        assert_eq!(object.hull, 1, "partial submersion removes one hull point every sixteen ticks");
+        assert!(!dynamics.ground_contact_prev, "nonfatal cadence damage leaves the latch clear");
+
+        object.hull = 1;
+        integrate_water_tick(&mut object, &mut dynamics, 16, upper_extent);
+        assert_eq!(object.hull, 0);
+        assert!(dynamics.ground_contact_prev, "fatal cadence damage sets the death-contact latch");
     }
 
     #[test]
@@ -2485,6 +2683,7 @@ mod tests {
             |angle| table.sin(angle),
             |angle| table.cos(angle),
             &sampler,
+            CaseDTerrainContact::land(),
             None,
             &crate::vehicle::VehicleProfile::COMANCHE,
         );
@@ -2543,6 +2742,7 @@ mod tests {
             |angle| table.sin(angle),
             |angle| table.cos(angle),
             &sampler,
+            CaseDTerrainContact::land(),
             None,
             &crate::vehicle::VehicleProfile::COMANCHE,
         );

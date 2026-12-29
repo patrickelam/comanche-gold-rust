@@ -695,6 +695,12 @@ impl NetSession {
                 self.last_resync_request = None;
                 report.baselines_applied += 1;
                 rebased = true;
+                // A baseline resets the interpolation clock onto a new
+                // timeline. Events scheduled against the pre-reset clock no
+                // longer have a meaningful aligned release time, and playing
+                // them late would voice world states the world no longer
+                // shows - drop them with the reset.
+                self.scheduled_events.clear();
             }
             if expired(deadline) && !self.client.baselines.is_empty() {
                 baseline_apply_exhausted = true;
@@ -891,11 +897,17 @@ impl NetSession {
             }
         }
 
-        report.events = self.replica.drain_events();
+        for event in self.replica.drain_events() {
+            self.scheduled_events
+                .entry(event.server_tick)
+                .or_default()
+                .push(event);
+        }
         for _ in 0..clock_quanta.max(1) {
             self.replica.advance_interpolation_clock();
             self.predictor.decay_visual_error();
         }
+        report.events = self.release_aligned_events();
         report.resync_pending = self.replica.resync_needed().is_some();
         report.queues = self.client.queue_metrics();
         report.newest_server_tick = self.replica.newest_server_tick();
@@ -915,6 +927,39 @@ impl NetSession {
             .remote_hold_quanta
             .saturating_sub(remote_counts_before.2);
         Ok(report)
+    }
+
+    /// Release scheduled world events whose emission tick the presentation
+    /// clock has reached. The interpolated visual world shows remote state
+    /// `REMOTE_INTERPOLATION_DELAY_TICKS` behind the estimated current
+    /// server tick, so an event emitted at tick T becomes visible in the
+    /// world exactly when the clock's server-tick estimate passes
+    /// `T + delay` - releasing then keeps audible events synchronized with
+    /// the visual world state that produced them, and because every client
+    /// slews its clock toward the same authoritative target the release
+    /// moments agree across clients regardless of per-client ingress
+    /// timing. Without a running clock (pre-baseline) events release
+    /// immediately rather than queueing on a timeline that does not exist.
+    fn release_aligned_events(&mut self) -> Vec<cg_netproto::WorldEvent> {
+        const MAX_SCHEDULED_EVENT_TICKS: usize = 512;
+        let due_through = match self.replica.presentation_clock_server_tick() {
+            Some(clock) => clock,
+            None => u64::MAX,
+        };
+        let mut released = Vec::new();
+        while let Some((&tick, _)) = self.scheduled_events.first_key_value() {
+            let aligned =
+                tick.saturating_add(crate::replica::REMOTE_INTERPOLATION_DELAY_TICKS as u64)
+                    <= due_through;
+            let overflow = self.scheduled_events.len() > MAX_SCHEDULED_EVENT_TICKS;
+            if !aligned && !overflow {
+                break;
+            }
+            if let Some(mut events) = self.scheduled_events.remove(&tick) {
+                released.append(&mut events);
+            }
+        }
+        released
     }
 }
 
@@ -1036,6 +1081,121 @@ mod tests {
         assert_eq!(net.client.transport_diagnostics.delta_queue_drops, 0);
         assert_eq!(net.client.transport_diagnostics.udp_raw_queue_drops, 0);
         assert_eq!(net.replica.stats.resync_requests, 0);
+    }
+
+    /// Stable-id events must not voice at datagram-arrival time: independent
+    /// per-client ingress scheduling would then decide when a trigger voice
+    /// plays, so two pilots hear the same line at audibly different moments.
+    /// Release is aligned to the presentation interpolation clock instead -
+    /// the shared timeline both clients slew toward the same authoritative
+    /// target - so an event emitted at tick T voices only once the clock's
+    /// server-tick estimate passes T plus the interpolation delay, which is
+    /// also when the interpolated visual world shows the state that produced
+    /// it. An event whose aligned time has already passed (late arrival)
+    /// releases immediately rather than adding latency twice.
+    #[test]
+    fn events_release_on_presentation_clock_not_packet_arrival() {
+        let (client, _server) = test_client_pair();
+        let start = test_start_info();
+        let mut net = NetSession::new(client, &start);
+        assert_eq!(
+            net.replica.apply_baseline(cg_netproto::WorldBaseline {
+                codec_version: cg_netproto::CODEC_VERSION,
+                epoch: start.epoch,
+                baseline_id: 1,
+                server_tick: 100,
+                wind: cg_netproto::Wind::default(),
+                objects: Vec::new(),
+                lanes: Vec::new(),
+                objective_lanes: [0; 64],
+                mission: cg_netproto::MissionTrailer::default(),
+            }),
+            ReplicaApplyOutcome::Applied
+        );
+
+        let direct_height = |_x: i32, _z: i32| 0;
+        let contact_height = |_x: i32, _z: i32| 0;
+        let environment = PredictionEnvironment {
+            direct_height: &direct_height,
+            contact_height: &contact_height,
+            wind_x: 0,
+            wind_z: 0,
+            enhanced_rockets: false,
+            vehicle: cg_core::VehicleProfile::COMANCHE,
+        };
+        let event = cg_netproto::WorldEvent {
+            event_id: 55,
+            server_tick: 101,
+            kind: cg_netproto::event_kind::TRIGGER_SOUND,
+            object: cg_netproto::ObjectRef::default(),
+            x: 0,
+            z: 0,
+            alt: 0,
+            a: 0,
+            b: 0,
+            payload: Vec::new(),
+        };
+        let delta = cg_netproto::WorldDelta {
+            codec_version: cg_netproto::CODEC_VERSION,
+            epoch: start.epoch,
+            update_seq: 1,
+            server_tick: 101,
+            baseline_id: 1,
+            flags: 0,
+            objects: Vec::new(),
+            lanes: Vec::new(),
+            events: vec![event],
+            mission: cg_netproto::MissionTrailer::default(),
+        };
+        net.client.queue_world_payload(
+            cg_netproto::encode_world_delta(&delta).expect("encode delta"),
+            Instant::now(),
+        );
+
+        // The baseline parks the interpolation clock at tick 88; the event's
+        // aligned release is clock tick 101, i.e. a presentation-clock
+        // server-tick estimate of 113. The first service pass applies the
+        // datagram but must not voice the event yet - under arrival-time
+        // playback it would have.
+        let first = net
+            .service_impl(&environment, None, 1)
+            .expect("first service pass");
+        assert!(
+            first.events.iter().all(|event| event.event_id != 55),
+            "event voiced at packet-arrival time instead of clock-aligned time"
+        );
+
+        let mut released_on_pass = None;
+        let mut passes = 1u64;
+        while released_on_pass.is_none() {
+            passes += 1;
+            let report = net
+                .service_impl(&environment, None, 1)
+                .expect("service pass");
+            if report.events.iter().any(|event| event.event_id == 55) {
+                released_on_pass = Some(passes);
+                assert_eq!(
+                    report.events.iter().filter(|event| event.event_id == 55).count(),
+                    1,
+                    "aligned event voiced more than once"
+                );
+            }
+            assert!(passes < 200, "event never released: clock stalled?");
+        }
+        // Release must happen only once the presentation clock's server-tick
+        // estimate has reached the event tick plus the interpolation delay.
+        let released = released_on_pass.unwrap();
+        assert!(
+            released >= 12,
+            "event released before its aligned clock time: pass {released}"
+        );
+        // Nothing may linger in the schedule afterwards.
+        assert!(net.scheduled_events.is_empty());
+        // Later passes must not replay it.
+        let report = net
+            .service_impl(&environment, None, 1)
+            .expect("post-release pass");
+        assert!(report.events.iter().all(|event| event.event_id != 55));
     }
 
     /// Overflow is allowed to sacrifice obsolete transform-only datagrams,

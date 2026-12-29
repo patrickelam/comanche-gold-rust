@@ -19,7 +19,7 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout, CockpitPlan,
     CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::vehicle::{CannonBatteryMode, CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
@@ -27,13 +27,14 @@ pub const ID: &str = "blackhawk";
 pub const DISPLAY_NAME: &str = "MH-60L Black Hawk";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(3000, 76, 16);
     VehicleProfile {
         model_asset: "MH60BLCK.AI",
         retractable_gear: false,
         internal_bay: false,
         efams_capable: false,
         // Side-by-side cockpit, pilot in command in the RIGHT seat.
-        seat_lateral_offset: 220000,
+        seat_lateral_offset: 290000,
         base_hardpoints: 16,
         efams_hardpoints: 0,
         hardpoint_count: 4,
@@ -91,8 +92,13 @@ pub fn profile() -> VehicleProfile {
         ceiling_altitude: 113351066,
         detection_scale: scale(1.08),
         sensor_range_scale: scale(0.95),
-        store_caps: caps(3000, 76, 16),
-        cannon_fire_control_refresh_period: 4,
+        // Door-gunner coverage: priority/memory acquisition reaches the
+        // sides and rear quarters, excluding only a ±45-degree blind sector
+        // dead aft.
+        target_scan_rear_blind_half_angle: Some(deg(45.0)),
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(16, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -115,8 +121,8 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_width: 640,
     design_height: 480,
     world_bottom: 350,
-    left_display: DesignRect::new(228, 304, 118, 96),
-    right_display: DesignRect::new(356, 304, 118, 96),
+    left_display: DesignRect::new(215, 310, 112, 96),
+    right_display: DesignRect::new(366, 310, 112, 96),
     rotor_instrument_fill_height: true,
     extend_aperture_to_frame_bottom: true,
     panel_extension: PanelExtension::RepeatBottomRow,
@@ -124,28 +130,21 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Wide open windshield: slim corner posts and a faint center divider.
-    // The Blackhawk windshield wiper boxes sit at the top corners.
+    // Paired raked windshield posts land behind the glareshield.
     elements.extend([
         thick_line(0, 120, 44, 34, 6, Rubber),
         thick_line(44, 34, 110, 0, 5, Rubber),
-        thick_line(640, 120, 596, 34, 6, Rubber),
         thick_line(596, 34, 530, 0, 5, Rubber),
-        // No single center post: the UH-60 windshield carries two slim
-        // vertical bars at the pane thirds, with the wipers parked along
-        // them, dividing the glass into a wide center pane and two sides.
-        thick_line(236, 0, 244, 298, 5, Rubber),
-        thick_line(404, 0, 396, 298, 5, Rubber),
-        thick_line(241, 30, 246, 296, 2, Edge),
-        thick_line(399, 30, 394, 296, 2, Edge),
+        thick_line(224, 0, 250, 299, 13, Rubber),
+        thick_line(416, 0, 390, 299, 13, Rubber),
+        thick_line(230, 34, 253, 289, 3, Panel),
+        thick_line(410, 34, 387, 289, 3, Panel),
         rect(24, 22, 64, 40, PanelDark),
         outline(24, 22, 64, 40, Rubber),
         rect(576, 22, 616, 40, PanelDark),
         outline(576, 22, 616, 40, Rubber),
     ]);
-    for (x, y) in [(36, 60), (70, 22), (604, 60), (570, 22), (240, 90), (400, 90)] {
-        elements.push(circle(x, y, 2, Edge));
-    }
+
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -214,6 +213,8 @@ fn push_glareshield(elements: &mut Vec<CockpitElement>) {
     // The big continuous hood with heavy drooping ends, the most
     // recognizable shape of the UH-60M panel.
     elements.extend([
+        poly(&[(18, 328), (56, 298), (584, 298), (622, 328), (622, 362),
+            (18, 362)], PanelDark),
         poly(
             &[
                 (56, 288),
@@ -248,12 +249,10 @@ fn push_outer_displays(elements: &mut Vec<CockpitElement>) {
     // Decorative outer display pair of the four-across glass row. The live
     // center pair are the layout contract; the outers are painted as dark
     // glass with bezel buttons and dim symbology so all four read as MFDs.
-    for base_x in [86, 486] {
-        elements.extend([
-            rect(base_x, 316, base_x + 92, 396, Black),
-            outline(base_x, 316, base_x + 92, 396, PanelLight),
-            outline(base_x - 6, 310, base_x + 98, 402, Edge),
-        ]);
+    for base_x in [84, 515] {
+        elements.push(CockpitElement::DisplayBezel {
+            display: DesignRect::new(base_x, 320, 92, 76),
+        });
         // Dim painted page content: horizontal symbology bars and a faint
         // boxed region, like an MFD sitting on a sensor page.
         for row in 0..4 {
@@ -267,21 +266,6 @@ fn push_outer_displays(elements: &mut Vec<CockpitElement>) {
             outline(base_x + 56, 350, base_x + 82, 382, GreenDim),
             rect(base_x + 60, 354, base_x + 78, 378, PanelDark),
         ]);
-        // Bezel button rows along the bottom and right edge.
-        for column in 0..5 {
-            let x = base_x + 6 + column * 18;
-            elements.extend([
-                rect(x, 398, x + 10, 408, PanelDark),
-                outline(x, 398, x + 10, 408, PanelLight),
-            ]);
-        }
-        for row in 0..4 {
-            let y = 322 + row * 19;
-            elements.extend([
-                rect(base_x - 4, y, base_x + 4, y + 10, PanelDark),
-                rect(base_x + 88, y, base_x + 96, y + 10, PanelDark),
-            ]);
-        }
     }
 }
 
@@ -345,17 +329,49 @@ fn push_corner_windows(elements: &mut Vec<CockpitElement>) {
             thick_line(flip(34), 352, flip(88), 392, 6, Rubber),
             thick_line(flip(88), 392, flip(134), 470, 6, Rubber),
             thick_line(flip(134), 470, flip(148), 540, 6, Rubber),
-            line(flip(40), 356, flip(92), 395, Edge),
-            line(flip(94), 396, flip(137), 468, Edge),
         ]);
-        for (x, y) in [(60, 372), (110, 430), (130, 500)] {
-            elements.push(circle(flip(x), y, 2, Edge));
+    }
+}
+
+fn push_side_wrap(elements: &mut Vec<CockpitElement>) {
+    use Paint::*;
+    // The door rail turns away from the windscreen at the heavy sloping
+    // post. A broad sill ties its foot into the chin window and sidewall.
+    let shelf = [(618, 345), (665, 361), (699, 370), (730, 372), (785, 384)];
+    elements.extend([
+        // Overlap the diagonal canopy rail so rasterization cannot leave a sky seam.
+        poly(&[(514, -8), (785, -8), (785, 38), (688, 53), (596, 36), (530, 2)], PanelDark),
+        thick_line(596, 34, 688, 53, 15, Rubber),
+        thick_line(688, 53, 785, 38, 13, Rubber),
+        poly(&[(674, 50), (689, 48), (706, 156), (723, 253), (738, 374),
+            (717, 377), (706, 257), (690, 158)], Rubber),
+        thick_line(685, 61, 702, 156, 4, Panel),
+        thick_line(702, 156, 731, 366, 4, Panel),
+        poly(&[shelf[0], shelf[1], shelf[2], shelf[3], shelf[4], (785, 540),
+            (693, 540), (703, 422), (674, 394), (630, 364)], PanelDark),
+        poly(&[(715, 391), (785, 404), (785, 540), (707, 540)], Panel),
+        thick_line(730, 372, 713, 450, 8, Rubber),
+        thick_line(713, 450, 709, 540, 8, Rubber),
+    ]);
+    for pair in shelf.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        elements.push(thick_line(x0, y0, x1, y1, 9, Rubber));
+    }
+    for row in 0..3 {
+        for column in 0..3 {
+            let x = 719 + column * 19;
+            let y = 423 + row * 18;
+            elements.extend([
+                rect(x, y, x + 14, y + 9, Black),
+                outline(x, y, x + 14, y + 9, PanelLight),
+            ]);
         }
     }
 }
 
 pub fn cockpit_plan() -> CockpitPlan {
-    let mut elements = Vec::with_capacity(192);
+    let mut elements = Vec::with_capacity(224);
     push_canopy(&mut elements);
     push_panel_shell(&mut elements);
     push_glareshield(&mut elements);
@@ -364,6 +380,7 @@ pub fn cockpit_plan() -> CockpitPlan {
     push_corner_windows(&mut elements);
     push_outer_displays(&mut elements);
     push_center_pedestal(&mut elements);
+    push_side_wrap(&mut elements);
     elements.extend([
         CockpitElement::DisplayBezel {
             display: COCKPIT_LAYOUT.left_display,
@@ -382,8 +399,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

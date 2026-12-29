@@ -511,6 +511,11 @@ pub struct HudInput<'a> {
     /// coordinates. This is supplied by the mission renderer because the
     /// prototype camera constants live there.
     pub project_world: &'a dyn Fn(i64, i64, i64) -> Option<(i32, i32)>,
+    /// Optional renderer-specific projection used only by target designation
+    /// and target-memory symbology. None preserves the software HUD's shared
+    /// oracle projector; weapon sights, waypoint stakes, and other HUD
+    /// elements always use `project_world`.
+    pub target_project_world: Option<&'a dyn Fn(i64, i64, i64) -> Option<(i32, i32)>>,
     /// Oracle `00425aa0` rotated-record projector
     /// `(lateral, depth, vertical) -> screen`, consumed by the pitch
     /// ladder (`004afb10`). None preserves test callers without a live

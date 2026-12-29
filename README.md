@@ -17,6 +17,11 @@ The dedicated server is published as a Linux x86-64 Docker image at `ghcr.io/pat
 
 The retail executable is used only as a behavior reference during development. It is not required at runtime, and no retail code is copied. Multiplayer is new protocol work: this client talks to `cg-server`, not to retail DirectPlay, NovaWorld, or the original lobby services. Compatibility with the retail game is still incomplete, especially outside the tested campaign missions.
 
+<p>
+  <img src="docs/screenshots/first_person.png" alt="First-person cockpit view" width="49%">
+  <img src="docs/screenshots/third_person.png" alt="Third-person external view" width="49%">
+</p>
+
 ## Features
 
 - Loads retail missions, terrain, objects, triggers, audio, HUD, cockpit art, and MFDs.
@@ -25,15 +30,33 @@ The retail executable is used only as a behavior reference during development. I
 - Optional experimental GPU renderer.
 - Higher internal resolutions, window scaling, configurable keyboard controls, and gamepad support.
 - Optional tuning for health, ammo, detection range, weapon availability, and enemy density.
-- Optional "enhanced" behavior of the cannon and rockets.
+- Optional gameplay enhancements for the cannon, rockets, Hellfires, and flyable aircraft roster.
 - Server-authoritative multiplayer with browser-managed co-op lobbies.
 - Browser-based mission editor with validation, map previews, retail-mission cloning, packaging, and Model Context Protocol (MCP) automation.
 - Headless rendering, replay, diagnostics, and game-format inspection tools.
 
+### Gameplay enhancements
+
+The Options → Enhancements menu exposes gameplay modifiers. Weapon enhancements default off.
+
+- **Enhanced Cannon:** leads moving targets and raises the ballistic aim just enough to clear terrain.
+- **Enhanced Rockets:** adds rail-aware launch corrections, an I-beam solution cue, weak target tracking, and every-tick collision checks.
+- **Enhanced Hellfires:** gives normal Hellfires GPS/Sidewinder fire-and-forget guidance.
+- **Aircraft Selection:** toggles the extra flyable helicopters. On by default in single player; off restores the stock all-Comanche campaign. Multiplayer uses the lobby permission.
+
+### Flyable helicopter roster
+
+You can fly more than the RAH-66 Comanche. The preflight loadout flow offers ten additional helicopters: AH-64D Apache Longbow, MH-60L Black Hawk, SA-342 Gazelle, Mi-28 Havoc, Mi-24 Hind, Mi-8MTV Hip, Denel Rooivalk, AH-1W Super Cobra, Eurocopter Tiger, and Ka-50 Werewolf. Each airframe has its own handling, sensors, gun traverse, weapons capacity, hardpoint layout, and cockpit. Multiplayer hosts choose whether players can use the expanded roster.
+
 <p>
-  <img src="docs/screenshots/first_person.png" alt="First-person cockpit view" width="49%">
-  <img src="docs/screenshots/third_person.png" alt="Third-person external view" width="49%">
+  <img src="docs/screenshots/helicopter-stats.svg" alt="Helicopter balance dashboard comparing flyable aircraft profiles" width="100%">
 </p>
+
+<p>
+  <img src="docs/screenshots/apache.png" alt="AH-64D Apache Longbow external view" width="49%">
+  <img src="docs/screenshots/werewolf.png" alt="Ka-50 Werewolf external view" width="49%">
+</p>
+
 
 ## Server and mission editor
 

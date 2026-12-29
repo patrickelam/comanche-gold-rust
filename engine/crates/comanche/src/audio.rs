@@ -1150,6 +1150,18 @@ impl OracleChainSource {
         }
     }
 
+    /// One independent one-shot chain. Each call receives its own shared
+    /// segment queue, so rapid reports rendered through separate sinks can
+    /// overlap instead of interrupting an oracle allocator victim.
+    pub fn independent_one_shot_with_sound_mixer(
+        segment: OracleChainSegment,
+        sfx_mixer: std::sync::Arc<SharedSfxMixer>,
+    ) -> Self {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(OracleChainShared::default()));
+        shared.lock().unwrap().segments.push_back(segment);
+        Self::with_sound_mixer(shared, sfx_mixer)
+    }
+
     /// Start the next queued segment. Segments whose oracle position machine
     /// contributes zero output frames complete in queue order without
     /// emitting silence or blocking the following segment.
@@ -2238,6 +2250,29 @@ mod tests {
         }
         assert_eq!(shared.lock().unwrap().completed, 1);
         assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn independent_one_shot_chains_overlap_without_sharing_position() {
+        let mixer = std::sync::Arc::new(SharedSfxMixer::default());
+        let segment = || chain_segment(&[0.2, 0.4, 0.6, 0.8], 0xff00, 0x10000, 1);
+        let mut first = OracleChainSource::independent_one_shot_with_sound_mixer(
+            segment(),
+            std::sync::Arc::clone(&mixer),
+        );
+        let mut second = OracleChainSource::independent_one_shot_with_sound_mixer(
+            segment(),
+            std::sync::Arc::clone(&mixer),
+        );
+        let first_frame = (first.next(), first.next());
+        let second_frame = (second.next(), second.next());
+        assert_eq!(first_frame, second_frame);
+        assert!(matches!(first_frame.0, Some(value) if value != 0.0));
+        while first.next().is_some() {}
+        assert!(
+            second.next().is_some(),
+            "draining one independent report must not consume or interrupt the overlapping report"
+        );
     }
 
     #[test]

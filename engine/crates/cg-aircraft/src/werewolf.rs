@@ -9,9 +9,8 @@
 //! gameplay concession, nearly fixed in azimuth but with the documented
 //! elevation reach.
 //!
-//! Cockpit composition for the fictional stealth helicopter: angular
-//! faceted canopy frames converging toward the brow like an F-117-style
-//! flat-pane greenhouse, a dark faceted instrument slab, and green-lit
+//! Cockpit composition: an inset, rounded forward windscreen flanked by
+//! separate side braces, a dark faceted instrument slab, and green-lit
 //! avionics. The two live displays sit deep in the center slab with small
 //! auxiliary panels angled toward the pilot.
 
@@ -19,7 +18,7 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout, CockpitPlan,
     CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
 use cg_core::VehicleProfile;
 
@@ -27,6 +26,7 @@ pub const ID: &str = "werewolf";
 pub const DISPLAY_NAME: &str = "Ka-50 Werewolf";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(460, 80, 0);
     VehicleProfile {
         model_asset: "WEREWOLF.AI",
         retractable_gear: false,
@@ -35,7 +35,7 @@ pub fn profile() -> VehicleProfile {
         base_hardpoints: 20,
         efams_hardpoints: 0,
         hardpoint_count: 4,
-        hull_override: Some(25),
+        hull_override: Some(28),
         disabled_weapons: weapon_toggle::HELLFIRES,
         cannon_sound: "GUN.WAV",
         // wwbh_bod.3do: the gun attachment sits off-center right at +205k.
@@ -52,7 +52,7 @@ pub fn profile() -> VehicleProfile {
         lift_scale: scale(1.45),
         cyclic_gain: 122880,
         attitude_spring_rate: 6,
-        pedal_gain: 4659,
+        pedal_gain: 5358,
         flapback_onset: 252464,
         flapback_strong_onset: 272322,
         flapback_bias: -5965232,
@@ -66,9 +66,10 @@ pub fn profile() -> VehicleProfile {
         gun_elevation_min: -deg(37.0),
         gun_elevation_max: deg(3.5),
         cannon_payload: 5,
-        cannon_rof_scale: scale(0.9),
-        store_caps: caps(460, 80, 0),
-        cannon_fire_control_refresh_period: 4,
+        cannon_rof_scale: scale(1.1),
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(20, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -100,39 +101,26 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // Stealthy faceted greenhouse: strong flat-plane edges converging
-    // toward the brow center, zigzag pane joints, heavy lower sill angles.
-    // Ka-50-style panoramic visor: one continuous heavy rim forming a wide
-    // rounded arch — a gently curved brow across the top flowing into
-    // near-vertical side pillars at the screen edges. No center post, no
-    // converging facets; the glass is a single open pane.
-    let mut brow: Vec<(i32, i32)> = Vec::new();
-    for step in 0..=16 {
-        let t = step as f32 / 16.0;
-        let angle = std::f32::consts::PI * (1.0 - t);
-        let x = 320 + (284.0 * angle.cos()) as i32;
-        let y = 64 - (46.0 * angle.sin()) as i32;
-        brow.push((x, y));
-    }
+    // The central screen is inset from the canopy sides; both its posts
+    // and the outer braces disappear into the instrument coaming.
+    let brow = [
+        (114, 72), (124, 57), (144, 42), (177, 29), (219, 19),
+        (267, 13), (320, 11), (373, 13), (421, 19), (463, 29),
+        (496, 42), (516, 57), (526, 72),
+    ];
     for pair in brow.windows(2) {
-        elements.push(thick_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, 7, Rubber));
+        let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+        elements.push(thick_line(x0, y0, x1, y1, 12, Rubber));
+        elements.push(line(x0, y0 + 3, x1, y1 + 3, Panel));
     }
-    elements.extend([
-        // Side pillars curving from the brow ends down to the lower frame.
-        thick_line(36, 64, 18, 160, 8, Rubber),
-        thick_line(18, 160, 8, 300, 8, Rubber),
-        thick_line(604, 64, 622, 160, 8, Rubber),
-        thick_line(622, 160, 632, 300, 8, Rubber),
-        // Rounded corner joints where the pillars meet the brow.
-        circle(36, 64, 5, Rubber),
-        circle(604, 64, 5, Rubber),
-    ]);
-    for step in 1..8 {
-        let t = step as f32 / 8.0;
-        let angle = std::f32::consts::PI * (1.0 - t);
-        let x = 320 + (284.0 * angle.cos()) as i32;
-        let y = 64 - (46.0 * angle.sin()) as i32;
-        elements.push(circle(x, y - 2, 2, Edge));
+    for mirror in [false, true] {
+        let x = |value| if mirror { 640 - value } else { value };
+        elements.extend([
+            poly(&[(x(108), 72), (x(122), 65), (x(164), 341), (x(143), 345)], Rubber),
+            poly(&[(x(114), 77), (x(119), 74), (x(157), 337), (x(151), 338)], Panel),
+            thick_line(x(-12), 96, x(95), 358, 14, Rubber),
+            thick_line(x(-8), 124, x(88), 358, 4, Panel),
+        ]);
     }
 }
 
@@ -294,8 +282,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

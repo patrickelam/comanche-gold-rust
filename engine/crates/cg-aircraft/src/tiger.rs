@@ -15,16 +15,17 @@
 //! yellow edging, typical of the Tiger's NVG-compatible lighting.
 
 use crate::cockpit::{
-    circle, gauge, line, outline, poly, rect, CockpitElement, CockpitLayout,
+    circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "tiger";
 pub const DISPLAY_NAME: &str = "Eurocopter Tiger";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(450, 44, 8);
     VehicleProfile {
         model_asset: "TIGER.AI",
         retractable_gear: false,
@@ -44,7 +45,7 @@ pub fn profile() -> VehicleProfile {
         ],
         // tigh_bod header lower extent: 12.3 ft.
         gear_underside: gear_underside_for_depth(1073422),
-        gravity_bias: -1397,
+        gravity_bias: -1816,
         lift_scale: scale(1.6),
         cyclic_gain: 117965,
         pedal_gain: 3942,
@@ -54,7 +55,7 @@ pub fn profile() -> VehicleProfile {
         flapback_bias_strong: -23860928,
         wind_scale: scale(1.05),
         ceiling_altitude: 86738207,
-        detection_scale: scale(0.88),
+        detection_scale: scale(0.93),
         sensor_range_scale: scale(1.32),
         gun_azimuth_min: -deg(90.0),
         gun_azimuth_max: deg(90.0),
@@ -62,8 +63,9 @@ pub fn profile() -> VehicleProfile {
         gun_elevation_max: deg(28.0),
         cannon_payload: 4,
         cannon_sound: "GUN.WAV",
-        store_caps: caps(450, 44, 8),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(12, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -102,7 +104,6 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
     elements.extend([
         poly(
             &[
-                (56, 0),
                 (96, 0),
                 (128, 58),
                 (152, 118),
@@ -120,7 +121,6 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
         ),
         poly(
             &[
-                (584, 0),
                 (544, 0),
                 (512, 58),
                 (488, 118),
@@ -136,10 +136,14 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
             ],
             PanelDark,
         ),
+        thick_line(94, 0, 124, 58, 4, Rubber),
+        thick_line(124, 58, 174, 184, 4, Rubber),
+        thick_line(174, 184, 221, 310, 4, Rubber),
+        thick_line(546, 0, 516, 58, 4, Rubber),
+        thick_line(516, 58, 466, 184, 4, Rubber),
+        thick_line(466, 184, 419, 310, 4, Rubber),
     ]);
-    for (x, y) in [(84, 28), (112, 88), (140, 148), (168, 210), (556, 28), (528, 88), (500, 148), (472, 210)] {
-        elements.push(circle(x, y, 2, Edge));
-    }
+
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -323,8 +327,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

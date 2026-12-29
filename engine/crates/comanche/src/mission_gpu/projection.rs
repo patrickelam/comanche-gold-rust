@@ -1,5 +1,7 @@
 use cg_mission::TransformEntry;
 
+use super::WORLD_UNITS_PER_CELL;
+
 fn angle_radians(angle: u32) -> f32 {
     angle as f32 * (std::f32::consts::TAU / 4294967296.0)
 }
@@ -188,6 +190,84 @@ pub(crate) fn gpu_projected_point(position: [f32; 3], focal_x: f32, focal_y: f32
         (position[0] * focal_x / depth + 1.0) * width * 0.5,
         (position[1] * focal_y / depth + 1.0) * height * 0.5,
     ]
+}
+
+/// Framebuffer-coordinate form of the object vertex shader's perspective
+/// divide. WebGPU NDC positive-Y is up while indexed/framebuffer rows increase
+/// downward; `gpu_projected_point` intentionally retains the oracle y-down
+/// orientation for CPU winding/area tests, so overlay projection must use this
+/// viewport mapping instead.
+pub(crate) fn gpu_viewport_point(position: [f32; 3], focal_x: f32, focal_y: f32, width: f32, height: f32) -> [f32; 2] {
+    let depth = position[2].max(0.0001);
+    [
+        (position[0] * focal_x / depth + 1.0) * width * 0.5,
+        (1.0 - position[1] * focal_y / depth) * height * 0.5,
+    ]
+}
+
+/// CPU half of the GPU object camera projection for world-anchored overlay
+/// points. The indexed HUD is drawn before the shell scales it, so this
+/// projection returns source-framebuffer coordinates inside the same world
+/// aperture the hardware pass receives. The shell then applies one shared
+/// aspect-fit scale to both the overlay and the GPU world.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuObjectProjection {
+    pub(crate) camera_x: i64,
+    pub(crate) camera_z: i64,
+    pub(crate) camera_alt: i64,
+    pub(crate) yaw: u32,
+    pub(crate) pitch: u32,
+    pub(crate) roll: u32,
+    pub(crate) zoom_focal_scale: f32,
+    pub(crate) viewport_x: i32,
+    pub(crate) viewport_y: i32,
+    pub(crate) viewport_width: i32,
+    pub(crate) viewport_height: i32,
+}
+
+impl GpuObjectProjection {
+    /// Project `(x, altitude, z)` into continuous source-framebuffer
+    /// coordinates. The returned depth is in GPU terrain cells and uses the
+    /// object pass's near-plane rejection exactly.
+    pub(crate) fn project_continuous(&self, x: i64, y: i64, z: i64) -> Option<(f32, f32, f32)> {
+        let viewport_width = self.viewport_width.max(1) as f32;
+        let viewport_height = self.viewport_height.max(1) as f32;
+        let (right, up, forward) = camera_basis(self.yaw, self.pitch, self.roll);
+        let world = [
+            cg_render::object_delta32(x - self.camera_x) as f32 / WORLD_UNITS_PER_CELL,
+            cg_render::object_delta32(z - self.camera_z) as f32 / WORLD_UNITS_PER_CELL,
+            (y - self.camera_alt) as f32 / WORLD_UNITS_PER_CELL,
+        ];
+        let camera_x = world[0] * right[0] + world[1] * right[1] + world[2] * right[2];
+        let camera_y = world[0] * up[0] + world[1] * up[1] + world[2] * up[2];
+        let depth = world[0] * forward[0] + world[1] * forward[1] + world[2] * forward[2];
+        if depth < OBJECT_NEAR_PLANE_CELLS {
+            return None;
+        }
+        let focal_x = self.zoom_focal_scale.max(0.1);
+        let focal_y = focal_x * (viewport_width / viewport_height);
+        let projected = gpu_viewport_point(
+            [camera_x, camera_y, depth],
+            focal_x,
+            focal_y,
+            viewport_width,
+            viewport_height,
+        );
+        Some((
+            self.viewport_x as f32 + projected[0],
+            self.viewport_y as f32 + projected[1],
+            depth,
+        ))
+    }
+
+    /// Project to the nearest indexed-overlay pixel. HUD primitives are
+    /// integer-pixel vector art, while the GPU world is continuous; rounding
+    /// minimizes the source-space registration error before the shared output
+    /// scale is applied.
+    pub(crate) fn project(&self, x: i64, y: i64, z: i64) -> Option<(i32, i32)> {
+        let (screen_x, screen_y, _) = self.project_continuous(x, y, z)?;
+        Some((screen_x.round() as i32, screen_y.round() as i32))
+    }
 }
 
 pub(crate) fn gpu_cross_area_pixels(points: [[f32; 2]; 3]) -> f32 {

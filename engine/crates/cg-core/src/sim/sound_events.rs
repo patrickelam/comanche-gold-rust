@@ -4,6 +4,8 @@
 //! logic; the host owns audio devices, sample lookup, mixing, and voice
 //! allocation.
 
+use crate::object::ObjectId;
+
 /// Oracle player landing-support cue state. `horizontal_distance` is the
 /// scan distance and `effective_radius` the scaled support radius used by the
 /// HUD cue.
@@ -50,8 +52,10 @@ pub const GUN2_DIRECT_FIRE_SOUND: PositionalSoundSpec = PositionalSoundSpec {
     sound_number: 10,
     range_class: 1,
 };
-/// WING fixed-wing weapon mode 0: AX=0x0c02. The player class-0 cannon path
-/// deliberately has no corresponding byte-evident spawn-time report.
+/// WING fixed-wing weapon mode 0: AX=0x0c02. The single-player class-0
+/// cannon path deliberately has no corresponding byte-evident spawn-time
+/// report; multiplayer adds a documented positional player-cannon report so
+/// remote peers can hear one another.
 pub const WING_DIRECT_FIRE_SOUND: PositionalSoundSpec = PositionalSoundSpec {
     sound_number: 12,
     range_class: 2,
@@ -102,13 +106,16 @@ pub const WATER_EXPLOSION_SOUND: PositionalSoundSpec = PositionalSoundSpec {
 };
 
 /// One positional one-shot emitted by weapon construction. Positions use the
-/// same raw object-position units as the object arena.
+/// same raw object-position units as the object arena. `source` is the
+/// authoritative object responsible for the report when the sim knows it;
+/// legacy oracle constructor reports do not otherwise depend on the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PositionalSoundEvent {
     pub spec: PositionalSoundSpec,
     pub x: i64,
     pub z: i64,
     pub alt: i64,
+    pub source: Option<ObjectId>,
 }
 
 /// Non-positional direct mixer-voice reports emitted by object/weapon

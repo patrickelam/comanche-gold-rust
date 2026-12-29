@@ -287,6 +287,7 @@ pub(crate) fn presentation_events_from_wire(events: &[WorldEvent]) -> Presentati
                     x: i64::from(event.x),
                     z: i64::from(event.z),
                     alt: i64::from(event.alt),
+                    source: event.object.to_object_id(),
                 });
             }
             event_kind::DIRECT_VOICE => {
@@ -705,6 +706,77 @@ mod tests {
             edge_input_seq_applied: 0,
             kill_stats: [0; 7],
         }
+    }
+
+    #[test]
+    fn mission_view_resolves_remote_lane_weapon_state_by_generation() {
+        let mut remote_lane = lane_with_landing_cue();
+        remote_lane.lane = 0;
+        remote_lane.object = ObjectRef::new(0, 7);
+        remote_lane.selected_weapon = 3;
+        let mut local_lane = lane_with_landing_cue();
+        local_lane.lane = 1;
+        local_lane.object = ObjectRef::new(1, 2);
+        local_lane.selected_weapon = 0;
+        let baseline = WorldBaseline {
+            codec_version: CODEC_VERSION,
+            epoch: 9,
+            baseline_id: 1,
+            server_tick: 12,
+            wind: Wind::default(),
+            objects: Vec::new(),
+            lanes: vec![remote_lane, local_lane],
+            objective_lanes: [0; 64],
+            mission: cg_netproto::MissionTrailer::default(),
+        };
+        let mut replica = Replica::new(9);
+        assert_eq!(replica.apply_baseline(baseline), ReplicaApplyOutcome::Applied);
+        let predictor = OwnshipPredictor::new();
+        let view = mission_view_from_replica(
+            &replica,
+            &predictor,
+            1,
+            Vec::new(),
+            0,
+            false,
+            false,
+            cg_core::VehicleProfile::COMANCHE,
+            cg_mission::Theater::Green,
+            PresentationEvents::default(),
+        );
+
+        let remote_id = cg_core::ObjectId { index: 0, generation: 7 };
+        let lane = view
+            .player_slot_for_object(remote_id)
+            .expect("current remote player object resolves to its lane");
+        assert_eq!(lane.selected_weapon, cg_core::WeaponSlot::Hellfires);
+        assert!(
+            view.player_slot_for_object(cg_core::ObjectId { index: 0, generation: 6 })
+                .is_none(),
+            "a recycled object slot must not inherit the prior generation's lane state"
+        );
+    }
+
+    #[test]
+    fn positional_sound_wire_conversion_preserves_source_object() {
+        let source = ObjectRef::new(3, 9);
+        let events = presentation_events_from_wire(&[cg_netproto::WorldEvent {
+            event_id: 44,
+            server_tick: 12,
+            kind: event_kind::POSITIONAL_SOUND,
+            object: source,
+            x: 10,
+            z: 20,
+            alt: 30,
+            a: 7,
+            b: 2,
+            payload: Vec::new(),
+        }]);
+        assert_eq!(events.positional_sounds.len(), 1);
+        let sound = events.positional_sounds[0];
+        assert_eq!(sound.spec.sound_number, 7);
+        assert_eq!(sound.spec.range_class, 2);
+        assert_eq!(sound.source, source.to_object_id());
     }
 
     #[test]

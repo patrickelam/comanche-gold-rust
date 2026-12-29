@@ -123,6 +123,7 @@ impl Sim {
                     x: projectile_x,
                     z: projectile_z,
                     alt: projectile_alt,
+                    source: None,
                 });
             }
 
@@ -171,6 +172,7 @@ impl Sim {
                         x: victim_x,
                         z: victim_z,
                         alt: victim_alt,
+                        source: None,
                     });
                     let _hit_report_pitch =
                         cg_mission::ai::advance_oracle_rng(&mut self.wind.rng);
@@ -294,6 +296,7 @@ impl Sim {
                 x,
                 z,
                 alt,
+                source: None,
             });
             // `004a92c2` calls kill-self 004aa0ba AFTER the land/water
             // explosion spawn - the projectile's flags byte stays nonzero
@@ -390,6 +393,7 @@ impl Sim {
                         x: victim_x,
                         z: victim_z,
                         alt: victim_alt,
+                        source: None,
                     });
                     let _hit_report_pitch =
                         cg_mission::ai::advance_oracle_rng(&mut self.wind.rng);

@@ -20,6 +20,7 @@ pub(super) use collision::{
 #[cfg(test)]
 pub(super) use collision::ordnance_scan;
 pub(super) use effects::tick_effect_object;
+pub use fire::cannon_fire_cadence_window;
 pub(in crate::sim) use fire::BAY_RAIL_LIMIT;
 pub(super) use guided::{tick_hellfire_object, tick_stinger_object};
 pub use gun::{chase_player_weapon_servos, enhanced_rocket_solution_point_from_state};

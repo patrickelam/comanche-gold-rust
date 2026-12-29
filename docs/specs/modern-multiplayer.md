@@ -296,9 +296,14 @@ u8  flags
   change detection suppresses unchanged static objects; an entry is never a
   fieldwise patch against an unacknowledged datagram.
 - Lane entries carry the small player/HUD state set, including that pilot's
-  independent active waypoint cursor and the lane-resolved landing-support
-  cue when that pilot is above a landable support object. Clients present
-  the cursor from their own lane, not from the shared mission trailer.
+  independent active waypoint cursor, selected weapon, weapon stores, target
+  link, and the lane-resolved landing-support cue when that pilot is above a
+  landable support object. Clients present the cursor from their own lane,
+  not from the shared mission trailer. Team-mate and spectator HUDs resolve
+  the observed player object back to its lane with full generation identity,
+  so a remote pilot's selected weapon, ammunition counter, target link,
+  target-tracking cache, and target-memory presentation follow that pilot
+  rather than falling back to the local lane or cannon.
   Mission/objective/wingman state rides in a fixed trailer.
 - One-shot events have server-stable `event_id` values. Ids are monotonic
   per epoch and cover positional sounds, direct voices, trigger effects,
@@ -319,9 +324,35 @@ u8  flags
   positional sound event (sound 14, range class 5) at the serviced player
   object. This preserves exactly-once audible feedback under repetition and
   loss while ammunition state remains the only authoritative gameplay effect.
+- Multiplayer player-cannon acceptance emits a stable-id positional sound
+  event at the muzzle position. The event's object reference is generation-
+  checked identity for the firing player, and its sound number/range class
+  come from that lane's airframe profile (`GUN.WAV` 7/2, `TANKBOOM.WAV`
+  10/1, or `CANNON.WAV` 12/2). Remote peers mix this event positionally.
+  The firing peer suppresses the authoritative copy of its own cannon report
+  because the oracle-style flat ownship voice and thin-client trigger
+  prediction already provide local feedback; this suppression is presentation
+  filtering only and does not consume or alter the replicated event stream.
+  Single-player cannon construction retains the byte-evident oracle behavior
+  of no positional constructor report.
 - The server repeats one-shot events in heartbeat updates for roughly one
   second of epoch time. Repetition is loss tolerance, not new information:
   copies share one stable id and client deduplication makes them idempotent.
+- Clients do not voice events at datagram-arrival time. Arrival time is a
+  per-client accident of ingress scheduling, jitter, and loss recovery, so
+  arrival-time playback voices the same trigger line at different moments
+  on different machines and detaches positional audio from the interpolated
+  world state it belongs to. Instead, clients hold each deduplicated event
+  against its emission `server_tick` and release it once the presentation
+  interpolation clock's server-tick estimate passes the emission tick plus
+  the remote-interpolation delay — the same moment the interpolated visual
+  world shows the state that produced the event. Every client slews its
+  clock toward the same authoritative stream position, so release moments
+  agree across clients within a presented quantum regardless of each
+  client's individual network timing. Events arriving after their aligned
+  release time (late loss recovery) voice immediately rather than not at
+  all; a baseline application drops pending scheduled events because the
+  clock reset invalidates their alignment.
 - Targeted recovery baselines (resync replies, stale-ack repair) carry the
   stream's current baseline id without advancing it. Only broadcast keyframe
   baselines — session start and periodic refresh — advance `baseline_id`,

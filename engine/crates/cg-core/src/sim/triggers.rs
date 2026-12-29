@@ -552,6 +552,24 @@ impl WorldState for SimWorld<'_> {
     fn ammo_stinger(&self) -> i64 {
         self.sim.canonical_weapon_stores().stingers
     }
+    // Aircraft capability gates for the ROCK/HELL/STIN ammo predicates. The
+    // oracle never needed them - its only player airframe carries every
+    // weapon class - but multi-aircraft hosts fly airframes whose authored
+    // `disabled_weapons` mask excludes a class entirely. For those airframes
+    // "out of hellfires" can never be a meaningful event: the count is zero
+    // from spawn and no rearm can change that, so a script warning the
+    // player about exhaustion would voice immediately and wrongly. The gate
+    // reads the same canonical lane the ammo predicates do, keeping the
+    // multiplayer resolution identical on every client.
+    fn has_rocket_capability(&self) -> bool {
+        !crate::WeaponSlot::Rockets.disabled_by(self.sim.canonical_disabled_weapons())
+    }
+    fn has_hellfire_capability(&self) -> bool {
+        !crate::WeaponSlot::Hellfires.disabled_by(self.sim.canonical_disabled_weapons())
+    }
+    fn has_stinger_capability(&self) -> bool {
+        !crate::WeaponSlot::Stingers.disabled_by(self.sim.canonical_disabled_weapons())
+    }
     fn unit_initial_population(&self, unit: UnitRef) -> i64 {
         self.sim.initial_population(unit) as i64
     }

@@ -22,7 +22,7 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
 use cg_core::sim::weapon_toggle;
 use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
@@ -31,6 +31,7 @@ pub const ID: &str = "hind";
 pub const DISPLAY_NAME: &str = "Mi-24 Hind";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(1200, 128, 0);
     VehicleProfile {
         model_asset: "HIND.AI",
         retractable_gear: false,
@@ -75,7 +76,7 @@ pub fn profile() -> VehicleProfile {
         // The flying barn cannot hide completely: even fully masked at zero
         // altitude the Hind stays detectable inside 360 ft.
         stealth_floor: stealth_floor_feet(360.0),
-        sensor_range_scale: scale(0.8),
+        sensor_range_scale: scale(0.9),
         cannon_payload: 10,
         cannon_rof_scale: scale(0.6),
         // Twin side-mounted cannon: the upper barrel copies the lower gun's
@@ -97,8 +98,9 @@ pub fn profile() -> VehicleProfile {
             cadence_phase_offset: 128,
             aim: CannonMountAim::SlaveToPrimary,
         }),
-        store_caps: caps(1200, 128, 0),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(32, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -122,7 +124,7 @@ pub const COCKPIT_LAYOUT: CockpitLayout = CockpitLayout {
     design_height: 480,
     world_bottom: 320,
     left_display: DesignRect::new(272, 302, 100, 80),
-    right_display: DesignRect::new(426, 296, 140, 106),
+    right_display: DesignRect::new(426, 322, 140, 106),
     rotor_instrument_fill_height: true,
     extend_aperture_to_frame_bottom: false,
     panel_extension: PanelExtension::RepeatBottomRow,
@@ -140,84 +142,41 @@ fn curved_member(
         let (x1, y1) = pair[1];
         elements.push(thick_line(x0, y0, x1, y1, thickness, paint));
     }
-}
-
-/// Trace a rounded-rectangle path as a closed point chain: straight edges
-/// joined by quarter-arc corners sampled coarsely enough to read as the
-/// cast rubber rim of the Hind's armored center glass.
-fn arc_points(
-    points: &mut Vec<(i32, i32)>,
-    cx: i32,
-    cy: i32,
-    radius: i32,
-    start_deg: f32,
-) {
-    for step in 0..=3 {
-        let angle = (start_deg + step as f32 * 30.0).to_radians();
-        points.push((
-            cx + (radius as f32 * angle.cos()) as i32,
-            cy + (radius as f32 * angle.sin()) as i32,
-        ));
+    for &(x, y) in points {
+        elements.push(circle(x, y, thickness / 2, paint));
     }
-}
-
-fn rounded_rect_points(x0: i32, y0: i32, x1: i32, y1: i32, radius: i32) -> Vec<(i32, i32)> {
-    let mut points = Vec::with_capacity(24);
-    points.push((x0 + radius, y0));
-    points.push((x1 - radius, y0));
-    arc_points(&mut points, x1 - radius, y0 + radius, radius, -90.0);
-    points.push((x1, y1 - radius));
-    arc_points(&mut points, x1 - radius, y1 - radius, radius, 0.0);
-    points.push((x0 + radius, y1));
-    arc_points(&mut points, x0 + radius, y1 - radius, radius, 90.0);
-    points.push((x0, y0 + radius));
-    arc_points(&mut points, x0 + radius, y0 + radius, radius, 180.0);
-    points
 }
 
 fn push_canopy(elements: &mut Vec<CockpitElement>) {
     use Paint::*;
-    // The reference windscreen (hind_2): the forward view is dominated by
-    // one big round window whose rim is a ring of chunky trapezoidal frame
-    // segments bolted together. The band curves up over the top and back
-    // down the sides in a continuous horseshoe; the ring's lower arc dives
-    // behind the panel. Everything inside and outside the ring is glass.
-    let cx = 320.0f32;
-    let cy = 196.0f32;
-    let rx_outer = 216.0f32;
-    let ry_outer = 192.0f32;
-    let rx_inner = 184.0f32;
-    let ry_inner = 162.0f32;
-    let segments = 14usize;
-    // Segments overlap slightly at the joints: the bolted ring is one
-    // continuous band — the seams are thin dark seams, not open glass.
-    let gap = -0.012f32;
-    for index in 0..segments {
-        let a0 = index as f32 / segments as f32 * std::f32::consts::TAU + gap;
-        let a1 = (index + 1) as f32 / segments as f32 * std::f32::consts::TAU - gap;
-        let outer = |a: f32| (cx + rx_outer * a.cos(), cy - ry_outer * a.sin());
-        let inner = |a: f32| (cx + rx_inner * a.cos(), cy - ry_inner * a.sin());
-        let (o0, o1, i0, i1) = (outer(a0), outer(a1), inner(a0), inner(a1));
-        elements.push(CockpitElement::FillPolygon {
-            points: vec![
-                (o0.0 as i32, o0.1 as i32),
-                (o1.0 as i32, o1.1 as i32),
-                (i1.0 as i32, i1.1 as i32),
-                (i0.0 as i32, i0.1 as i32),
-            ],
-            paint: Rubber,
-        });
-        // Thin radial seam at each joint, plus fastener dots along the
-        // inner rim.
-        let seam = index as f32 / segments as f32 * std::f32::consts::TAU;
-        let (so, si) = (outer(seam), inner(seam));
-        elements.push(line(so.0 as i32, so.1 as i32, si.0 as i32, si.1 as i32, Edge));
-        let joint = inner(seam + 0.02);
-        elements.push(circle(joint.0 as i32, joint.1 as i32, 2, Edge));
+    // The segmented cabin bow and the smaller oval windscreen are two
+    // separate members, with glazed shoulders on either side of the oval.
+    let bow = [
+        (14, 323), (38, 260), (69, 207), (109, 160), (155, 123), (207, 96),
+        (258, 81), (318, 75), (374, 73), (430, 61), (483, 33), (527, -12),
+    ];
+    curved_member(elements, &bow, 25, Rubber);
+    for pair in bow.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        elements.push(thick_line(
+            (7 * x0 + x1) / 8, (7 * y0 + y1) / 8,
+            (x0 + 7 * x1) / 8, (y0 + 7 * y1) / 8, 13, PanelDark,
+        ));
     }
-    // Corner cast members sweeping down the sides.
-    curved_member(elements, &[(0, 320), (8, 220), (14, 132)], 10, Rubber);
-    curved_member(elements, &[(640, 320), (632, 220), (626, 132)], 10, Rubber);
+    let oval: Vec<_> = (0..=32)
+        .map(|step| {
+            let angle = step as f32 * std::f32::consts::TAU / 32.0;
+            (320 + (112.0 * angle.cos()) as i32, 196 + (111.0 * angle.sin()) as i32)
+        })
+        .collect();
+    curved_member(elements, &oval, 15, Rubber);
+    for pair in oval.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        elements.push(line(x0, y0, x1, y1, PanelLight));
+    }
+    elements.push(thick_line(414, 68, 429, 154, 12, Rubber));
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -262,8 +221,11 @@ fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
             points: main_panel,
             spacing: 8,
             seed: 0x4124_d00d,
+            // Narrow-contrast speckle: the oracle cockpit lighting re-evaluates
+            // per frame, and wide-contrast noise turns that authentic shimmer
+            // into visible flicker.
             dark: PanelDark,
-            light: PanelLight,
+            light: Panel,
         },
     ]);
     for pair in contour[..11].windows(2) {
@@ -474,8 +436,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 0,
+    preview_zoom: 140,
+    preview_raise: 8,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

@@ -327,6 +327,16 @@ pub struct NetSession {
     /// Count of accepted-update quanta whose rebase was deferred because no
     /// exact-tick object+lane pair was available. Diagnostic only.
     pub rebase_skips: u64,
+    /// Stable-id world events held for clock-aligned release, keyed by their
+    /// emission server tick. Events must not voice at packet-arrival time:
+    /// independent per-client ingress scheduling then decides when a sound
+    /// plays, so the same trigger voice reaches two pilots at audibly
+    /// different moments. Release instead happens when the presentation
+    /// interpolation clock - the timeline both clients slew toward the same
+    /// authoritative target - reaches the event's own tick, which also
+    /// aligns audible events with the interpolated visual world state that
+    /// produced them.
+    pub scheduled_events: BTreeMap<u64, Vec<cg_netproto::WorldEvent>>,
 }
 
 impl NetSession {
@@ -366,6 +376,7 @@ impl NetSession {
             last_reconcile: None,
             correction_trace: Vec::new(),
             rebase_skips: 0,
+            scheduled_events: BTreeMap::new(),
         }
     }
 

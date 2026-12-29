@@ -16,13 +16,14 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
+use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "scobra";
 pub const DISPLAY_NAME: &str = "AH-1W Super Cobra";
 
 pub fn profile() -> VehicleProfile {
+    let store_caps = caps(750, 76, 8);
     VehicleProfile {
         model_asset: "SCOBRA.AI",
         retractable_gear: false,
@@ -31,7 +32,7 @@ pub fn profile() -> VehicleProfile {
         base_hardpoints: 12,
         efams_hardpoints: 0,
         hardpoint_count: 4,
-        hull_override: Some(15),
+        hull_override: Some(20),
         // coah_bod.3do: chin-turret attachment 7, pylon pair 5/6, outers estimated.
         gun_mount_attachment: [0, -1134732, -808120],
         ordnance_attachments: [
@@ -52,14 +53,15 @@ pub fn profile() -> VehicleProfile {
         flapback_bias_strong: -23860928,
         wind_scale: scale(1.05),
         ceiling_altitude: 79838577,
-        detection_scale: scale(0.88),
+        detection_scale: scale(0.93),
         sensor_range_scale: scale(1.08),
         gun_azimuth_min: -deg(110.0),
         gun_azimuth_max: deg(110.0),
         gun_elevation_min: -deg(50.0),
         gun_elevation_max: deg(21.0),
-        store_caps: caps(750, 76, 8),
-        cannon_fire_control_refresh_period: 4,
+        store_caps,
+        default_ordnance_loadout: max_hellfires_then_rockets(12, store_caps),
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }
@@ -128,30 +130,16 @@ fn push_canopy(elements: &mut Vec<CockpitElement>) {
             ],
             PanelDark,
         ),
-        poly(
-            &[(180, 158), (240, 145), (400, 145), (460, 158), (452, 172), (398, 161), (242, 161), (188, 172)],
-            PanelDark,
-        ),
-        thick_line(191, 162, 240, 149, 2, Rubber),
-        thick_line(240, 149, 400, 149, 2, Rubber),
-        thick_line(400, 149, 449, 162, 2, Rubber),
+        // Inset pillar faces and a low seal where the glass meets the hood.
+        thick_line(104, 0, 162, 111, 4, Panel),
+        thick_line(162, 111, 218, 239, 4, Panel),
+        thick_line(218, 239, 243, 296, 4, Panel),
+        thick_line(536, 0, 478, 111, 4, Panel),
+        thick_line(478, 111, 422, 239, 4, Panel),
+        thick_line(422, 239, 397, 296, 4, Panel),
+        poly(&[(233, 281), (261, 275), (379, 275), (407, 281),
+            (407, 298), (233, 298)], Rubber),
     ]);
-    for (x, y) in [
-        (104, 25),
-        (128, 65),
-        (150, 110),
-        (175, 160),
-        (201, 211),
-        (229, 260),
-        (536, 25),
-        (512, 65),
-        (490, 110),
-        (465, 160),
-        (439, 211),
-        (411, 260),
-    ] {
-        elements.push(circle(x, y, 2, Edge));
-    }
 }
 
 fn push_panel_shell(elements: &mut Vec<CockpitElement>) {
@@ -313,8 +301,8 @@ pub const SPEC: AircraftSpec = AircraftSpec {
     id: ID,
     display_name: DISPLAY_NAME,
     sort_order: None,
-    preview_zoom: 130,
-    preview_raise: 12,
+    preview_zoom: 140,
+    preview_raise: 20,
     profile,
     cockpit: Some(CockpitSpec {
         layout: COCKPIT_LAYOUT,

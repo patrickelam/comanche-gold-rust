@@ -522,9 +522,41 @@ impl GameApp {
             .iter()
             .find(|entry| entry.slot == slot)
             .and_then(|entry| entry.aircraft.clone());
+        // Restore against the aircraft's real geometry before reconstructing
+        // a server-mirrored manual loadout. Rebuilding first against the
+        // oracle Comanche's fourteen slots would clip legal wide fits (for
+        // example sixteen Apache Hellfires) before housekeeping can widen
+        // the table. Unknown or forbidden selections normalize to the same
+        // Comanche row housekeeping will resolve.
+        let initial_aircraft_id = if allow_aircraft {
+            own_aircraft
+                .as_deref()
+                .and_then(|id| cg_aircraft::resolve(id).map(|spec| spec.id))
+                .unwrap_or(crate::helicopters::COMANCHE_ID)
+                .to_string()
+        } else {
+            crate::helicopters::COMANCHE_ID.to_string()
+        };
+        let initial_profile = cg_aircraft::resolve_profile(&initial_aircraft_id)
+            .unwrap_or_else(cg_aircraft::comanche_profile);
         self.enter_preflight_for_token(&stem, None);
-        if let (Some(preflight), Some(stores)) = (self.preflight.as_mut(), own_loadout) {
-            preflight.loadout.apply_stores(stores);
+        if let Some(preflight) = self.preflight.as_mut() {
+            if let Some(stores) = own_loadout {
+                restore_preflight_loadout_for_airframe(
+                    &mut preflight.loadout,
+                    initial_profile,
+                    stores,
+                );
+            } else {
+                configure_preflight_loadout_airframe(&mut preflight.loadout, initial_profile);
+            }
+        }
+        // A server-mirrored loadout is a manual selection, not the aircraft
+        // default. Mark it as installed regardless of whether this lobby
+        // exposes aircraft selection; otherwise the first housekeeping pass
+        // would erase it while applying the airframe constraints.
+        if own_loadout.is_some() {
+            self.preflight_loadout_aircraft = Some(initial_aircraft_id.clone());
         }
         if self.preflight.is_none() {
             self.preflight_flow = None;
@@ -551,8 +583,7 @@ impl GameApp {
                     .iter()
                     .map(|row| row.display_name.clone())
                     .collect();
-                let selection = own_aircraft
-                    .unwrap_or_else(|| crate::helicopters::COMANCHE_ID.to_string());
+                let selection = initial_aircraft_id.clone();
                 self.helicopter_selection = selection.clone();
                 flow.aircraft_index = self
                     .helicopters

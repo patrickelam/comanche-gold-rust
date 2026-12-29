@@ -1,35 +1,43 @@
 use super::*;
 
 /// Presentation-only cadence state for unconfirmed thin-client weapon
-/// feedback. The oracle cannon accepts at most one shot every eight ticks;
-/// mirroring that cadence locally gives the pilot an immediate trigger report
-/// without letting the client decide ammunition, hits, damage, or ordnance.
-/// Authoritative cannon state remains the only confirmed outcome.
+/// feedback. The local report mirrors the selected vehicle profile's cannon
+/// cadence without letting the client decide ammunition, hits, damage, or
+/// ordnance. Authoritative cannon state remains the only confirmed outcome.
 #[derive(Debug, Default)]
 pub(crate) struct FireFeedback {
-    cannon_phase: u8,
+    cannon_started: bool,
+    cannon_tick: i64,
 }
 
 impl FireFeedback {
     fn reset(&mut self) {
-        self.cannon_phase = 0;
+        self.cannon_started = false;
+        self.cannon_tick = 0;
     }
 
     /// Advance the local cannon-report cadence. The first eligible held
-    /// quantum reports immediately, followed by one report every eight
-    /// quanta. Ineligibility or trigger release re-arms the next press.
-    fn cannon_report_due(&mut self, trigger_held: bool, eligible: bool) -> bool {
+    /// quantum reports immediately, then subsequent reports reuse the same
+    /// deterministic vehicle cadence window as authoritative fire
+    /// acceptance. Ineligibility or trigger release re-arms the next press.
+    fn cannon_report_due(
+        &mut self,
+        trigger_held: bool,
+        eligible: bool,
+        vehicle: &cg_core::vehicle::VehicleProfile,
+        active_mount: usize,
+    ) -> bool {
         if !trigger_held || !eligible {
             self.reset();
             return false;
         }
-        if self.cannon_phase == 0 {
-            self.cannon_phase = 7;
-            true
-        } else {
-            self.cannon_phase -= 1;
-            false
+        if !self.cannon_started {
+            self.cannon_started = true;
+            self.cannon_tick = 0;
+            return true;
         }
+        self.cannon_tick += 1;
+        cg_core::sim::cannon_fire_cadence_window(vehicle, active_mount, self.cannon_tick)
     }
 }
 
@@ -132,7 +140,7 @@ impl MissionSession {
     /// client. The authoritative constructor deliberately has no spawn-time
     /// mixer sample, so waiting for the replicated cannon-ammunition lane
     /// makes the first audible report arrive only after a server round trip.
-    /// This local report follows the oracle's eight-tick cannon cadence and
+    /// This local report follows the selected vehicle's cannon cadence and
     /// uses only replicated eligibility state (selection, live hull,
     /// armament serviceability, nonzero ammunition). It is presentation
     /// prediction only: no ammunition lane is mutated, no ordnance is
@@ -148,6 +156,10 @@ impl MissionSession {
             .player_object()
             .map(|entry| entry.object.alive && entry.object.dynamics.armament_health > 0)
             .unwrap_or(false);
+        let active_cannon_mount = view
+            .player_object()
+            .map(|entry| usize::from(entry.object.dynamics.active_cannon_mount))
+            .unwrap_or(0);
         // Weapon selection is an input edge too. Use the packed local class
         // when present so select-and-fire feedback does not wait for the
         // authoritative lane to round-trip; this remains presentation-only
@@ -157,22 +169,19 @@ impl MissionSession {
             && player_serviceable
             && view.weapons.cannon != 0
             && !view.mission_ended;
-        if !self
-            .fire_feedback
-            .cannon_report_due(trigger_held, eligible)
-        {
+        if !self.fire_feedback.cannon_report_due(
+            trigger_held,
+            eligible,
+            &self.mission_config.vehicle,
+            active_cannon_mount,
+        ) {
             return;
         }
         let Some(sample) = audio::ownship_cannon_sample() else {
             return;
         };
         if let Some(audio_device) = self.audio.as_ref() {
-            let entry = audio::VoiceQueueEntry::new(
-                audio::VoiceSampleRef::Numbered(audio::OWNSHIP_CANNON_SOUND_NUMBER),
-                audio::OWNSHIP_CANNON_CONTROL,
-                audio::OWNSHIP_CANNON_RATE_Q16,
-            );
-            audio_device.play_oracle_voice_sequence(vec![(entry, (*sample).clone())]);
+            audio_device.play_ownship_cannon_report((*sample).clone());
         }
     }
 
@@ -305,6 +314,22 @@ impl MissionSession {
         }
     }
 
+    /// Whether an authoritative positional cannon report belongs to the
+    /// local player's own aircraft. Ownship fire already has the oracle's
+    /// flat centered report (plus thin-client trigger prediction), so the
+    /// world-space copy is presentation feedback only for other players.
+    fn is_ownship_cannon_report(
+        event: &cg_core::sim::PositionalSoundEvent,
+        local_player: Option<cg_core::ObjectId>,
+        vehicle: &cg_core::VehicleProfile,
+    ) -> bool {
+        let (sound_number, range_class) = vehicle.cannon_positional_sound();
+        event.source.is_some()
+            && event.source == local_player
+            && event.spec.sound_number == sound_number
+            && event.spec.range_class == range_class
+    }
+
     /// Consume direct-fire positional one-shots emitted by constructors.
     /// Distance uses the byte-decoded positional attenuation, bearing pan,
     /// and playback-rate services rather than the flat non-trigger effect path.
@@ -317,7 +342,15 @@ impl MissionSession {
         &mut self,
         events: &[cg_core::sim::PositionalSoundEvent],
     ) {
+        let local_player = self
+            .mp_mission_view
+            .as_ref()
+            .and_then(|view| view.player)
+            .or(self.sim.player);
         for event in events {
+            if Self::is_ownship_cannon_report(event, local_player, &self.mission_config.vehicle) {
+                continue;
+            }
             let Some(name) = Self::numbered_sound_asset(event.spec.sound_number) else {
                 continue;
             };
@@ -774,27 +807,88 @@ impl MissionSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{FireFeedback, WarnlockCadence};
+    use super::{FireFeedback, MissionSession, WarnlockCadence};
+
+    #[test]
+    fn ownship_cannon_report_filter_preserves_remote_and_npc_reports() {
+        let local = cg_core::ObjectId { index: 0, generation: 1 };
+        let remote = cg_core::ObjectId { index: 1, generation: 1 };
+        let vehicle = cg_core::VehicleProfile::COMANCHE;
+        let event = cg_core::PositionalSoundEvent {
+            spec: cg_core::PositionalSoundSpec { sound_number: 12, range_class: 2 },
+            x: 0,
+            z: 0,
+            alt: 0,
+            source: Some(local),
+        };
+        assert!(MissionSession::is_ownship_cannon_report(&event, Some(local), &vehicle));
+        assert!(!MissionSession::is_ownship_cannon_report(
+            &cg_core::PositionalSoundEvent { source: Some(remote), ..event },
+            Some(local),
+            &vehicle,
+        ));
+        assert!(!MissionSession::is_ownship_cannon_report(
+            &cg_core::PositionalSoundEvent { source: None, ..event },
+            Some(local),
+            &vehicle,
+        ));
+        assert!(!MissionSession::is_ownship_cannon_report(
+            &cg_core::PositionalSoundEvent {
+                spec: cg_core::PositionalSoundSpec { sound_number: 6, range_class: 0 },
+                ..event
+            },
+            Some(local),
+            &vehicle,
+        ));
+
+        let gun_vehicle = cg_core::VehicleProfile {
+            cannon_sound: "GUN.WAV",
+            ..cg_core::VehicleProfile::COMANCHE
+        };
+        let gun_event = cg_core::PositionalSoundEvent {
+            spec: cg_core::PositionalSoundSpec { sound_number: 7, range_class: 2 },
+            ..event
+        };
+        assert!(MissionSession::is_ownship_cannon_report(&gun_event, Some(local), &gun_vehicle));
+    }
 
     #[test]
     fn cannon_feedback_reports_immediately_then_every_eighth_quantum() {
         let mut feedback = FireFeedback::default();
-        assert!(feedback.cannon_report_due(true, true));
+        let vehicle = cg_core::vehicle::VehicleProfile::COMANCHE;
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
         for _ in 0..7 {
-            assert!(!feedback.cannon_report_due(true, true));
+            assert!(!feedback.cannon_report_due(true, true, &vehicle, 0));
         }
-        assert!(feedback.cannon_report_due(true, true));
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
     }
 
     #[test]
     fn cannon_feedback_rearms_after_release_or_ineligibility() {
         let mut feedback = FireFeedback::default();
-        assert!(feedback.cannon_report_due(true, true));
-        assert!(!feedback.cannon_report_due(true, true));
-        assert!(!feedback.cannon_report_due(false, true));
-        assert!(feedback.cannon_report_due(true, true));
-        assert!(!feedback.cannon_report_due(true, false));
-        assert!(feedback.cannon_report_due(true, true));
+        let vehicle = cg_core::vehicle::VehicleProfile::COMANCHE;
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
+        assert!(!feedback.cannon_report_due(true, true, &vehicle, 0));
+        assert!(!feedback.cannon_report_due(false, true, &vehicle, 0));
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
+        assert!(!feedback.cannon_report_due(true, false, &vehicle, 0));
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
+    }
+
+    #[test]
+    fn cannon_feedback_uses_fast_multi_mount_vehicle_cadence() {
+        let mut feedback = FireFeedback::default();
+        let vehicle = cg_aircraft::gazelle::profile();
+        assert!(feedback.cannon_report_due(true, true, &vehicle, 0));
+        // The Gazelle's twin 4x cannons are phase-staggered by half a
+        // window, so one mount or the other reaches a cadence boundary on
+        // every subsequent quantum.
+        for quantum in 0..8 {
+            assert!(
+                feedback.cannon_report_due(true, true, &vehicle, 0),
+                "quantum {quantum} should carry a cannon report"
+            );
+        }
     }
 
     #[test]

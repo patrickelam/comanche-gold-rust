@@ -226,6 +226,7 @@ struct ScanVector {
     forward: i32,
     lateral: i32,
     dy: i32,
+    horizontal_range: u32,
 }
 
 /// Gather the exact range and projection facts for one scan candidate. The
@@ -247,22 +248,26 @@ fn scan_vector(
     // externally visible at exact range boundaries.
     let zback = position_delta32(pz, cz);
     let dy = position_delta32(cy, py);
-    scan_horizontal_range_in_radius(dx, zback, radius)?;
+    let horizontal_range = scan_horizontal_range_in_radius(dx, zback, radius)?;
     let (forward, lateral) = scan_projection(dx, zback, yaw);
     Some(ScanVector {
         forward,
         lateral,
         dy,
+        horizontal_range,
     })
 }
 
-/// Aperture acceptance after range gating. Forward zero passes the oracle's
-/// strict behind-plane rejection; lateral equality also passes. Vertical
+/// Oracle-stock aperture rejection after range gating. Forward zero passes
+/// the strict behind-plane rejection; lateral equality also passes. Vertical
 /// tolerance, when present, is the unsigned `pseudoabs32(dy) >> 2 <= forward`
 /// test. Horizontal comparisons are signed dword comparisons.
-fn scan_aperture_passes(vector: ScanVector, aperture: ScanAperture) -> bool {
+fn stock_scan_aperture_rejection(
+    vector: ScanVector,
+    aperture: ScanAperture,
+) -> Option<ScanRejectReason> {
     if vector.forward < 0 {
-        return false;
+        return Some(ScanRejectReason::BehindObserver);
     }
     let (width, vertical) = match aperture {
         ScanAperture::Circular => (vector.lateral.wrapping_mul(2), true),
@@ -270,12 +275,95 @@ fn scan_aperture_passes(vector: ScanVector, aperture: ScanAperture) -> bool {
         ScanAperture::Memory => (vector.lateral, false),
     };
     if width > vector.forward || width.wrapping_neg() > vector.forward {
-        return false;
+        return Some(ScanRejectReason::HorizontalAperture);
     }
     if vertical && (pseudoabs32(vector.dy) >> 2) > vector.forward as u32 {
-        return false;
+        return Some(ScanRejectReason::VerticalTolerance);
     }
-    true
+    None
+}
+
+/// Fixed-point tangent slope for a custom rear blind half-angle, using the
+/// oracle's interpolated trig pair. Angles are clamped to the meaningful
+/// 0..90-degree domain; 90 degrees has an unbounded slope and therefore
+/// rejects the whole rear half-plane.
+fn rear_blind_half_angle_slope(angle: i32) -> i64 {
+    let max_angle = cg_mission::oracle_angle_degrees_signed(90);
+    let angle = angle.clamp(0, max_angle) as u32;
+    let (cos, sin) = cg_mission::trig_pair(angle);
+    let cos = i64::from(cos);
+    let sin = i64::from(sin);
+    if cos <= 0 {
+        i64::MAX
+    } else {
+        (sin << 16) / cos
+    }
+}
+
+/// Wide per-aircraft acquisition envelope. Horizontal eligibility is the
+/// complement of a rear blind cone: the forward half-plane is always
+/// eligible, while behind-plane bearings must be outside the cone whose
+/// half-angle is measured from directly aft. Vertical tolerance deliberately
+/// keeps the oracle's quarter-distance magnitude but measures it against
+/// horizontal range rather than forward projection; otherwise a target
+/// abeam a side-scanning aircraft would fail merely because its forward
+/// projection is small.
+fn wide_scan_aperture_rejection(
+    vector: ScanVector,
+    aperture: ScanAperture,
+    rear_blind_half_angle: i32,
+) -> Option<ScanRejectReason> {
+    if vector.forward < 0 {
+        let rear = -i64::from(vector.forward);
+        let lateral = i64::from(vector.lateral).abs();
+        let slope = rear_blind_half_angle_slope(rear_blind_half_angle);
+        if ((lateral as i128) << 16) < (rear as i128) * (slope as i128) {
+            return Some(ScanRejectReason::BehindObserver);
+        }
+    }
+    let vertical = !matches!(aperture, ScanAperture::Memory);
+    if vertical && (pseudoabs32(vector.dy) >> 2) > vector.horizontal_range {
+        return Some(ScanRejectReason::VerticalTolerance);
+    }
+    None
+}
+
+/// Resolve stock versus per-aircraft scan geometry. The circular scan is a
+/// pilot-directed narrow heading scan rather than a sensor acquisition
+/// envelope, so the wide override applies only to the priority/nearest and
+/// target-memory scan kernels.
+fn scan_aperture_rejection(
+    vector: ScanVector,
+    aperture: ScanAperture,
+    rear_blind_half_angle: Option<i32>,
+) -> Option<ScanRejectReason> {
+    match (rear_blind_half_angle, aperture) {
+        (Some(angle), ScanAperture::Nearest | ScanAperture::Memory) => {
+            wide_scan_aperture_rejection(vector, aperture, angle)
+        }
+        _ => stock_scan_aperture_rejection(vector, aperture),
+    }
+}
+
+fn scan_aperture_passes_for_vehicle(
+    vector: ScanVector,
+    aperture: ScanAperture,
+    vehicle: &crate::vehicle::VehicleProfile,
+) -> bool {
+    scan_aperture_rejection(vector, aperture, vehicle.target_scan_rear_blind_half_angle)
+        .is_none()
+}
+
+/// True when the active acquisition envelope ranks candidates by horizontal
+/// range rather than forward projection. Stock scans keep the oracle's
+/// forward keys bit-exactly; wide rear-quarter candidates can have a zero or
+/// negative forward projection, which is not a usable nearness key.
+fn wide_scan_envelope_active(
+    aperture: ScanAperture,
+    vehicle: &crate::vehicle::VehicleProfile,
+) -> bool {
+    vehicle.target_scan_rear_blind_half_angle.is_some()
+        && !matches!(aperture, ScanAperture::Circular)
 }
 
 /// Byte-decoded dynamic PLYR/caseD detection-signature formula at
@@ -448,10 +536,11 @@ impl Sim {
         obj: &crate::object::Object,
         radius: u32,
         aperture: ScanAperture,
+        vehicle: &crate::vehicle::VehicleProfile,
     ) -> Option<ScanVector> {
         let (_, px, py, pz, yaw) = observer;
         let vector = scan_vector(px, py, pz, yaw, obj.x, obj.alt, obj.z, radius)?;
-        scan_aperture_passes(vector, aperture).then_some(vector)
+        scan_aperture_passes_for_vehicle(vector, aperture, vehicle).then_some(vector)
     }
 
     /// Terrain-only line of sight (collision-spec §5, visibility-targeting-spec
@@ -744,19 +833,18 @@ impl Sim {
                 Some(horizontal_range),
             );
         }
-        if forward < 0 {
-            return reject(ScanRejectReason::BehindObserver, Some(horizontal_range));
-        }
-        let (width, vertical) = match aperture {
-            ScanAperture::Circular => (lateral.wrapping_mul(2), true),
-            ScanAperture::Nearest => (lateral, true),
-            ScanAperture::Memory => (lateral, false),
+        let vector = ScanVector {
+            forward,
+            lateral,
+            dy,
+            horizontal_range,
         };
-        if width > forward || width.wrapping_neg() > forward {
-            return reject(ScanRejectReason::HorizontalAperture, Some(horizontal_range));
-        }
-        if vertical && (pseudoabs32(dy) >> 2) > forward as u32 {
-            return reject(ScanRejectReason::VerticalTolerance, Some(horizontal_range));
+        if let Some(reason) = scan_aperture_rejection(
+            vector,
+            aperture,
+            self.player_vehicle.target_scan_rear_blind_half_angle,
+        ) {
+            return reject(reason, Some(horizontal_range));
         }
         if horizontal_range >= LOS_RANGE_CUTOFF {
             return reject(
@@ -792,7 +880,7 @@ impl Sim {
         let (observer_id, _, _, _, _) = observer;
         let observer_flags = self.objects.get(observer_id).map(|o| o.flags).unwrap_or(0);
         let radius = self.observer_scan_radius(observer_id.index, observer_flags, index, obj);
-        let vector = Self::scan_test_vector(observer, obj, radius, aperture)?;
+        let vector = Self::scan_test_vector(observer, obj, radius, aperture, &self.player_vehicle)?;
         if !self.object_line_of_sight_clear_with_radius(observer_id.index, index, radius) {
             return None;
         }
@@ -936,12 +1024,15 @@ impl Sim {
 
     /// Nearest-in-FOV scan kernel (oracle `target_scan_nearest_in_fov`):
     /// iterate slots upward and keep the passing candidate with the
-    /// smallest projected forward distance. Skips the observer, its current
-    /// target, and its previous target.
+    /// smallest projected forward distance. A wide per-aircraft envelope
+    /// instead keys nearness by horizontal range because rear-quarter
+    /// candidates can have negative forward distance. Skips the observer,
+    /// its current target, and its previous target.
     fn scan_nearest_in_fov(&self, mask: u32) -> Option<ObjectId> {
         let observer = self.observer_frame()?;
         let (player_id, px, py, pz, yaw) = observer;
         let observer_flags = self.objects.get(player_id).map(|o| o.flags).unwrap_or(0);
+        let wide_envelope = wide_scan_envelope_active(ScanAperture::Nearest, &self.player_vehicle);
         let mut best_key = u32::MAX;
         let mut best = None;
         for index in 0..OBJECT_TABLE_SLOTS {
@@ -971,8 +1062,9 @@ impl Sim {
             };
             // Byte-decoded pruning order: before the projection, reject when
             // unsigned horizontal range is strictly above the current best
-            // forward key. In normal geometry this is sufficient ordering
-            // because forward projection is bounded by horizontal range.
+            // key. In stock geometry the key is forward projection, bounded
+            // by horizontal range; in the wide envelope it is horizontal
+            // range itself.
             if horizontal_range > best_key {
                 continue;
             }
@@ -982,8 +1074,9 @@ impl Sim {
                 forward,
                 lateral,
                 dy,
+                horizontal_range,
             };
-            if !scan_aperture_passes(vector, ScanAperture::Nearest) {
+            if !scan_aperture_passes_for_vehicle(vector, ScanAperture::Nearest, &self.player_vehicle) {
                 continue;
             }
             if !self.object_line_of_sight_clear_with_radius(player_id.index, index, radius) {
@@ -991,7 +1084,14 @@ impl Sim {
             }
             // There is no explicit post-LOS nearest comparison in the oracle
             // kernel; a candidate surviving the range prune overwrites best.
-            best_key = forward as u32;
+            // Stock uses the byte-exact forward key. A wide envelope instead
+            // uses horizontal range because rear-quarter candidates can have
+            // a zero or negative forward projection.
+            best_key = if wide_envelope {
+                horizontal_range
+            } else {
+                forward as u32
+            };
             best = Some(ObjectId {
                 index,
                 generation: obj.generation,
@@ -1251,6 +1351,7 @@ impl Sim {
         }
         let mut ranked: [(u32, Option<ObjectId>, (i64, i64, i64)); TARGET_MEMORY_SLOTS] =
             [(u32::MAX, None, (0, 0, 0)); TARGET_MEMORY_SLOTS];
+        let wide_envelope = wide_scan_envelope_active(ScanAperture::Memory, &self.player_vehicle);
         // The oracle performs the SEES/ENCO writes at the insertion point,
         // before later better candidates can shift this entry out of the
         // six-slot table. Retain insertion-time targets separately from the
@@ -1272,11 +1373,18 @@ impl Sim {
             else {
                 continue;
             };
-            let forward = vector.forward as u32;
-            let weight = if obj.is_high_priority_target() {
-                forward
+            // Stock memory ordering is the byte-exact forward projection.
+            // In a wide envelope a rear-quarter target can have negative
+            // forward distance, so horizontal range is the meaningful key.
+            let distance = if wide_envelope {
+                vector.horizontal_range
             } else {
-                forward.wrapping_add(MEMORY_SCAN_PRIORITY_PENALTY as u32)
+                vector.forward as u32
+            };
+            let weight = if obj.is_high_priority_target() {
+                distance
+            } else {
+                distance.wrapping_add(MEMORY_SCAN_PRIORITY_PENALTY as u32)
             };
             let mut insert = None;
             for slot in 0..TARGET_MEMORY_SLOTS {

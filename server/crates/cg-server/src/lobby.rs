@@ -86,6 +86,19 @@ fn validate_lobby_mode(mode: &str) -> Result<(), String> {
     }
 }
 
+/// Resolve one lane's gameplay airframe. Absent, forbidden, or unknown
+/// selections use the roster Comanche rather than the oracle baseline so
+/// server-authoritative lanes carry the same gameplay aircraft tuning as
+/// interactive clients.
+fn lane_vehicle_profile(allow_aircraft: bool, aircraft: Option<&str>) -> cg_core::VehicleProfile {
+    if !allow_aircraft {
+        return cg_aircraft::comanche_profile();
+    }
+    aircraft
+        .and_then(cg_aircraft::resolve_profile)
+        .unwrap_or_else(cg_aircraft::comanche_profile)
+}
+
 /// Validate that a requested lobby mode agrees with the selected mission's
 /// header type. The mission byte remains the gameplay authority, as in the
 /// oracle; the lobby mode is therefore a constrained selector rather than
@@ -1710,9 +1723,12 @@ impl Lobby {
             .collect();
         // Per-lane airframes resolved against the embedded shared roster.
         // The permission flag gates whether selections apply at all; an
-        // unresolvable id falls back to the Comanche (selection-time
-        // validation already rejects unknown ids, so this is defense in
-        // depth for a roster that changed under a locked selection).
+        // unresolvable or absent id falls back to the roster Comanche
+        // rather than the oracle baseline, so gameplay-only aircraft tuning
+        // (including the every-tick cannon solution) applies on unselected
+        // lanes too. Selection-time validation already rejects unknown ids;
+        // this is defense in depth for a roster that changed under a locked
+        // selection.
         let allow_aircraft = self.allow_aircraft_selection();
         let lane_vehicles: Vec<cg_core::VehicleProfile> = self
             .players
@@ -1720,16 +1736,7 @@ impl Lobby {
             .unwrap()
             .iter()
             .flatten()
-            .map(|player| {
-                if !allow_aircraft {
-                    return cg_core::VehicleProfile::COMANCHE;
-                }
-                player
-                    .aircraft
-                    .as_deref()
-                    .and_then(cg_aircraft::resolve_profile)
-                    .unwrap_or(cg_core::VehicleProfile::COMANCHE)
-            })
+            .map(|player| lane_vehicle_profile(allow_aircraft, player.aircraft.as_deref()))
             .collect();
         let modifiers: Modifiers = serde_json::from_value(self.modifiers_value())
             .unwrap_or_else(|_| self.modifiers());
@@ -2207,8 +2214,12 @@ impl Lobby {
     }
 
     /// Record one player's preflight loadout selection while waiting.
-    /// Selection changes clear every ready flag: they are locked into the
-    /// next START roster, so no player may launch under stale roster state.
+    /// A selection is locked into the next START roster, so the selecting
+    /// player's own ready flag clears - they are mid-configuration and must
+    /// reconfirm. Other players' ready flags are untouched: one pilot's
+    /// ordnance choice does not change what anyone else agreed to launch
+    /// with, and cross-player clearing deadlocks lobbies whose members
+    /// finish their loadouts at different times.
     pub fn set_loadout(
         &self,
         slot: u8,
@@ -2239,9 +2250,7 @@ impl Lobby {
                 ));
             }
             seated.loadout = Some(loadout);
-            for player in players.iter_mut().flatten() {
-                player.ready = false;
-            }
+            seated.ready = false;
         }
         crate::logging::log(&format!(
             "lobby {:?} (#{}): slot {slot} selected loadout r{} s{} h{} efams={}",
@@ -2260,8 +2269,9 @@ impl Lobby {
     /// Record one player's aircraft selection while waiting. Mirrors
     /// `set_loadout`: the lobby must permit aircraft selection, every
     /// seated player must understand the roster extension, the id must
-    /// resolve against the embedded shared roster, and the change clears
-    /// every ready flag because it is locked into the next START roster.
+    /// resolve against the embedded shared roster, and only the selecting
+    /// player's ready flag clears - their airframe is locked into the next
+    /// START roster, but their choice changes nothing anyone else agreed to.
     pub fn set_aircraft(&self, slot: u8, aircraft: &str) -> Result<(), String> {
         if self.is_running() {
             return Err("aircraft is fixed once the mission starts".into());
@@ -2302,9 +2312,7 @@ impl Lobby {
             } else {
                 seated.aircraft = Some(normalized.clone());
             }
-            for player in players.iter_mut().flatten() {
-                player.ready = false;
-            }
+            seated.ready = false;
         }
         crate::logging::log(&format!(
             "lobby {:?} (#{}): slot {slot} selected aircraft {normalized:?}",
@@ -2650,6 +2658,22 @@ mod tests {
                 sync_mode: "modern".into(),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn lane_vehicle_resolution_uses_gameplay_roster_profiles() {
+        for profile in [
+            lane_vehicle_profile(false, Some("hind")),
+            lane_vehicle_profile(true, None),
+            lane_vehicle_profile(true, Some("not-an-aircraft")),
+        ] {
+            assert_eq!(profile, cg_aircraft::comanche_profile());
+            assert_eq!(profile.cannon_fire_control_refresh_period, 1);
+        }
+
+        let hind = lane_vehicle_profile(true, Some("hind"));
+        assert_eq!(hind, cg_aircraft::resolve_profile("hind").unwrap());
+        assert_eq!(hind.cannon_fire_control_refresh_period, 1);
     }
 
     #[test]

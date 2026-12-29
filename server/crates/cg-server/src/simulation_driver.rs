@@ -350,6 +350,12 @@ impl SimulationDriver {
             "hardcore_wipe" => {
                 if (0..sim.player_slots.len()).any(|lane| lane_dead(sim, lane)) {
                     sim.mission_state = 3;
+                    // Hardcore death is terminal for the whole epoch, not
+                    // merely a loss banner that surviving lanes can ignore
+                    // while continuing to fly. Replicate the shared loss
+                    // state together with the end-of-mission latch so every
+                    // peer advances to the debrief.
+                    sim.force_mission_end();
                 }
                 self.dead_since.clear();
             }
@@ -442,6 +448,76 @@ mod tests {
 
     fn edge() -> [u8; 8] {
         [0x7f, 2, 3, 0xff, 1, 0x20, 0x85, 0xf1]
+    }
+
+    fn player_object() -> cg_core::Object {
+        cg_core::Object {
+            generation: 0,
+            alive: true,
+            behavior: cg_core::object::Behavior::Helicopter,
+            unit: None,
+            x: 0,
+            z: 0,
+            alt: 0,
+            flags: cg_core::object_flags::VALID,
+            damage: 0,
+            hull: 500,
+            age: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            rotor: 0,
+            blast_radius: 0,
+            dynamics: cg_core::helicopter_dynamics::HelicopterDynamics::default(),
+        }
+    }
+
+    fn two_lane_driver(death_policy: &str) -> (SimulationDriver, [cg_core::ObjectId; 2]) {
+        let mut sim = Sim::new();
+        let slot0 = sim.objects.spawn_player(player_object());
+        let slot1 = sim.objects.spawn_player(player_object());
+        sim.init_player_slots(&[slot0, slot1], 0);
+        (
+            SimulationDriver {
+                sim,
+                tick: 0,
+                epoch: 1,
+                player_count: 2,
+                lanes: vec![InputPolicy::default(), InputPolicy::default()],
+                journal: VecDeque::new(),
+                journal_capacity: SERVER_JOURNAL_RETENTION_TICKS,
+                death_policy: death_policy.to_string(),
+                dead_since: HashMap::new(),
+            },
+            [slot0, slot1],
+        )
+    }
+
+    #[test]
+    fn hardcore_first_death_latches_shared_loss_and_mission_end() {
+        let (mut driver, [_, slot1]) = two_lane_driver("hardcore_wipe");
+        driver.sim.objects.get_mut(slot1).unwrap().hull = 0;
+        driver.apply_death_policy(&[NEUTRAL_RECORD, NEUTRAL_RECORD]);
+
+        assert_eq!(driver.sim.mission_state, 3);
+        assert!(
+            driver.sim.mission_ended(),
+            "hardcore loss must end the epoch for surviving lanes rather than leaving them airborne"
+        );
+    }
+
+    #[test]
+    fn spectate_wipe_shared_loss_does_not_use_hardcore_end_latch() {
+        let (mut driver, [slot0, slot1]) = two_lane_driver("spectate_until_wipe");
+        driver.sim.objects.get_mut(slot0).unwrap().hull = 0;
+        driver.sim.objects.get_mut(slot1).unwrap().hull = 0;
+        driver.apply_death_policy(&[NEUTRAL_RECORD, NEUTRAL_RECORD]);
+
+        assert_eq!(driver.sim.mission_state, 3);
+        assert!(!driver.sim.mission_ended());
     }
 
     #[test]

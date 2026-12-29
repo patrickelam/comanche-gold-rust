@@ -707,6 +707,8 @@ fn default_e_end_binding_is_suppressed_by_alt_e_rotor_chord() {
         events: vec![Key::KeyE],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(objective_end_key_pressed(&plain_e, &keybinds));
 
@@ -715,7 +717,217 @@ fn default_e_end_binding_is_suppressed_by_alt_e_rotor_chord() {
         events: vec![Key::KeyE],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(!objective_end_key_pressed(&alt_e, &keybinds));
     assert!(input::action_edge(&alt_e, &keybinds, "rotor_engine"));
+}
+
+fn playback_test_recording(frame_count: usize) -> cg_core::OracleRec {
+    cg_core::OracleRec::new(
+        *b"c1m1",
+        (0..frame_count)
+            .map(|_| cg_core::RecFrame {
+                control: cg_core::OracleControlFrame::new([0, 0, 0, 0x80, 0, 0, 2, 0]),
+                camera: crate::camera::MODE_FORWARD_COCKPIT,
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn interactive_recording_writes_generations_on_twelve_tick_boundaries() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    let idle = empty_input();
+    assert_eq!(
+        session.recording_snapshot().map(|recording| recording.frames.len()),
+        Some(1),
+        "mission construction preloads generation zero"
+    );
+
+    for _ in 0..11 {
+        assert!(session.advance(&idle));
+    }
+    assert_eq!(session.sim.tick, 11);
+    assert_eq!(
+        session.recording_snapshot().map(|recording| recording.frames.len()),
+        Some(1),
+        "no generation is complete before tick twelve"
+    );
+
+    session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+    assert!(session.advance(&idle));
+    assert_eq!(session.sim.tick, 12);
+    let recording = session.recording_snapshot().expect("single-player recording");
+    assert_eq!(recording.mission_token, *b"c1m1");
+    assert_eq!(recording.frames.len(), 2);
+    assert_eq!(
+        recording.frames[1].camera,
+        crate::camera::MODE_FULL_SCREEN,
+        "the generation stores the camera byte live at its boundary"
+    );
+}
+
+#[test]
+fn state6_playback_keeps_camera_input_live_and_suppresses_weapon_input() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    session.keybinds = Keybinds::defaults();
+    session
+        .begin_revp_playback(playback_test_recording(3))
+        .expect("synthetic recording enters state 6");
+    assert!(session.playback_active());
+
+    assert!(session.advance(&key_edge_input(Key::F2)));
+    assert_eq!(session.camera_system.mode(), crate::camera::MODE_FULL_SCREEN);
+    assert_eq!(
+        session.recording_snapshot().unwrap().frames[0].camera,
+        crate::camera::MODE_FULL_SCREEN,
+        "state-6 consumption writes the viewer's live camera byte back"
+    );
+
+    let selected_before = session.sim.selected_weapon;
+    assert!(session.advance(&key_edge_input(Key::KeyX)));
+    assert_eq!(
+        session.sim.selected_weapon, selected_before,
+        "live weapon selection is not applied while the recording owns the lane"
+    );
+    assert!(session.playback_active());
+}
+
+#[test]
+fn playback_generation_replaces_the_constructor_seed_at_the_oracle_ring_tick() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    session.keybinds = Keybinds::defaults();
+    let mut recording = playback_test_recording(2);
+    recording.frames[0].control.bytes[0] = 7;
+    recording.frames[0].control.bytes[3] = 0x90;
+    session
+        .begin_revp_playback(recording)
+        .expect("synthetic recording enters state 6");
+    assert!(session.playback_entered);
+
+    let idle = empty_input();
+    for _ in 0..23 {
+        assert!(session.advance(&idle));
+    }
+    assert_eq!(
+        session.sim.oracle_control_record.unwrap().bytes[..4],
+        [0, 0, 0, 0],
+        "generation zero remains behind the input-ring delay through tick 23"
+    );
+
+    assert!(session.advance(&idle));
+    assert_eq!(
+        session.sim.oracle_control_record.unwrap().bytes[..4],
+        [7, 0, 0, 0x90],
+        "the first recorded generation merges into the persistent control latch at tick 24"
+    );
+}
+
+#[test]
+fn takeover_key_truncates_playback_restores_control_state_and_resumes_recording() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    session.keybinds = Keybinds::defaults();
+    let mut recording = playback_test_recording(4);
+    recording.frames[0].control.bytes[7] = cg_core::WeaponSlot::Rockets.index() as u8;
+    session
+        .begin_revp_playback(recording)
+        .expect("synthetic recording enters state 6");
+
+    assert!(session.advance(&key_edge_input(Key::F2)));
+    assert_eq!(
+        session.replay_pump.as_ref().unwrap().demo().read_frame(),
+        1,
+        "the startup preload consumes generation zero"
+    );
+    let takeover_input = InputState {
+        pressed: vec![Key::AltLeft],
+        events: vec![Key::KeyT],
+        quit: false,
+        gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
+    };
+    assert!(session.advance(&takeover_input));
+
+    assert!(!session.playback_active(), "TAKE converts the demo back to recording");
+    assert_eq!(session.collective, 512);
+    assert_eq!(session.sim.selected_weapon, cg_core::WeaponSlot::Rockets);
+    assert_eq!(session.camera_system.mode(), crate::camera::MODE_FULL_SCREEN);
+    assert_eq!(
+        session.recording_snapshot().unwrap().frames.len(),
+        1,
+        "frames after the current read offset are truncated"
+    );
+
+    let idle = empty_input();
+    while session.sim.tick < 12 {
+        assert!(session.advance(&idle));
+    }
+    assert_eq!(
+        session.recording_snapshot().unwrap().frames.len(),
+        2,
+        "live input appends generation one at the next twelve-tick boundary"
+    );
+    assert_eq!(
+        session.recording_snapshot().unwrap().frames[1].control.bytes[7] & 7,
+        cg_core::WeaponSlot::Rockets.index() as u8,
+        "the first post-TAKE generation records the restored weapon class"
+    );
+    while session.sim.tick < 24 {
+        assert!(session.advance(&idle));
+    }
+    assert_eq!(
+        session.recording_snapshot().unwrap().frames.len(),
+        3,
+        "recording continues while the consumed generation-zero ring frame releases"
+    );
+    assert!(
+        session.sim.oracle_control_record.is_none(),
+        "the final replay latch clears once its ring frame has been applied"
+    );
+}
+
+#[test]
+fn end_of_playback_recording_requests_mission_exit() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    session
+        .begin_revp_playback(playback_test_recording(1))
+        .expect("one-frame recording enters state 6");
+    let idle = empty_input();
+    for _ in 0..24 {
+        // The final advance returns false because Exit is the mission-end
+        // command; the session still completes that tick before unwinding.
+        session.advance(&idle);
+    }
+    assert_eq!(session.end_flow.take_command(), MissionEndCommand::Exit);
+}
+
+#[test]
+fn debrief_digit_three_requests_mission_playback() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
+    session
+        .end_flow
+        .observe_terminal(MissionEndKind::End, session.sim.tick);
+    assert!(session.advance(&key_edge_input(Key::Digit3)));
+    assert_eq!(session.end_flow.take_command(), MissionEndCommand::Playback);
 }

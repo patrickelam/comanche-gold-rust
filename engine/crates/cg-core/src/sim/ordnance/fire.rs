@@ -25,6 +25,18 @@ fn cannon_mount_cadence_window(
     phase_now / cadence_period != phase_prev / cadence_period
 }
 
+/// Whether any mount in the vehicle's cannon battery reaches a cadence
+/// window at `object_phase_tick`. This pure calculation is exported for
+/// presentation-only thin-client trigger feedback; authoritative fire
+/// acceptance still consumes the concrete mount selection below.
+pub fn cannon_fire_cadence_window(
+    vehicle: &crate::vehicle::VehicleProfile,
+    active_mount: usize,
+    object_phase_tick: i64,
+) -> bool {
+    eligible_cannon_mount(vehicle, active_mount, object_phase_tick).is_some()
+}
+
 /// Pick the single mount eligible to fire this tick. Alternating batteries
 /// normally stagger their windows by phase; if independently tuned clocks
 /// coincide, mount order is the deterministic tiebreak. Side-exclusive
@@ -296,8 +308,22 @@ impl Sim {
                     dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
                 }, None, None, None, Some(cannon_mount_index as u8)));
                 // The byte-decoded player class-0 constructor has no
-                // spawn-time fire sample; do not copy the WING-only
-                // CANNON.WAV report onto this path.
+                // positional spawn-time report: the oracle ownship report is
+                // the flat frontend voice. Networked players still need one
+                // another's fire as a world report, so multiplayer epochs add
+                // a deterministic presentation event sourced to the firing
+                // lane. Single-player construction keeps this oracle output
+                // lane empty.
+                if self.player_slots.len() >= 2 {
+                    let (sound_number, range_class) = self.player_vehicle.cannon_positional_sound();
+                    self.positional_sound_events.push(PositionalSoundEvent {
+                        spec: PositionalSoundSpec { sound_number, range_class },
+                        x: spawn_x,
+                        z: spawn_z,
+                        alt: spawn_alt,
+                        source: player_id,
+                    });
+                }
             }
             }
         }
@@ -846,6 +872,12 @@ impl Sim {
         let player_key = pre_integration_player
             .as_ref()
             .map(|object| object_key(player_index, object.generation));
+        let case_d_upper_extent = pre_integration_player
+            .as_ref()
+            .map(|object| self.collision_profile_at(player_index, object).upper_extent)
+            .unwrap_or_else(|| {
+                crate::sim::CollisionProfile::fallback(crate::object::Behavior::Helicopter).upper_extent
+            });
         // caseD routes its whole live path - including weapon dispatch -
         // through the hp>0 arm; a dead airframe runs the `hp<=0` head
         // instead until the terrain-contact morph retemplates the verb.
@@ -1003,6 +1035,7 @@ impl Sim {
                             mission_ended,
                             control_record,
                             ground_contact_height,
+                            case_d_upper_extent,
                             case_d_push,
                             &player_vehicle,
                         );

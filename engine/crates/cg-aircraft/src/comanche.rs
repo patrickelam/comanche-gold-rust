@@ -13,7 +13,7 @@ pub const DISPLAY_NAME: &str = "RAH-66 Comanche";
 
 pub fn profile() -> VehicleProfile {
     VehicleProfile {
-        cannon_fire_control_refresh_period: 4,
+        cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }
 }

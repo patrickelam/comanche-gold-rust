@@ -40,6 +40,13 @@ use cg_core::Sim;
 use cg_render::Terrain;
 use std::rc::Rc;
 
+/// Oracle lane-1 character probe in object-position units. The character
+/// byte read truncates to the containing level-0 cell; unlike the direct
+/// packed-height readers it does not round by half a cell first.
+fn terrain_character_world(terrain: &Terrain, x: i32, z: i32) -> u8 {
+    terrain.character_at(x >> 19, z >> 19)
+}
+
 /// Construction-time options mirroring the deterministic inputs mission
 /// setup resolves on each host. These values are fixed before tick 0 and
 /// shared by the parity harness so every host's construction digests agree.
@@ -74,8 +81,10 @@ pub struct MissionBuildOptions {
     pub enhanced_cannon: bool,
     /// `modifiers.custom_flags["enhanced_hellfires"]` resolved value.
     pub enhanced_hellfires: bool,
-    /// Mission-header stores are the defaults in multiplayer; this stays
-    /// `None` exactly as mission launch passes it.
+    /// Player-adjusted preflight ordnance bytes. `None` lets construction
+    /// use the aircraft-authored package when present, falling back to the
+    /// mission-header stores; multiplayer passes `None` here because its
+    /// per-lane roster selections are applied after lane initialization.
     pub preflight_stores: Option<cg_mission::LoadoutStores>,
     /// `--collisions-off` analogue; authoritative lobbies always run with
     /// collisions enabled, but the option keeps parity with the client
@@ -164,6 +173,35 @@ fn airframe_cannon_rounds(
         .unwrap_or(tuned)
 }
 
+/// Whether this construction may replace the mission's three ordnance lanes
+/// with an aircraft-authored starting package. Manual preflight bytes always
+/// win, and the fixed-loadout header byte keeps training missions on their
+/// authored stores even though their control state is uninitialized.
+fn aircraft_starting_ordnance(
+    fixed_loadout_suppression: i32,
+    preflight_stores: Option<cg_mission::LoadoutStores>,
+    vehicle: cg_core::VehicleProfile,
+) -> Option<cg_core::OrdnanceLoadout> {
+    if preflight_stores.is_none() && fixed_loadout_suppression as u8 == 0 {
+        vehicle.default_ordnance_loadout
+    } else {
+        None
+    }
+}
+
+/// Starting rocket/Stinger/Hellfire counts for one lane: the airframe's
+/// authored package when present, otherwise the mission-header source counts.
+fn lane_starting_ordnance(
+    header: &cg_mission::MissionHeader,
+    vehicle: cg_core::VehicleProfile,
+) -> cg_core::OrdnanceLoadout {
+    vehicle.default_ordnance_loadout.unwrap_or(cg_core::OrdnanceLoadout {
+        rockets: i64::from(header.rockets),
+        stingers: i64::from(header.stingers),
+        hellfires: i64::from(header.hellfire),
+    })
+}
+
 /// Build the deterministic mission `Sim` and its spawn metadata from an
 /// asset source plus explicit options. This is the single construction
 /// implementation shared by the interactive client and the dedicated
@@ -198,12 +236,31 @@ pub fn build_mission(
 
     if let Some(mission) = mission.as_ref() {
         sim.wind_segments = mission.wind_segments.clone();
-        // Mission-header stores are the defaults. A menu-launched mission
-        // carries the preflight screen's byte lanes forward and overwrites
-        // rockets/Stingers/Hellfires plus Show EFAMS here, before POS/object
-        // initialization (oracle mission-load copy at 00436930).
-        let (rockets, stingers, hellfires, show_efams) =
+        // Mission-header stores are the oracle defaults. A menu-launched
+        // mission carries the preflight screen's byte lanes forward and
+        // overwrites rockets/Stingers/Hellfires plus Show EFAMS here, before
+        // POS/object initialization (oracle mission-load copy at 00436930).
+        let (mission_rockets, mission_stingers, mission_hellfires, show_efams) =
             world::effective_mission_stores(&mission.header, options.preflight_stores);
+        // Aircraft-authored ordnance packages are starting-loadout content:
+        // they replace only the three finite ordnance lanes when no player
+        // preflight selection exists and the mission has not locked its
+        // authored loadout. Cannon, artillery, Sidewinders, wingmen, and the
+        // EFAMS boundary keep their mission semantics. The workspace lane
+        // uses the local airframe here; multiplayer lanes are normalized to
+        // their own airframes after lane initialization below.
+        let aircraft_ordnance = aircraft_starting_ordnance(
+            mission.header.fixed_loadout_suppression,
+            options.preflight_stores,
+            options.vehicle,
+        );
+        let (rockets, stingers, hellfires): (i64, i64, i64) = aircraft_ordnance
+            .map(|default| (default.rockets, default.stingers, default.hellfires))
+            .unwrap_or((
+                i64::from(mission_rockets),
+                i64::from(mission_stingers),
+                i64::from(mission_hellfires),
+            ));
         // Show EFAMS - EFAMS Hellfires bypass the stores-rail gate and use
         // the external part-18 attachments. The player airframe must be
         // capable of carrying the external rails; the mission baseline for
@@ -343,10 +400,14 @@ pub fn build_mission(
     );
 
     // Multiplayer lanes begin as copies of the workspace loadout. Mixed
-    // aircraft selection makes that insufficient for cannon: every lane
-    // re-resolves its own airframe's default (or the mission baseline for
-    // airframes without one) through the same deterministic scaling chain.
+    // aircraft selection makes that insufficient: every lane re-resolves its
+    // own airframe's cannon default (or the mission baseline for airframes
+    // without one), and unlocked non-preflight construction normalizes the
+    // rocket/Stinger/Hellfire lanes the same way. This also undoes leakage
+    // from the local airframe's workspace default into other roster lanes.
     if let Some(mission) = mission.as_ref() {
+        let use_aircraft_starting_ordnance = options.preflight_stores.is_none()
+            && mission.header.fixed_loadout_suppression as u8 == 0;
         for slot in 0..sim.player_slots.len() {
             let vehicle = sim.player_slots[slot].vehicle;
             let base_rounds = vehicle
@@ -359,6 +420,14 @@ pub fn build_mission(
                 vehicle,
             );
             sim.set_player_slot_cannon_rounds(slot, rounds);
+            if use_aircraft_starting_ordnance {
+                sim.set_player_slot_ordnance_counts(
+                    slot,
+                    lane_starting_ordnance(&mission.header, vehicle),
+                    sim.mission_efams,
+                    options.ammo_multiplier,
+                );
+            }
         }
     }
 
@@ -374,9 +443,10 @@ pub fn build_mission(
         // reader, not the bilinear rendering sampler.
         terrain_height: Box::new(move |x: i32, z: i32| sampler_terrain.direct_height_world(x, z)),
         // Terrain character lane: bytes >= 0xf0 are water/unlandable special
-        // cells for land-vs-water explosions and wreck persistence.
+        // cells. Unlike the packed height probe, the oracle character-byte
+        // reads use the truncating cell coordinate with no half-cell rounding.
         terrain_character: Some(Box::new(move |x: i32, z: i32| {
-            character_terrain.character_at(x >> 19, z >> 19)
+            terrain_character_world(&character_terrain, x, z)
         })),
     });
     sim.terrain_avoidance_height = Some(Box::new(move |x: i32, z: i32| {
@@ -485,5 +555,65 @@ mod tests {
             2000,
             "the airframe cap is the final word"
         );
+    }
+
+    #[test]
+    fn aircraft_starting_ordnance_yields_to_manual_and_fixed_loadouts() {
+        let default = cg_core::OrdnanceLoadout {
+            rockets: 64,
+            stingers: 0,
+            hellfires: 8,
+        };
+        let vehicle = cg_core::VehicleProfile {
+            default_ordnance_loadout: Some(default),
+            ..cg_core::VehicleProfile::COMANCHE
+        };
+        assert_eq!(aircraft_starting_ordnance(0, None, vehicle), Some(default));
+        assert_eq!(
+            aircraft_starting_ordnance(
+                0,
+                Some(cg_mission::LoadoutStores {
+                    rockets: 4,
+                    stingers: 0,
+                    hellfires: 2,
+                    show_efams: false,
+                }),
+                vehicle,
+            ),
+            None,
+            "manual preflight bytes are the pilot's explicit selection"
+        );
+        assert_eq!(
+            aircraft_starting_ordnance(1, None, vehicle),
+            None,
+            "fixed-loadout missions keep their authored stores"
+        );
+        assert_eq!(
+            aircraft_starting_ordnance(0, None, cg_core::VehicleProfile::COMANCHE),
+            None,
+            "the oracle airframe has no host-authored ordnance override"
+        );
+    }
+
+    #[test]
+    fn terrain_character_probe_truncates_where_direct_height_rounds() {
+        let elevations = vec![1u8; 16];
+        let colors = vec![0u8; 16];
+        let mut characters = vec![0u8; 16];
+        characters[1] = 0xf0;
+        let terrain = Terrain::from_oracle_maps(4, &elevations, &colors, &characters, 20);
+        let before_centre = (1 << 19) - 1;
+
+        assert_eq!(
+            terrain.direct_height_world(before_centre, 0),
+            terrain.sample_cell(1, 0, 0).direct_height(),
+            "the packed-height reader rounds the half-cell boundary to the eastern cell"
+        );
+        assert_eq!(
+            terrain_character_world(&terrain, before_centre, 0),
+            0,
+            "the oracle character-byte lane still reads the truncating western cell"
+        );
+        assert_eq!(terrain_character_world(&terrain, 1 << 19, 0), 0xf0);
     }
 }

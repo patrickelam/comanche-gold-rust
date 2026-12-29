@@ -26,6 +26,8 @@ fn bench_render_adaptive_overscan_1280x800() {
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     for _ in 0..30 {
         session.advance(&input);
@@ -69,6 +71,8 @@ fn presentation_benchmark_session(
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     for _ in 0..ticks {
         session.advance(&input);
@@ -346,6 +350,8 @@ fn bench_render_c1m4_1280x800() {
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     for _ in 0..30 {
         session.advance(&input);
@@ -406,6 +412,8 @@ fn bench_render_c1m4_1900x1200() {
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     for _ in 0..30 {
         session.advance(&input);

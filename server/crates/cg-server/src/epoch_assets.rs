@@ -31,7 +31,7 @@ pub struct EpochAssetConfig {
     /// Per-lane airframe profiles resolved from roster aircraft selections
     /// against the embedded shared roster (parallel to `lane_slots`).
     /// Lanes without a selection — and every lane when the lobby forbids
-    /// aircraft selection — carry the oracle Comanche profile.
+    /// aircraft selection — carry the gameplay roster Comanche profile.
     pub lane_vehicles: Vec<cg_core::VehicleProfile>,
     /// Deterministic construction options resolved from lobby modifiers.
     pub options: MissionBuildOptions,

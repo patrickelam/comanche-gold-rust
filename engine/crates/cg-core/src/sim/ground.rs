@@ -1457,6 +1457,7 @@ impl Sim {
                                         x: projectile.x,
                                         z: projectile.z,
                                         alt: projectile.alt,
+                                        source: None,
                                     });
                                 }
                             }
@@ -1477,6 +1478,7 @@ impl Sim {
                                 x: projectile.x,
                                 z: projectile.z,
                                 alt: projectile.alt,
+                                source: None,
                             });
                         }
                         spawns.push((index, projectile, missile_guidance));

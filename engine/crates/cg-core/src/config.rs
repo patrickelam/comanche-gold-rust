@@ -417,6 +417,7 @@ pub const MISSION_END: &str = "mission_end";
 pub const DEBRIEF_RESTART: &str = "debrief_restart";
 pub const DEBRIEF_EXIT: &str = "debrief_exit";
 pub const DEBRIEF_PLAYBACK: &str = "debrief_playback";
+pub const REPLAY_TAKEOVER: &str = "replay_takeover";
 pub const MP_RESPAWN: &str = "mp_respawn";
 pub const TEAM_MATE_ORDERS: &str = "team_mate_orders";
 pub const CHAT_CHEAT: &str = "chat_cheat";
@@ -580,6 +581,8 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: DEBRIEF_RESTART, section: "menu", default: "1", oracle: "1" },
     KeybindSpec { action: DEBRIEF_EXIT, section: "menu", default: "2", oracle: "2" },
     KeybindSpec { action: DEBRIEF_PLAYBACK, section: "menu", default: "3", oracle: "3" },
+    // TAKE/Alt+T converts active playback into recording at the cut point.
+    KeybindSpec { action: REPLAY_TAKEOVER, section: "menu", default: "Alt+T", oracle: "Alt+T" },
     // Multiplayer-only respawn request under the `manual_respawn` death
     // policy - packed as control command 0x04 on the dead lane's record.
     KeybindSpec { action: MP_RESPAWN, section: "menu", default: "T", oracle: "T" },

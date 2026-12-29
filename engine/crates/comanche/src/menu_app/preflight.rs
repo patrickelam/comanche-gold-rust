@@ -211,6 +211,7 @@ impl GameApp {
         self.preflight_return = return_record;
         self.preflight_token = token.to_string();
         self.preflight_mp_loadout = false;
+        self.preflight_loadout_aircraft = None;
         self.screen = MenuScreen::Preflight;
         self.selected = 0;
         self.notice = None;
@@ -320,6 +321,8 @@ impl GameApp {
                 .aircraft_index
                 .min(self.helicopters.len().saturating_sub(1));
             if let Some(definition) = self.helicopters.get(index) {
+                let aircraft_id = definition.id.to_string();
+                let default_ordnance = definition.profile.default_ordnance_loadout;
                 if !self.helicopter_selection.eq_ignore_ascii_case(&definition.id) {
                     self.helicopter_selection = definition.id.clone();
                 }
@@ -389,25 +392,31 @@ impl GameApp {
                 // closes the EFAMS boundary exactly like the oracle toggle,
                 // and the hardpoint table sizes to the airframe's pylons.
                 if let Some(preflight) = self.preflight.as_mut() {
-                    preflight
-                        .loadout
-                        .set_efams_capable(definition.profile.efams_capable);
-                    preflight.loadout.set_hardpoint_geometry(
-                        usize::from(definition.profile.base_hardpoints),
-                        usize::from(definition.profile.efams_hardpoints),
+                    configure_preflight_loadout_airframe(
+                        &mut preflight.loadout,
+                        definition.profile,
                     );
-                    // Per-airframe store caps: the profile's i64 lanes clamp
-                    // into the preflight byte-lane width, with uncapped
-                    // classes pinned at the never-binding maximum.
-                    let cap_lane = |value: i64| value.clamp(0, i64::from(u16::MAX)) as u16;
-                    if let Some(caps) = definition.profile.store_caps {
-                        preflight.loadout.set_store_caps([
-                            cap_lane(caps.hellfires),
-                            cap_lane(caps.stingers),
-                            cap_lane(caps.rockets),
-                        ]);
-                    } else {
-                        preflight.loadout.set_store_caps([u16::MAX; 3]);
+                    // Aircraft changes install that airframe's starting
+                    // ordnance package after geometry and caps are in place.
+                    // Fixed-loadout missions keep their authored stores: the
+                    // loadout controls never initialize there, so overriding
+                    // them would defeat the mission gate. Aircraft without an
+                    // authored package restore the mission-header targets.
+                    if self.preflight_loadout_aircraft.as_deref() != Some(aircraft_id.as_str()) {
+                        if preflight.loadout.controls_initialized() {
+                            if let Some(default) = default_ordnance {
+                                let byte_lane = |value: i64| value.clamp(0, i64::from(u8::MAX)) as u8;
+                                preflight.loadout.set_default_targets(
+                                    byte_lane(default.hellfires),
+                                    byte_lane(default.stingers),
+                                    byte_lane(default.rockets),
+                                );
+                            } else {
+                                preflight.loadout.restore_mission_default_targets();
+                            }
+                            preflight.loadout.reset_to_defaults();
+                        }
+                        self.preflight_loadout_aircraft = Some(aircraft_id.clone());
                     }
                 }
             }

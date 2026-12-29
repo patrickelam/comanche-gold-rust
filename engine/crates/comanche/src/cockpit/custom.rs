@@ -123,18 +123,27 @@ pub(crate) fn build_panel_for_style(
     let plan = profile.plan();
     let forward_extra_rows = (height + 16) >> 5;
     let packed_height = height + forward_extra_rows;
-    let (mut normal, mut zones) = crate::cockpit_plan::render_plan(
+    let shift = crate::cockpit_plan::seat_art_shift_px(seat_lateral, width);
+    // The strip vacated by the seat shift can only be filled by artwork that
+    // originated beyond the design edge, so the canvas renders one shift-
+    // width margin on each side; the horizontal shift then pulls the wrap-
+    // around structure into the vacated strip instead of transparency.
+    let margin = shift.unsigned_abs() as usize;
+    let canvas_width = width + 2 * margin;
+    let (mut normal, mut zones) = crate::cockpit_plan::render_plan_margined(
         &profile.layout,
         &plan,
         width,
         height,
+        margin,
         palette,
         fonts,
         adaptation,
     );
-    let shift = crate::cockpit_plan::seat_art_shift_px(seat_lateral, width);
-    crate::cockpit_plan::shift_rows_horizontal(&mut normal, width, shift);
-    crate::cockpit_plan::shift_rows_horizontal(&mut zones, width, shift);
+    crate::cockpit_plan::shift_rows_horizontal(&mut normal, canvas_width, shift);
+    crate::cockpit_plan::shift_rows_horizontal(&mut zones, canvas_width, shift);
+    let normal = crate::cockpit_plan::crop_rows_horizontal(&normal, canvas_width, margin, width);
+    let zones = crate::cockpit_plan::crop_rows_horizontal(&zones, canvas_width, margin, width);
     Some(cockpit_light::build_panel(
         width,
         packed_height,
@@ -249,6 +258,19 @@ mod tests {
         assert_ne!(at(150, 100), 0, "sloping left canopy pillar is opaque");
         assert_eq!(at(320, 100), 0, "center windscreen remains open");
         assert_eq!(at(200, 100), 0, "left windscreen remains open");
+        for x in [210, 213, 214, 426, 427, 430] {
+            assert_ne!(at(x, 470), 0);
+            assert_eq!(zones[470 * 640 + x], 1, "flat console has no zone seams");
+        }
+        let display = profile.layout.left_display;
+        let mid_x = display.x + display.w / 2;
+        let mid_y = display.y + display.h / 2;
+        let zone = |x: i32, y: i32| zones[y as usize * 640 + x as usize];
+        assert_eq!(zone(display.x - 4, mid_y), 3);
+        assert_eq!(zone(display.x + display.w + 4, mid_y), 2);
+        assert_eq!(zone(mid_x, display.y - 4), 4);
+        assert_eq!(zone(mid_x, display.y + display.h + 4), 5);
+        assert_eq!(zone(mid_x, mid_y), 0, "live MFD does not carry a panel zone");
         assert!(zones
             .iter()
             .zip(normal.iter())

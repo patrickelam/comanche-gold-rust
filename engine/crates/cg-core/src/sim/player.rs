@@ -211,16 +211,41 @@ impl Sim {
         stores: cg_mission::LoadoutStores,
         ammo_multiplier: f64,
     ) -> bool {
+        self.set_player_slot_ordnance_counts(
+            slot,
+            crate::weapons::OrdnanceLoadout {
+                rockets: i64::from(stores.rockets),
+                stingers: i64::from(stores.stingers),
+                hellfires: i64::from(stores.hellfires),
+            },
+            stores.show_efams,
+            ammo_multiplier,
+        )
+    }
+
+    /// Apply full-width rocket/Stinger/Hellfire source counts to one lane
+    /// through the same deterministic pipeline as preflight stores: lobby
+    /// ammunition scaling, the oracle capacity/runtime byte split, player
+    /// finite-ammo tuning, airframe caps, respawn snapshot, and local-lane
+    /// installation. Mission construction uses this for aircraft-authored
+    /// defaults whose source counts are not limited to the preflight byte.
+    pub fn set_player_slot_ordnance_counts(
+        &mut self,
+        slot: usize,
+        stores: crate::weapons::OrdnanceLoadout,
+        show_efams: bool,
+        ammo_multiplier: f64,
+    ) -> bool {
         let player_tuning = self.tuning.player;
         let Some(lane) = self.player_slots.get_mut(slot) else {
             return false;
         };
         // Match mission construction exactly: the lobby multiplier rescales
-        // the preflight byte lanes before player tuning, the dword capacity
-        // lanes retain the full product, and the runtime expendable cells
-        // are byte truncations of those capacities.
-        let ammo_scale = |count: u8| -> i64 {
-            (f64::from(count) * ammo_multiplier).round().max(0.0) as i64
+        // the source lanes before player tuning, the dword capacity lanes
+        // retain the full product, and the runtime expendable cells are byte
+        // truncations of those capacities.
+        let ammo_scale = |count: i64| -> i64 {
+            (count as f64 * ammo_multiplier).round().max(0.0) as i64
         };
         let mut capacity = [
             ammo_scale(stores.rockets),
@@ -249,7 +274,7 @@ impl Sim {
         // and the profile's store caps clamp every expendable lane. The
         // lane's own vehicle governs - multiplayer pilots fly different
         // airframes, so the workspace profile must not leak across slots.
-        lane.efams = stores.show_efams && lane.vehicle.efams_capable;
+        lane.efams = show_efams && lane.vehicle.efams_capable;
         if let Some(caps) = lane.vehicle.store_caps {
             lane.weapons.apply_store_caps(&caps);
             lane.weapon_capacity.apply_store_caps(&caps);

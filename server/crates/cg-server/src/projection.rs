@@ -423,7 +423,7 @@ impl WorldProjection {
                 event_id: id,
                 server_tick,
                 kind: event_kind::POSITIONAL_SOUND,
-                object: ObjectRef::invalid(),
+                object: object_ref(sound.source),
                 x: i32_lane(sound.x),
                 z: i32_lane(sound.z),
                 alt: i32_lane(sound.alt),
@@ -952,6 +952,29 @@ mod tests {
         assert_eq!(report.object, ObjectRef::new(player.index, player.generation));
         assert_eq!(report.x, 0);
         assert_eq!(report.z, 0);
+    }
+
+    #[test]
+    fn drain_events_projects_player_cannon_sound_with_firing_object_source() {
+        let mut sim = Sim::new();
+        install_flat_flight(&mut sim);
+        let slot0 = spawn_test_player(&mut sim);
+        let slot1 = spawn_test_player(&mut sim);
+        sim.init_player_slots(&[slot0, slot1], 0);
+        sim.tick = 7;
+        let fire_record: [u8; 8] = [0, 0, 0, 0, 0x01, 0, 0x80, 0x80];
+        let neutral_record: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];
+        sim.step_multiplayer(&[fire_record, neutral_record]);
+
+        let mut projection = WorldProjection::default();
+        let server_tick = sim.tick as u64;
+        let events = projection.drain_events(&mut sim, server_tick);
+        let report = events
+            .iter()
+            .find(|event| event.kind == event_kind::POSITIONAL_SOUND && event.a == 12)
+            .expect("player cannon acceptance projects a CANNON.WAV positional report");
+        assert_eq!(report.b, 2);
+        assert_eq!(report.object, ObjectRef::new(slot0.index, slot0.generation));
     }
 
     #[test]

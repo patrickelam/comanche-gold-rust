@@ -110,6 +110,11 @@ fn render_full_impl(
     let viewport_y = if params.viewport_height == 0 { 0 } else { params.viewport_y };
     let viewport_width = if params.viewport_width == 0 { width } else { params.viewport_width };
     let viewport_height = if params.viewport_height == 0 { height } else { params.viewport_height };
+    let optical_viewport_height = if params.optical_viewport_height > 0 {
+        params.optical_viewport_height
+    } else {
+        viewport_height
+    };
     // A degenerate cockpit aperture has no oracle work to reproduce. The
     // guard is also a memory-safety invariant for the lane partition below:
     // signed lane counts are converted to usize, so a negative width would
@@ -249,6 +254,13 @@ fn render_full_impl(
             viewport_height,
             &projection,
         );
+        let optical_roll_raster = oracle_roll_raster(
+            width,
+            height,
+            viewport_width,
+            optical_viewport_height,
+            &projection,
+        );
         // Byte-decoded planar ray family at 0042c7e2..0042c7fa and its
         // shear-centering at 0042c8a0..0042c8c2. The oracle does not
         // normalize each pinhole direction: forward x/z carry the unscaled
@@ -270,7 +282,26 @@ fn render_full_impl(
         // depth buffer report roughly twice the actual forward depth.
         let (oracle_forward_x, oracle_forward_z, oracle_lateral_x, oracle_lateral_z) =
             oracle_roll_planar_basis(sin_yaw * 2, cos_yaw * 2, forward_step, lateral_quantum);
-        let center_multiplier = roll_raster.e6 - 1; // DAT_0042992e is zero here.
+        // The oracle centers rolled rays across the clipping aperture because
+        // its clipping aperture is also the optical aperture. Chin-window
+        // presentation deliberately separates those rectangles. Coverage and
+        // clipping therefore consume `roll_raster` (the extended aperture),
+        // while the ray-center coordinate comes from the same byte-decoded
+        // center chain evaluated at the unextended optical aperture. The
+        // vertical correction keeps the extended bottom seed exactly
+        // `optical_extra_rows` scanline quanta below the unextended bottom
+        // seed; after those extra upward fill steps, overlap rows consume the
+        // same ray slope independent of roll cosine and row-count parity.
+        let optical_center_half_delta_rows =
+            (viewport_height >> 1) - (optical_viewport_height >> 1);
+        let optical_extra_rows = viewport_height - optical_viewport_height;
+        let optical_center_delta_ray = optical_center_half_delta_rows * row_quantum;
+        let optical_bottom_rows = optical_extra_rows - optical_center_half_delta_rows;
+        let optical_vertical_seed_correction =
+            ((optical_center_delta_ray * projection.roll_cos31 as i64) >> 31)
+                - optical_bottom_rows * row_quantum;
+        let center_multiplier = optical_roll_raster.e6 - 1; // DAT_0042992e is zero here.
+        let ray_horizontal_center_q16 = optical_roll_raster.horizontal_center_q16;
         let oracle_base_x = oracle_forward_x - ((oracle_lateral_x * center_multiplier) >> 17);
         let oracle_base_z = oracle_forward_z - ((oracle_lateral_z * center_multiplier) >> 17);
         let (col_start, col_count) = if direct_roll {
@@ -338,15 +369,28 @@ fn render_full_impl(
         }
         let horizon_center_term_roll =
             ((camera.horizon as i64 - center_y) * row_quantum * projection.roll_cos31 as i64) >> 31;
+        // Positive shear normalizes the expanded column span at its bottom-row
+        // end, so bottom-only extension telescopes away in the upward fill
+        // walk. Negative shear instead normalizes at the opposite end: the
+        // same lane index would otherwise move in the original aperture by
+        // the shear accumulated over the added bottom rows. Reanchor both
+        // coupled accumulators; the ray-center coordinate stays optical.
+        let negative_shear_origin_correction = if roll_raster.b2 < 0 {
+            -optical_extra_rows * roll_raster.b2
+        } else {
+            0
+        };
         let compute_roll_seed = |column: i64| -> Option<RollLaneSeed> {
             let mut height_step = terrain_pitch_ca
                 + horizon_center_term_roll
+                + optical_vertical_seed_correction
                 - (viewport_height >> 1) * row_quantum
-                - ((roll_raster.a2 * (roll_raster.e6 - 1)) >> 17)
+                - ((roll_raster.a2 * center_multiplier) >> 17)
                 + column * roll_raster.a2;
             let bottom_row = viewport_y + viewport_height - 1;
             let mut screen_hybrid_pos = (((bottom_row * width) + viewport_x) << 8)
                 + roll_raster.aa
+                + negative_shear_origin_correction
                 + (column << 8);
             let top_hybrid = (viewport_y * width) << 8;
             // The final clip limit is DAT_004299c0 << 8 - viewport WIDTH,
@@ -354,7 +398,8 @@ fn render_full_impl(
             // shear phase; using the height here incorrectly discards the
             // right-hand half of banked frames.
             let horizontal_phase_limit = viewport_width << 8;
-            let mut shear_phase = roll_raster.a6 + (column << 8);
+            let mut shear_phase =
+                roll_raster.a6 + negative_shear_origin_correction + (column << 8);
             if shear_phase < 0 {
                 if roll_raster.b2 <= 0 {
                     return None;
@@ -474,13 +519,15 @@ fn render_full_impl(
         let column = col_start + (col_index as i64) * 2;
         let offset_x_q16 = (column - center_x) << 16;
 
-        // Oracle horizontal ray seed. Rolled rays are centered across the
-        // shear-extended hybrid span (`e6`), not across the unextended
-        // viewport. The horizontal tangent coefficient is then contracted by
+        // Oracle horizontal ray seed. In the oracle the shear-expanded clipping
+        // span is also the optical aperture; `ray_horizontal_center_q16` above
+        // carries that byte-decoded center from the selected optical aperture
+        // when a chin window separates the two rectangles. The horizontal
+        // tangent coefficient is then contracted by
         // roll cosine, the DAT_00429892 chain. Zero roll retains the legacy
         // exact integer-column path.
         let hybrid_u_q16 = if direct_roll {
-            (column << 16) - roll_raster.horizontal_center_q16
+            (column << 16) - ray_horizontal_center_q16
         } else {
             offset_x_q16
         };

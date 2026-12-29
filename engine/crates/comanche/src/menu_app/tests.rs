@@ -6,6 +6,73 @@ use super::*;
         GameApp::new(Vfs::new(), PathBuf::new())
     }
 
+    fn preflight_test_header() -> cg_mission::MissionHeader {
+        cg_mission::MissionHeader {
+            terrain_camo: String::new(),
+            color_map: String::new(),
+            elevation_map: String::new(),
+            character_map: String::new(),
+            char_displacement: String::new(),
+            char_shader: String::new(),
+            char_color: String::new(),
+            cloud_layer: String::new(),
+            sky_gradient: String::new(),
+            sun_object: String::new(),
+            star_field: String::new(),
+            sun_slope: 0,
+            lowest_elevation: 0,
+            cloud_layer_feet: 0,
+            terrain_scale_bits: 0,
+            gamma: 0,
+            saturation: 0,
+            rgb: [0; 3],
+            cannon_rounds: 500,
+            rockets: 24,
+            stingers: 2,
+            hellfire: 2,
+            artillery: 0,
+            wingmen: 0,
+            sidewinders: 0,
+            line_of_sight: false,
+            line_of_sight_byte: 0,
+            show_efams: true,
+            music: String::new(),
+            mission_type: 0,
+            copilot: false,
+            copilot_byte: 0,
+            ideal_altitude: 0,
+            magic_pal: 0,
+            obj_weight: 0,
+            snowfall: 0,
+            fixed_loadout_suppression: 0,
+        }
+    }
+
+    fn install_preflight_aircraft_page(app: &mut GameApp, aircraft_index: usize) {
+        app.helicopters = crate::helicopters::load_helicopter_registry();
+        app.preflight = Some(cg_mission::PreflightMission {
+            ord: None,
+            jim: None,
+            loadout: cg_mission::LoadoutState::from_mission_header(&preflight_test_header()),
+        });
+        let mut flow = PreflightFlow::new(None, Vec::new(), None);
+        flow.aircraft_rows = app
+            .helicopters
+            .iter()
+            .map(|row| row.display_name.clone())
+            .collect();
+        flow.aircraft_index = aircraft_index;
+        app.preflight_flow = Some(flow);
+        app.preflight_loadout_aircraft = None;
+    }
+
+    fn preflight_housekeeping_tick(app: &mut GameApp) {
+        app.preflight_tick_phase = false;
+        let input = InputState::default();
+        let mouse = cg_shell::MouseState::default();
+        app.update_preflight(&input, &mouse);
+    }
+
     fn synthetic_menu_font() -> cg_asset::FntFont {
         let mut data = vec![0u8; 8 + 256 * 4];
         data[0..4].copy_from_slice(b"FNT1");
@@ -146,6 +213,70 @@ use super::*;
         assert_eq!(aircraft_summary(None), "RAH-66 Comanche");
         assert_eq!(aircraft_summary(Some("apache")), "AH-64D Apache Longbow");
         assert_eq!(aircraft_summary(Some("unknown-aircraft")), "RAH-66 Comanche");
+    }
+
+    #[test]
+    fn mirrored_loadout_restores_against_airframe_geometry_before_rebuild() {
+        let mut loadout = cg_mission::LoadoutState::from_mission_header(&preflight_test_header());
+        let apache = cg_aircraft::resolve_profile("apache").expect("Apache profile");
+        restore_preflight_loadout_for_airframe(
+            &mut loadout,
+            apache,
+            cg_mission::LoadoutStores {
+                rockets: 0,
+                stingers: 0,
+                hellfires: 16,
+                show_efams: false,
+            },
+        );
+        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Hellfires), 16);
+        assert_eq!(loadout.hardpoint_geometry(), (16, 0));
+    }
+
+    #[test]
+    fn preflight_aircraft_defaults_install_once_and_follow_selection_changes() {
+        let mut app = test_app();
+        install_preflight_aircraft_page(&mut app, 0);
+        let apache_index = app
+            .helicopters
+            .iter()
+            .position(|row| row.id == "apache")
+            .expect("Apache roster row");
+        app.preflight_flow.as_mut().unwrap().aircraft_index = apache_index;
+
+        preflight_housekeeping_tick(&mut app);
+        {
+            let loadout = &app.preflight.as_ref().unwrap().loadout;
+            assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Hellfires), 16);
+            assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Rockets), 0);
+        }
+
+        // A manual edit belongs to the pilot: subsequent housekeeping passes
+        // refresh constraints but must not reinstall the default package.
+        assert!(app
+            .preflight
+            .as_mut()
+            .unwrap()
+            .loadout
+            .decrement(cg_mission::OrdnanceFamily::Hellfires));
+        preflight_housekeeping_tick(&mut app);
+        assert_eq!(
+            app.preflight.as_ref().unwrap().loadout.count(cg_mission::OrdnanceFamily::Hellfires),
+            15
+        );
+
+        // An actual aircraft change starts the new airframe's package. The
+        // Hind has no Hellfire class and fills its thirty-two rocket packages.
+        let hind_index = app
+            .helicopters
+            .iter()
+            .position(|row| row.id == "hind")
+            .expect("Hind roster row");
+        app.preflight_flow.as_mut().unwrap().aircraft_index = hind_index;
+        preflight_housekeeping_tick(&mut app);
+        let loadout = &app.preflight.as_ref().unwrap().loadout;
+        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Hellfires), 0);
+        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Rockets), 128);
     }
 
     #[test]
@@ -1888,6 +2019,53 @@ use super::*;
         assert_eq!(*app.display_palette, expected);
         assert_ne!(*app.display_palette, stale_menu_copy);
         assert_eq!(app.applied_gamma, gamma);
+    }
+
+    #[test]
+    fn debrief_playback_rebuilds_the_mission_and_preserves_the_recording() {
+        let Some(vfs) = asset_vfs() else { return };
+        let game_dir = user_test_dir("debrief-playback");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let mut app = GameApp::new(vfs, game_dir);
+        app.enter_preflight(None);
+        let flow = app.preflight_flow.as_mut().expect("preflight flow");
+        flow.page = crate::preflight_screens::PreflightPage::Loading;
+        flow.loading_ticks = crate::preflight_screens::LOADING_TICKS - 1;
+        assert!(app.advance(&InputState::default()));
+
+        let recorded_frames = {
+            let AppMode::Mission { session, .. } = &mut app.mode else {
+                panic!("preflight launch should enter mission mode");
+            };
+            session.keybinds = Keybinds::defaults();
+            session
+                .end_flow
+                .observe_terminal(MissionEndKind::End, session.sim.tick);
+            session
+                .recording_snapshot()
+                .expect("interactive mission recording")
+                .frames
+                .len()
+        };
+
+        let playback_key = InputState {
+            pressed: vec![Key::Digit3],
+            events: vec![Key::Digit3],
+            ..InputState::default()
+        };
+        assert!(app.advance(&playback_key));
+
+        let AppMode::Mission { session, .. } = &app.mode else {
+            panic!("debrief playback should remain in mission mode");
+        };
+        assert!(session.playback_active(), "digit 3 restarts into state-6 playback");
+        assert!(session.playback_entered);
+        assert_eq!(session.sim.tick, 0, "playback begins before the restarted mission advances");
+        assert_eq!(
+            session.recording_snapshot().unwrap().frames.len(),
+            recorded_frames,
+            "the outgoing in-memory recording is preserved across the restart"
+        );
     }
 
     fn user_test_dir(name: &str) -> PathBuf {

@@ -259,6 +259,11 @@ impl OwnshipPredictor {
             |angle| self.sin.sin(angle),
             |angle| self.sin.cos(angle),
             environment.contact_height,
+            // Prediction carries no terrain-character probe, so contact is
+            // classified as dry land exactly as it was before the water
+            // distinction existed; authoritative water contact corrects
+            // through the ordinary rebase.
+            cg_core::helicopter_dynamics::CaseDTerrainContact::land(),
             None,
             &environment.vehicle,
         );

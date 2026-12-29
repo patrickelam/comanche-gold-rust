@@ -37,6 +37,9 @@ pub(super) enum MissionEndCommand {
     None,
     Restart,
     Exit,
+    /// Debrief digit 3: rebuild the mission and replay the recording that
+    /// was captured during the just-finished run.
+    Playback,
 }
 
 /// Host-side model of the byte-decoded mission-end input flow. This is not
@@ -76,15 +79,13 @@ impl MissionEndFlow {
     }
 
     /// Advance the input context by one fixed tick. `end_pressed` must already
-    /// be gated by the caller to the oracle's unmodified-E path. Playback is
-    /// accepted as an input context but has no effect until demo recording is
-    /// implemented; restart/exit are the operational minimal debrief path.
+    /// be gated by the caller to the oracle's unmodified-E path.
     pub(super) fn advance(
         &mut self,
         end_pressed: bool,
         restart_pressed: bool,
         exit_pressed: bool,
-        _playback_pressed: bool,
+        playback_pressed: bool,
         tick: i64,
         player_agl: i32,
     ) {
@@ -109,6 +110,8 @@ impl MissionEndFlow {
             self.command = MissionEndCommand::Restart;
         } else if exit_pressed {
             self.command = MissionEndCommand::Exit;
+        } else if playback_pressed {
+            self.command = MissionEndCommand::Playback;
         }
     }
 
@@ -517,6 +520,16 @@ mod tests {
     fn nonzero_width_numbers_zero_pad() {
         let line = expand("|#a3");
         assert_eq!(line.runs[0].text, "007");
+    }
+
+    #[test]
+    fn debrief_digit_three_latches_playback_command() {
+        let mut flow = MissionEndFlow::new();
+        flow.observe_terminal(MissionEndKind::End, 10);
+        assert!(flow.in_debrief());
+        flow.advance(false, false, false, true, 11, 0);
+        assert_eq!(flow.take_command(), MissionEndCommand::Playback);
+        assert_eq!(flow.take_command(), MissionEndCommand::None);
     }
 
     #[test]

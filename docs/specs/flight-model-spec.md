@@ -816,13 +816,50 @@ gear/underside offset.
 
 The same block samples forward/back/left/right probe points. Probe
 results whose terrain byte is `>= 0xf0` suppress normal slope/contact
-handling, consistent with a special water/unlandable encoding. When the
-centre clearance indicates contact, the code calls the noise/damage
-helpers, sets byte flags in the `aa7d0`/`aa7f8` health/control region
-and can write object death/removal state. The detailed damage side
-effects are in the probe/contact block at lines 916–1188; they are
-secondary to the flight equations but must be retained for byte
-compatibility.
+handling, consistent with a special water/unlandable encoding.
+
+The centre-contact water arm is byte-oriented. Centre contact means
+`object_y <= terrain_height - aa348`, evaluated before position
+integration. The height probe rounds x/z to the nearest cell with the
+half-cell offset, but the character-byte test reads lane 1 at the
+truncating cell coordinate with no half-cell offset. When that terrain
+byte is `>= 0xf0`, the oracle does not call the slope-alignment helper
+and never writes the gear-offset floor back to `object_y`; there is no
+positional clamp at the water surface. Instead it evaluates full
+submersion with the type record's upper vertical extent (`type+0x9c`):
+
+```c
+submerged_y = terrain_height - type_upper_extent;
+if (object_y <= submerged_y) {
+    hull = 0;
+    aa2d80_contact_latch = 1;
+    return;                         /* before forces and integration */
+}
+```
+
+If the contact is above that terminal depth, every master tick whose low
+nibble is zero subtracts one hitpoint. A crossing to zero or below sets
+the same contact latch and writes the object itself as the kill source.
+The water arm then damps the velocity and attitude lanes in place, using
+signed dword arithmetic:
+
+```c
+decay = yvel >> 4;
+if (decay >= 0)
+    decay = yvel >> 6;              /* exact oracle selector */
+yvel -= decay;
+xvel -= xvel >> 4;
+zvel -= zvel >> 4;
+P -= P >> 7;
+R -= (R - 0x2d82d8) >> 7;
+```
+
+There is no yaw write, terrain snap, splash-only early return, or
+separate damage helper. Nonfatal partial submersion leaves the contact
+latch clear for the next tick, so the attitude producer gate remains in
+the airborne regime. The water arm falls through into the ordinary
+force-construction and position-integration tail after these writes;
+only the terminal full-submersion branch returns early.
 
 ### 9.6 attitude and rate dynamics
 
@@ -1367,7 +1404,8 @@ itself is direct decompile evidence.
    remaining force-chain detail is wrapped-angle normalisation in the
    weathervane.
 10. **Ground-contact block transcription** - §9.10 is orientation-level.
-    The probe order, slope alignment, water byte `>=0xf0` handling and
+    The centre water arm is transcribed in §9.5; the remaining probe
+    order, slope alignment, peripheral-probe handling and land-contact
     damage side effects need exact transcription before implementation.
 11. **Tick rate** - 60 Hz assumed from drag per-tick constants and
     sound counters; not byte-verified.

@@ -9,6 +9,56 @@ fn semantic_end_mission_command_latches_oracle_end_sequence() {
 }
 
 #[test]
+fn player_water_contact_sinks_instead_of_landing_on_surface() {
+    let mut sim = Sim::new();
+    let mut services = flat_flight_services();
+    services.terrain_character = Some(Box::new(|_, _| 0xf0));
+    sim.flight = Some(services);
+    spawn_player(&mut sim);
+    let player = sim.player.unwrap();
+
+    sim.step(&SimInputs::default());
+
+    let player_object = sim.objects.get(player).unwrap();
+    assert!(
+        player_object.alt < 0,
+        "the water contact arm must not clamp the player to the land plane: alt={:#x}",
+        player_object.alt
+    );
+    assert!(
+        !player_object.dynamics.ground_contact_prev,
+        "nonfatal partial submersion is not ground contact"
+    );
+}
+
+#[test]
+fn player_water_full_submersion_enters_wreck_chain() {
+    let mut sim = Sim::new();
+    let mut services = flat_flight_services();
+    services.terrain_character = Some(Box::new(|_, _| 0xf0));
+    sim.flight = Some(services);
+    spawn_player(&mut sim);
+    let player = sim.player.unwrap();
+    sim.objects.get_mut(player).unwrap().alt = -cg_mission::position_units_for_feet(12);
+
+    sim.step(&SimInputs::default());
+    assert_eq!(sim.objects.get(player).unwrap().hull, 0);
+
+    sim.step(&SimInputs::default());
+    let player_object = sim.objects.get(player).unwrap();
+    assert_eq!(
+        player_object.behavior,
+        Behavior::FixedWing,
+        "the fatal contact latch retemplates the caseD hulk onto the FALL wreck lane"
+    );
+    let key = object_key(player.index, player_object.generation);
+    assert_eq!(
+        sim.destruction.get(&key).map(|state| state.phase),
+        Some(DeathPhase::FallingWreck)
+    );
+}
+
+#[test]
 fn mission_end_draw_overrides_live_player_axes_and_collective() {
     let mut sim = Sim::new();
     sim.flight = Some(flat_flight_services());

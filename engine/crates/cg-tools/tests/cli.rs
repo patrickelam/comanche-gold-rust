@@ -544,3 +544,30 @@ fn missing_input_is_runtime_error_exit_1() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("cg-tools: "));
 }
+
+#[test]
+fn aircraft_dashboard_matches_committed_svg() {
+    let output_path = temp_path("helicopter-stats.svg");
+    let output = cg_tools()
+        .args(["aircraft", "dashboard"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let generated = fs::read(&output_path).unwrap();
+    let committed_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("cg-tools manifest has a repository ancestor")
+        .join("docs/screenshots/helicopter-stats.svg");
+    let committed = fs::read(&committed_path).unwrap_or_else(|error| {
+        panic!("read {}: {error}", committed_path.display())
+    });
+    fs::remove_file(&output_path).unwrap();
+    assert_eq!(
+        generated, committed,
+        "docs/screenshots/helicopter-stats.svg is stale; regenerate it from engine/ with `cargo run -p cg-tools --release --locked -- aircraft dashboard ../docs/screenshots/helicopter-stats.svg`"
+    );
+}

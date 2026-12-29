@@ -311,6 +311,7 @@ impl Sim {
                 x,
                 z,
                 alt,
+                source: None,
             });
         } else {
             // Oracle constructor 004a9cd0 claims the object slot immediately

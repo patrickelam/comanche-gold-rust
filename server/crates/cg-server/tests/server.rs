@@ -2363,6 +2363,81 @@ async fn aircraft_selection_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn player_selections_clear_only_their_own_ready_flag() {
+    let state = test_state("ownready");
+    let (_host, mut http) = admin_http(state.clone()).await;
+    let game_addr = spawn_game(state.lobbies.clone()).await;
+    let mission = create_custom_mission(&mut http, "ORD01", "Own Ready");
+    let lobby_id = create_http_lobby(&mut http, "OwnReady", &format!("custom:{mission}"), 1);
+    let response = http.put_json(
+        &format!("/api/lobbies/{lobby_id}"),
+        &json!({"allow_aircraft_selection": true}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let caps = [
+        proto::CAPABILITY_MISSION_SYNC.to_string(),
+        proto::CAPABILITY_MULTIPLAYER.to_string(),
+        proto::CAPABILITY_JOIN_AUTH.to_string(),
+        proto::CAPABILITY_AIRCRAFT_SELECTION.to_string(),
+        proto::CAPABILITY_LOADOUT_SELECTION.to_string(),
+    ];
+    let mut bot1 = Bot::join_caps(&game_addr, lobby_id, "alpha", "", &caps)
+        .await
+        .expect("alpha joins");
+    let mut bot2 = Bot::join_caps(&game_addr, lobby_id, "bravo", "", &caps)
+        .await
+        .expect("bravo joins");
+
+    // Alpha readies up, then bravo fiddles with aircraft and loadout
+    // selections. Alpha's ready flag is alpha's own: bravo's per-player
+    // choices change nothing alpha agreed to.
+    bot1.ready().await;
+    assert!(
+        wait_lobby_state_matching(&mut bot2, 2000, |state| {
+            state["roster"][0]["ready"] == true
+        })
+        .await
+        .is_some(),
+        "alpha ready mirrors to bravo"
+    );
+
+    send_aircraft(&mut bot2, "hind").await;
+    assert!(
+        wait_lobby_state_matching(&mut bot2, 2000, |state| {
+            state["roster"][1]["aircraft"] == "hind"
+        })
+        .await
+        .is_some(),
+        "bravo aircraft selection mirrors"
+    );
+    proto::write_frame(
+        &mut bot2.wr,
+        &Frame::json(ty::LOADOUT, &proto::LoadoutSelection {
+            rockets: 20,
+            stingers: 2,
+            hellfires: 4,
+            show_efams: false,
+        }),
+    )
+    .await
+    .expect("loadout frame write");
+    let final_state = wait_lobby_state_matching(&mut bot2, 2000, |state| {
+        state["roster"][1]["loadout"]["hellfires"] == 4
+    })
+    .await
+    .expect("bravo loadout selection mirrors");
+    assert_eq!(
+        final_state["roster"][0]["ready"], true,
+        "alpha stays ready through bravo's selections: {final_state}"
+    );
+    assert_eq!(
+        final_state["roster"][1]["ready"], false,
+        "bravo's own selections clear bravo's ready: {final_state}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aircraft_selection_requires_lobby_permission() {
     let state = test_state("aircraftdeny");
     let (_host, mut http) = admin_http(state.clone()).await;

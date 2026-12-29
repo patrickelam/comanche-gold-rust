@@ -89,6 +89,17 @@ impl WeaponSlot {
     }
 }
 
+/// Expendable ordnance counts for the three preflight-adjustable families.
+/// Unlike the oracle's byte-wide preflight lanes these are full-width source
+/// counts; construction and lane installation apply the oracle's capacity/
+/// runtime truncation split afterward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrdnanceLoadout {
+    pub rockets: i64,
+    pub stingers: i64,
+    pub hellfires: i64,
+}
+
 /// Per-slot ammunition/equipment counts. Artillery, wingman uses, and
 /// Sidewinders are carried even though their fire behaviors are not yet
 /// implemented; mission headers already provide independent counts for them.

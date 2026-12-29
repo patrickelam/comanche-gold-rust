@@ -388,6 +388,7 @@ dependencies = [
 name = "cg-tools"
 version = "0.1.0"
 dependencies = [
+ "cg-aircraft",
  "cg-asset",
  "cg-core",
  "cg-harness",

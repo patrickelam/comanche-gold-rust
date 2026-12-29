@@ -1,0 +1,256 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="963" viewBox="0 0 1600 963">
+  <style>
+    text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e8f0f5; }
+    .title { font-size: 24px; font-weight: 750; letter-spacing: 0.01em; }
+    .subtitle { font-size: 12px; fill: #9fb0bd; }
+    .hdr { font-size: 10px; font-weight: 750; letter-spacing: 0.08em; }
+    .name { font-size: 12px; font-weight: 650; }
+    .v { font-size: 10.5px; fill: #dce6ed; }
+    .n { font-size: 11px; fill: #aebdc8; }
+    .foot { font-size: 10.5px; fill: #9fb0bd; }
+    .footstrong { font-size: 11.5px; fill: #d9e4eb; font-weight: 650; }
+    .cat { font-size: 11px; fill: #e8f0f5; font-weight: 700; }
+    .alt { fill: #172129; opacity: 0.72; }
+    .grid { stroke: #2c3944; stroke-width: 1; }
+    .bhp { fill: #e76f60; }
+    .bspd { fill: #63a8dd; }
+    .bagi { fill: #9b7ede; }
+    .blift { fill: #4db98a; }
+    .bsens { fill: #37bdd4; }
+    .bdet { fill: #e1a23d; }
+    .barc { fill: #91a7c9; }
+    .bpwr { fill: #d94f70; }
+    .bslot { fill: #8e9f67; }
+  </style>
+
+  <rect width="1600" height="963" fill="#10171e"/>
+  <text class="title" x="30" y="29">Helicopter Balance Dashboard</text>
+  <text class="subtitle" x="30" y="48">Roster profile comparison · bars normalized to the maximum in each column · generated from cg-aircraft data</text>
+  <text class="subtitle" x="30" y="64">Regenerate from engine/: cargo run -p cg-tools --release --locked -- aircraft dashboard ../docs/screenshots/helicopter-stats.svg</text>
+
+  <text class="hdr" x="190" y="82" fill="#e76f60">HP</text>
+  <text class="hdr" x="285" y="82" fill="#63a8dd">SPD%</text>
+  <text class="hdr" x="380" y="82" fill="#9b7ede">AGI×</text>
+  <text class="hdr" x="475" y="82" fill="#4db98a">LIFT×</text>
+  <text class="hdr" x="570" y="82" fill="#37bdd4">SENS×</text>
+  <text class="hdr" x="665" y="82" fill="#e1a23d">DET×</text>
+  <text class="hdr" x="760" y="82" fill="#91a7c9">ARC°</text>
+  <text class="hdr" x="855" y="82" fill="#d94f70">GUN</text>
+  <text class="hdr" x="950" y="82" fill="#8e9f67">ORD</text>
+  <text class="hdr" x="1060" y="82" fill="#aebdc8">LOADOUT / PROFILE NOTES</text>
+  <line class="grid" x1="25" y1="86" x2="1575" y2="86"/>
+  <g transform="translate(0,90)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">RAH-66 Comanche</text>
+    <rect class="bhp" x="190" y="15" width="29.0" height="9" rx="2"/><text class="v" x="254" y="23">20</text>
+    <rect class="bspd" x="285" y="15" width="38.2" height="9" rx="2"/><text class="v" x="349" y="23">100</text>
+    <rect class="bagi" x="380" y="15" width="31.0" height="9" rx="2"/><text class="v" x="444" y="23">1.00</text>
+    <rect class="blift" x="475" y="15" width="27.5" height="9" rx="2"/><text class="v" x="539" y="23">1.00</text>
+    <rect class="bsens" x="570" y="15" width="41.4" height="9" rx="2"/><text class="v" x="634" y="23">1.00</text>
+    <rect class="bdet" x="665" y="15" width="50.3" height="9" rx="2"/><text class="v" x="729" y="23">1.00</text>
+    <rect class="barc" x="760" y="15" width="31.6" height="9" rx="2"/><text class="v" x="824" y="23">120</text>
+    <rect class="bpwr" x="855" y="15" width="14.5" height="9" rx="2"/><text class="v" x="919" y="23">3.0</text>
+    <rect class="bslot" x="950" y="15" width="16.9" height="9" rx="2"/><text class="v" x="1014" y="23">14</text>
+    <text class="n" x="1060" y="24">mission cannon · EFAMS</text>
+  </g>
+  <g transform="translate(0,132)">
+    <text class="name" x="30" y="26">RAH-66 Comanche (Buff)</text>
+    <rect class="bhp" x="190" y="15" width="43.5" height="9" rx="2"/><text class="v" x="254" y="23">30</text>
+    <rect class="bspd" x="285" y="15" width="38.2" height="9" rx="2"/><text class="v" x="349" y="23">100</text>
+    <rect class="bagi" x="380" y="15" width="31.0" height="9" rx="2"/><text class="v" x="444" y="23">1.00</text>
+    <rect class="blift" x="475" y="15" width="27.5" height="9" rx="2"/><text class="v" x="539" y="23">1.00</text>
+    <rect class="bsens" x="570" y="15" width="41.4" height="9" rx="2"/><text class="v" x="634" y="23">1.00</text>
+    <rect class="bdet" x="665" y="15" width="50.3" height="9" rx="2"/><text class="v" x="729" y="23">1.00</text>
+    <rect class="barc" x="760" y="15" width="31.6" height="9" rx="2"/><text class="v" x="824" y="23">120</text>
+    <rect class="bpwr" x="855" y="15" width="14.5" height="9" rx="2"/><text class="v" x="919" y="23">3.0</text>
+    <rect class="bslot" x="950" y="15" width="16.9" height="9" rx="2"/><text class="v" x="1014" y="23">14</text>
+    <text class="n" x="1060" y="24">mission cannon · EFAMS</text>
+  </g>
+  <g transform="translate(0,174)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">RAH-66 Comanche (Xtreme)</text>
+    <rect class="bhp" x="190" y="15" width="58.0" height="9" rx="2"/><text class="v" x="254" y="23">40</text>
+    <rect class="bspd" x="285" y="15" width="38.2" height="9" rx="2"/><text class="v" x="349" y="23">100</text>
+    <rect class="bagi" x="380" y="15" width="31.0" height="9" rx="2"/><text class="v" x="444" y="23">1.00</text>
+    <rect class="blift" x="475" y="15" width="27.5" height="9" rx="2"/><text class="v" x="539" y="23">1.00</text>
+    <rect class="bsens" x="570" y="15" width="41.4" height="9" rx="2"/><text class="v" x="634" y="23">1.00</text>
+    <rect class="bdet" x="665" y="15" width="50.3" height="9" rx="2"/><text class="v" x="729" y="23">1.00</text>
+    <rect class="barc" x="760" y="15" width="31.6" height="9" rx="2"/><text class="v" x="824" y="23">120</text>
+    <rect class="bpwr" x="855" y="15" width="14.5" height="9" rx="2"/><text class="v" x="919" y="23">3.0</text>
+    <rect class="bslot" x="950" y="15" width="16.9" height="9" rx="2"/><text class="v" x="1014" y="23">14</text>
+    <text class="n" x="1060" y="24">mission cannon · EFAMS</text>
+  </g>
+  <g transform="translate(0,216)">
+    <text class="name" x="30" y="26">AH-64D Apache Longbow</text>
+    <rect class="bhp" x="190" y="15" width="36.2" height="9" rx="2"/><text class="v" x="254" y="23">25</text>
+    <rect class="bspd" x="285" y="15" width="38.2" height="9" rx="2"/><text class="v" x="349" y="23">100</text>
+    <rect class="bagi" x="380" y="15" width="31.0" height="9" rx="2"/><text class="v" x="444" y="23">1.00</text>
+    <rect class="blift" x="475" y="15" width="38.6" height="9" rx="2"/><text class="v" x="539" y="23">1.40</text>
+    <rect class="bsens" x="570" y="15" width="58.0" height="9" rx="2"/><text class="v" x="634" y="23">1.40</text>
+    <rect class="bdet" x="665" y="15" width="48.3" height="9" rx="2"/><text class="v" x="729" y="23">0.96</text>
+    <rect class="barc" x="760" y="15" width="45.3" height="9" rx="2"/><text class="v" x="824" y="23">172</text>
+    <rect class="bpwr" x="855" y="15" width="19.3" height="9" rx="2"/><text class="v" x="919" y="23">4.0</text>
+    <rect class="bslot" x="950" y="15" width="19.3" height="9" rx="2"/><text class="v" x="1014" y="23">16</text>
+    <text class="n" x="1060" y="24">1200 cap · 16 HF</text>
+  </g>
+  <g transform="translate(0,258)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">MH-60L Black Hawk</text>
+    <rect class="bhp" x="190" y="15" width="29.0" height="9" rx="2"/><text class="v" x="254" y="23">20</text>
+    <rect class="bspd" x="285" y="15" width="37.8" height="9" rx="2"/><text class="v" x="349" y="23">99</text>
+    <rect class="bagi" x="380" y="15" width="27.9" height="9" rx="2"/><text class="v" x="444" y="23">0.90</text>
+    <rect class="blift" x="475" y="15" width="39.9" height="9" rx="2"/><text class="v" x="539" y="23">1.45</text>
+    <rect class="bsens" x="570" y="15" width="39.4" height="9" rx="2"/><text class="v" x="634" y="23">0.95</text>
+    <rect class="bdet" x="665" y="15" width="54.4" height="9" rx="2"/><text class="v" x="729" y="23">1.08</text>
+    <rect class="barc" x="760" y="15" width="58.0" height="9" rx="2"/><text class="v" x="824" y="23">220</text>
+    <rect class="bpwr" x="855" y="15" width="19.3" height="9" rx="2"/><text class="v" x="919" y="23">4.0</text>
+    <rect class="bslot" x="950" y="15" width="19.3" height="9" rx="2"/><text class="v" x="1014" y="23">16</text>
+    <text class="n" x="1060" y="24">3000 belt · 16 HF · 270° scan · side-exclusive guns</text>
+  </g>
+  <g transform="translate(0,300)">
+    <text class="name" x="30" y="26">SA-342 Gazelle</text>
+    <rect class="bhp" x="190" y="15" width="23.2" height="9" rx="2"/><text class="v" x="254" y="23">16</text>
+    <rect class="bspd" x="285" y="15" width="58.0" height="9" rx="2"/><text class="v" x="349" y="23">152</text>
+    <rect class="bagi" x="380" y="15" width="58.0" height="9" rx="2"/><text class="v" x="444" y="23">1.87</text>
+    <rect class="blift" x="475" y="15" width="58.0" height="9" rx="2"/><text class="v" x="539" y="23">2.11</text>
+    <rect class="bsens" x="570" y="15" width="31.1" height="9" rx="2"/><text class="v" x="634" y="23">0.75</text>
+    <rect class="bdet" x="665" y="15" width="44.3" height="9" rx="2"/><text class="v" x="729" y="23">0.88</text>
+    <rect class="barc" x="760" y="15" width="1.6" height="9" rx="2"/><text class="v" x="824" y="23">6</text>
+    <rect class="bpwr" x="855" y="15" width="38.7" height="9" rx="2"/><text class="v" x="919" y="23">8.0</text>
+    <rect class="bslot" x="950" y="15" width="4.8" height="9" rx="2"/><text class="v" x="1014" y="23">4</text>
+    <text class="n" x="1060" y="24">2400 belt · no HF · twin independent guns</text>
+  </g>
+  <g transform="translate(0,342)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">Mi-28 Havoc</text>
+    <rect class="bhp" x="190" y="15" width="43.5" height="9" rx="2"/><text class="v" x="254" y="23">30</text>
+    <rect class="bspd" x="285" y="15" width="41.2" height="9" rx="2"/><text class="v" x="349" y="23">108</text>
+    <rect class="bagi" x="380" y="15" width="29.4" height="9" rx="2"/><text class="v" x="444" y="23">0.95</text>
+    <rect class="blift" x="475" y="15" width="38.6" height="9" rx="2"/><text class="v" x="539" y="23">1.40</text>
+    <rect class="bsens" x="570" y="15" width="45.6" height="9" rx="2"/><text class="v" x="634" y="23">1.10</text>
+    <rect class="bdet" x="665" y="15" width="52.4" height="9" rx="2"/><text class="v" x="729" y="23">1.04</text>
+    <rect class="barc" x="760" y="15" width="52.7" height="9" rx="2"/><text class="v" x="824" y="23">200</text>
+    <rect class="bpwr" x="855" y="15" width="21.7" height="9" rx="2"/><text class="v" x="919" y="23">4.5</text>
+    <rect class="bslot" x="950" y="15" width="24.2" height="9" rx="2"/><text class="v" x="1014" y="23">20</text>
+    <text class="n" x="1060" y="24">250 cap · no HF</text>
+  </g>
+  <g transform="translate(0,384)">
+    <text class="name" x="30" y="26">Mi-24 Hind</text>
+    <rect class="bhp" x="190" y="15" width="56.5" height="9" rx="2"/><text class="v" x="254" y="23">39</text>
+    <rect class="bspd" x="285" y="15" width="42.9" height="9" rx="2"/><text class="v" x="349" y="23">112</text>
+    <rect class="bagi" x="380" y="15" width="24.8" height="9" rx="2"/><text class="v" x="444" y="23">0.80</text>
+    <rect class="blift" x="475" y="15" width="37.2" height="9" rx="2"/><text class="v" x="539" y="23">1.35</text>
+    <rect class="bsens" x="570" y="15" width="37.3" height="9" rx="2"/><text class="v" x="634" y="23">0.90</text>
+    <rect class="bdet" x="665" y="15" width="54.4" height="9" rx="2"/><text class="v" x="729" y="23">1.08</text>
+    <rect class="barc" x="760" y="15" width="6.6" height="9" rx="2"/><text class="v" x="824" y="23">25</text>
+    <rect class="bpwr" x="855" y="15" width="58.0" height="9" rx="2"/><text class="v" x="919" y="23">12.0</text>
+    <rect class="bslot" x="950" y="15" width="38.7" height="9" rx="2"/><text class="v" x="1014" y="23">32</text>
+    <text class="n" x="1060" y="24">1200 cap · no HF · twin slaved guns · 360 ft floor</text>
+  </g>
+  <g transform="translate(0,426)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">Mi-8MTV Hip</text>
+    <rect class="bhp" x="190" y="15" width="58.0" height="9" rx="2"/><text class="v" x="254" y="23">40</text>
+    <rect class="bspd" x="285" y="15" width="31.9" height="9" rx="2"/><text class="v" x="349" y="23">84</text>
+    <rect class="bagi" x="380" y="15" width="21.7" height="9" rx="2"/><text class="v" x="444" y="23">0.70</text>
+    <rect class="blift" x="475" y="15" width="35.8" height="9" rx="2"/><text class="v" x="539" y="23">1.30</text>
+    <rect class="bsens" x="570" y="15" width="37.3" height="9" rx="2"/><text class="v" x="634" y="23">0.90</text>
+    <rect class="bdet" x="665" y="15" width="58.0" height="9" rx="2"/><text class="v" x="729" y="23">1.15</text>
+    <rect class="barc" x="760" y="15" width="1.6" height="9" rx="2"/><text class="v" x="824" y="23">6</text>
+    <rect class="bpwr" x="855" y="15" width="39.3" height="9" rx="2"/><text class="v" x="919" y="23">8.1</text>
+    <rect class="bslot" x="950" y="15" width="58.0" height="9" rx="2"/><text class="v" x="1014" y="23">48</text>
+    <text class="n" x="1060" y="24">1200 cap · no HF · narrow gun · 360 ft floor</text>
+  </g>
+  <g transform="translate(0,468)">
+    <text class="name" x="30" y="26">Denel Rooivalk</text>
+    <rect class="bhp" x="190" y="15" width="29.0" height="9" rx="2"/><text class="v" x="254" y="23">20</text>
+    <rect class="bspd" x="285" y="15" width="39.5" height="9" rx="2"/><text class="v" x="349" y="23">103</text>
+    <rect class="bagi" x="380" y="15" width="35.6" height="9" rx="2"/><text class="v" x="444" y="23">1.15</text>
+    <rect class="blift" x="475" y="15" width="42.7" height="9" rx="2"/><text class="v" x="539" y="23">1.55</text>
+    <rect class="bsens" x="570" y="15" width="43.5" height="9" rx="2"/><text class="v" x="634" y="23">1.05</text>
+    <rect class="bdet" x="665" y="15" width="48.8" height="9" rx="2"/><text class="v" x="729" y="23">0.97</text>
+    <rect class="barc" x="760" y="15" width="47.5" height="9" rx="2"/><text class="v" x="824" y="23">180</text>
+    <rect class="bpwr" x="855" y="15" width="17.4" height="9" rx="2"/><text class="v" x="919" y="23">3.6</text>
+    <rect class="bslot" x="950" y="15" width="19.3" height="9" rx="2"/><text class="v" x="1014" y="23">16</text>
+    <text class="n" x="1060" y="24">700 cap · no HF</text>
+  </g>
+  <g transform="translate(0,510)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">AH-1W Super Cobra</text>
+    <rect class="bhp" x="190" y="15" width="29.0" height="9" rx="2"/><text class="v" x="254" y="23">20</text>
+    <rect class="bspd" x="285" y="15" width="45.0" height="9" rx="2"/><text class="v" x="349" y="23">118</text>
+    <rect class="bagi" x="380" y="15" width="35.6" height="9" rx="2"/><text class="v" x="444" y="23">1.15</text>
+    <rect class="blift" x="475" y="15" width="46.8" height="9" rx="2"/><text class="v" x="539" y="23">1.70</text>
+    <rect class="bsens" x="570" y="15" width="44.7" height="9" rx="2"/><text class="v" x="634" y="23">1.08</text>
+    <rect class="bdet" x="665" y="15" width="46.8" height="9" rx="2"/><text class="v" x="729" y="23">0.93</text>
+    <rect class="barc" x="760" y="15" width="58.0" height="9" rx="2"/><text class="v" x="824" y="23">220</text>
+    <rect class="bpwr" x="855" y="15" width="14.5" height="9" rx="2"/><text class="v" x="919" y="23">3.0</text>
+    <rect class="bslot" x="950" y="15" width="14.5" height="9" rx="2"/><text class="v" x="1014" y="23">12</text>
+    <text class="n" x="1060" y="24">750 cap · 8 HF</text>
+  </g>
+  <g transform="translate(0,552)">
+    <text class="name" x="30" y="26">Eurocopter Tiger</text>
+    <rect class="bhp" x="190" y="15" width="26.1" height="9" rx="2"/><text class="v" x="254" y="23">18</text>
+    <rect class="bspd" x="285" y="15" width="39.9" height="9" rx="2"/><text class="v" x="349" y="23">105</text>
+    <rect class="bagi" x="380" y="15" width="37.2" height="9" rx="2"/><text class="v" x="444" y="23">1.20</text>
+    <rect class="blift" x="475" y="15" width="44.1" height="9" rx="2"/><text class="v" x="539" y="23">1.60</text>
+    <rect class="bsens" x="570" y="15" width="54.7" height="9" rx="2"/><text class="v" x="634" y="23">1.32</text>
+    <rect class="bdet" x="665" y="15" width="46.8" height="9" rx="2"/><text class="v" x="729" y="23">0.93</text>
+    <rect class="barc" x="760" y="15" width="47.5" height="9" rx="2"/><text class="v" x="824" y="23">180</text>
+    <rect class="bpwr" x="855" y="15" width="19.3" height="9" rx="2"/><text class="v" x="919" y="23">4.0</text>
+    <rect class="bslot" x="950" y="15" width="14.5" height="9" rx="2"/><text class="v" x="1014" y="23">12</text>
+    <text class="n" x="1060" y="24">450 cap · 8 HF</text>
+  </g>
+  <g transform="translate(0,594)">
+    <rect class="alt" x="20" y="0" width="1555" height="42"/>
+    <text class="name" x="30" y="26">Ka-50 Werewolf</text>
+    <rect class="bhp" x="190" y="15" width="40.6" height="9" rx="2"/><text class="v" x="254" y="23">28</text>
+    <rect class="bspd" x="285" y="15" width="44.1" height="9" rx="2"/><text class="v" x="349" y="23">115</text>
+    <rect class="bagi" x="380" y="15" width="38.7" height="9" rx="2"/><text class="v" x="444" y="23">1.25</text>
+    <rect class="blift" x="475" y="15" width="39.9" height="9" rx="2"/><text class="v" x="539" y="23">1.45</text>
+    <rect class="bsens" x="570" y="15" width="41.4" height="9" rx="2"/><text class="v" x="634" y="23">1.00</text>
+    <rect class="bdet" x="665" y="15" width="50.3" height="9" rx="2"/><text class="v" x="729" y="23">1.00</text>
+    <rect class="barc" x="760" y="15" width="2.6" height="9" rx="2"/><text class="v" x="824" y="23">10</text>
+    <rect class="bpwr" x="855" y="15" width="26.6" height="9" rx="2"/><text class="v" x="919" y="23">5.5</text>
+    <rect class="bslot" x="950" y="15" width="24.2" height="9" rx="2"/><text class="v" x="1014" y="23">20</text>
+    <text class="n" x="1060" y="24">460 cap · no HF · narrow gun</text>
+  </g>
+  <line class="grid" x1="25" y1="638" x2="1575" y2="638"/>
+  <text class="footstrong" x="30" y="672">Category definitions</text>
+  <text class="hdr" x="30" y="698" fill="#e8f0f5">CATEGORY</text>
+  <text class="hdr" x="145" y="698" fill="#e8f0f5">MEANING</text>
+  <text class="hdr" x="805" y="698" fill="#e8f0f5">BALANCING INTERPRETATION</text>
+    <rect class="alt" x="20" y="708" width="1555" height="27"/>
+    <text class="cat" x="30" y="726">HP</text>
+    <text class="foot" x="145" y="726">Aircraft hull hit points.</text>
+    <text class="foot" x="805" y="726">Higher absorbs more damage. Stock Comanche is shown at its 20 HP baseline because missions can vary it.</text>
+    <text class="cat" x="30" y="753">SPD%</text>
+    <text class="foot" x="145" y="753">Flapback onset relative to stock Comanche.</text>
+    <text class="foot" x="805" y="753">Higher delays rotor flapback and generally raises usable top speed; it is a tuning proxy, not a measured airspeed.</text>
+    <rect class="alt" x="20" y="762" width="1555" height="27"/>
+    <text class="cat" x="30" y="780">AGI×</text>
+    <text class="foot" x="145" y="780">Cyclic pitch/roll gain relative to stock Comanche.</text>
+    <text class="foot" x="805" y="780">Higher gives faster attitude response. Pedal yaw authority and attitude damping are separate tuning lanes.</text>
+    <text class="cat" x="30" y="807">LIFT×</text>
+    <text class="foot" x="145" y="807">Rotor lift multiplier.</text>
+    <text class="foot" x="805" y="807">Higher climbs harder, hovers at lower collective, and increases acceleration when the lift vector is tilted.</text>
+    <rect class="alt" x="20" y="816" width="1555" height="27"/>
+    <text class="cat" x="30" y="834">SENS×</text>
+    <text class="foot" x="145" y="834">Observer-side scan and lock range multiplier.</text>
+    <text class="foot" x="805" y="834">Higher acquires targets farther away. It does not widen the target-acquisition angle.</text>
+    <text class="cat" x="30" y="861">DET×</text>
+    <text class="foot" x="145" y="861">Player detection-radius multiplier.</text>
+    <text class="foot" x="805" y="861">Lower is stealthier. Airframe shape, exposed stores, gear/bay state, and hard stealth floors still matter.</text>
+    <rect class="alt" x="20" y="870" width="1555" height="27"/>
+    <text class="cat" x="30" y="888">ARC°</text>
+    <text class="foot" x="145" y="888">Union of horizontal cannon training coverage.</text>
+    <text class="foot" x="805" y="888">Wider arcs are easier to use. Split side windows are measured by total angular coverage even when not continuous.</text>
+    <text class="cat" x="30" y="915">GUN</text>
+    <text class="foot" x="145" y="915">Sustained cannon damage potential: payload × rate scale × active barrels.</text>
+    <text class="foot" x="805" y="915">Deliberately excludes arc, accuracy, ammunition, fire-control refresh, and whether multiple barrels can bear together.</text>
+    <rect class="alt" x="20" y="924" width="1555" height="27"/>
+    <text class="cat" x="30" y="942">ORD</text>
+    <text class="foot" x="145" y="942">Loadout-screen ordnance slots, including EFAMS where present.</text>
+    <text class="foot" x="805" y="942">Capacity positions rather than a direct weapon count. Store caps and disabled weapon classes remain important.</text>
+</svg>

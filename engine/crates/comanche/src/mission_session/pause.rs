@@ -31,6 +31,23 @@ impl MissionSession {
                     self.host_request = Some(MissionHostRequest::RestartMission);
                 }
             }
+            bar0::PauseCommand::MissionPlayback => {
+                self.pause = None;
+                // REVP uses the same restart helpers as RMIS in the oracle,
+                // then converts the preserved in-memory recording to state 6.
+                // The host owns the rebuild because construction needs assets.
+                if self.mission_config.player_slot_count == 0 && self.recording_available() {
+                    self.host_request = Some(MissionHostRequest::PlaybackMission);
+                }
+            }
+            bar0::PauseCommand::TakeoverPlayback => {
+                // TAKE is deliberately not a restart: the pump truncates the
+                // recording at its current read offset and live input resumes
+                // after any already-consumed ring frame releases.
+                if self.takeover_playback() {
+                    self.pause = None;
+                }
+            }
             bar0::PauseCommand::EndMission => {
                 // `ABRT`: inject the end-of-mission command and RETURN TO
                 // THE MISSION so the normal end flow runs - not an immediate
@@ -364,6 +381,8 @@ impl MissionSession {
             // still proves this is a networked mission (only the
             // multiplayer builders call `init_player_slots`).
             multiplayer: self.mission_config.player_slot_count != 0,
+            recording_available: self.recording_available(),
+            playback_active: self.playback_active(),
             rotor_trim: self.sfx_category_index(audio::SfxCategory::Rotor),
             weapons_trim: self.sfx_category_index(audio::SfxCategory::Weapons),
             explosions_trim: self.sfx_category_index(audio::SfxCategory::Explosions),

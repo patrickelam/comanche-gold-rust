@@ -156,6 +156,13 @@ pub struct RenderParams {
     pub viewport_y: i64,
     pub viewport_width: i64,
     pub viewport_height: i64,
+    /// Height of the pilot-eye aperture used to center the projection when it
+    /// differs from the clipped viewport. Zero selects `viewport_height`,
+    /// preserving the oracle's normal identity between clipping and optical
+    /// aperture. Custom chin/foot-window presentations set the unextended
+    /// aperture height here while `viewport_height` clips the extended rows;
+    /// the extension reveals more of the same view instead of moving it.
+    pub optical_viewport_height: i64,
     /// Oracle animated cloud-lattice offsets `_DAT_0042cc04/08`, in the
     /// raycaster's shifted world-position units. The runtime cloud upkeep
     /// adds 0x20000 to the x offset once per simulation tick; the z offset
@@ -185,6 +192,7 @@ impl Default for RenderParams {
             viewport_y: 0,
             viewport_width: 0,
             viewport_height: 0,
+            optical_viewport_height: 0,
             cloud_scroll_x: 0,
             cloud_scroll_z: 0,
             negative_mip_cap_quality: 0,

@@ -116,6 +116,7 @@ pub(in crate::sim) fn tick_effect_object(
                             x: spawn_x,
                             z: spawn_z,
                             alt: terrain_alt,
+                            source: None,
                         });
                     }
                     owned_effect_spawns.push((crate::object::Object {
@@ -173,6 +174,7 @@ pub(in crate::sim) fn tick_effect_object(
                     x: object.x,
                     z: object.z,
                     alt: object.alt,
+                    source: None,
                 });
                 owned_effect_spawns.push((crate::object::Object {
                     generation: 0,

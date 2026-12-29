@@ -237,11 +237,11 @@ impl MissionAudio {
     /// constructor submits nothing to the digitized mixer (its noise byte
     /// feeds the force-feedback latch), so the interactive host derives
     /// fire from the public cannon-rounds lane republished by the sim
-    /// sampler. Any decrease is one accepted shot; the report is sound 12
-    /// through the ordinary oracle voice allocator at full centered control
-    /// volume - a flat ownship voice, not a world-positioned attenuation.
-    /// Without a staged asset (no interactive asset pass, or CANNON.WAV
-    /// missing) the report stays silent exactly as before.
+    /// sampler. Any decrease is one accepted shot. The report is an
+    /// independent overlapping voice at full centered control volume - a
+    /// flat ownship voice, not a world-positioned attenuation. Without a
+    /// staged asset (no interactive asset pass, or CANNON.WAV missing) the
+    /// report stays silent exactly as before.
     fn service_ownship_fire_report(&self) {
         let level = audio::ownship_cannon_rounds();
         let previous = self.ownship_cannon_level.replace(level);
@@ -254,12 +254,7 @@ impl MissionAudio {
         let Some(sample) = audio::ownship_cannon_sample() else {
             return;
         };
-        let entry = audio::VoiceQueueEntry::new(
-            audio::VoiceSampleRef::Numbered(audio::OWNSHIP_CANNON_SOUND_NUMBER),
-            audio::OWNSHIP_CANNON_CONTROL,
-            audio::OWNSHIP_CANNON_RATE_Q16,
-        );
-        self.play_oracle_voice_sequence(vec![(entry, (*sample).clone())]);
+        self.play_ownship_cannon_report((*sample).clone());
     }
 
     /// Apply the current activity byte and playback rate to a persistent
@@ -319,6 +314,33 @@ impl MissionAudio {
             control: self.mixer.category_control(entry.control, category),
             rate_q16,
         }
+    }
+
+    /// Play the invented ownship cannon report as an independent overlapping
+    /// oracle-chain voice. The oracle allocator deliberately prefers an
+    /// already-active same-sample voice when activities tie, and `sound_play`
+    /// interrupts that victim. That is correct for byte-decoded constructor
+    /// reports, but it clips every rapid cannon tail into the next shot. The
+    /// ownship report has no oracle mixer submission to reproduce - the
+    /// oracle routes it to force feedback instead - so the host gives each
+    /// shot its own detached chain while preserving the oracle segment
+    /// stepping and amplitude chain.
+    pub(super) fn play_ownship_cannon_report(&self, decoded: audio::DecodedSample) {
+        let entry = audio::VoiceQueueEntry::new(
+            audio::VoiceSampleRef::Numbered(audio::OWNSHIP_CANNON_SOUND_NUMBER),
+            audio::OWNSHIP_CANNON_CONTROL,
+            audio::OWNSHIP_CANNON_RATE_Q16,
+        );
+        let segment = self.oracle_chain_segment(entry, decoded);
+        let Ok(sink) = rodio::Sink::try_new(&self.handle) else {
+            return;
+        };
+        sink.append(audio::OracleChainSource::independent_one_shot_with_sound_mixer(
+            segment,
+            std::sync::Arc::clone(&self.mixer),
+        ));
+        sink.play();
+        sink.detach();
     }
 
     /// Play a constructor/radio sequence through the oracle mixer allocator

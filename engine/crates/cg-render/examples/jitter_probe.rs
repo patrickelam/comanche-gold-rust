@@ -182,7 +182,7 @@ fn render_pinhole_reference(
         // V/S at zero roll) while removing every roll-dependent integer
         // rounding boundary. This isolates the rolled shear chain rather
         // than re-litigating static width-floor focal truncation.
-        let p = cg_render::oracle_projection(width as i64, height as i64, 1, 4, 0);
+        let p = cg_render::camera::presentation_projection(width as i64, height as i64, 1, 4, 0);
         (65536.0 / p.q as f64, p.forward_step as f64 / p.s as f64)
     } else {
         (width as f64 / 2.0, height as f64 * 2.0 / 3.0)
@@ -480,7 +480,7 @@ fn roll_constant_probe(width: usize, height: usize, roll: u32) -> RollConstantPr
     let width = width as i64;
     let viewport_width = width;
     let viewport_height = height as i64;
-    let projection = cg_render::oracle_projection(width, viewport_height, 1, 4, roll);
+    let projection = cg_render::camera::presentation_projection(width, viewport_height, 1, 4, roll);
     let rollsec = if projection.roll_cos31 > 0 {
         ((((0x8000i64) << 32) + ((projection.roll_cos31 as i64) >> 1)) / projection.roll_cos31 as i64) as i32
     } else {
@@ -490,7 +490,7 @@ fn roll_constant_probe(width: usize, height: usize, roll: u32) -> RollConstantPr
     let q2 = (projection.q as i64 * projection.forward_step as i64) >> 16;
     let sqrt_term = (tan24 * 0x16a0_9e6i64) >> 32;
     let a2 = ((sqrt_term * q2) + 0x1_0000) >> 17;
-    let ax = cg_render::camera::oracle_mode_aspect_x(width, viewport_height) as i64;
+    let ax = cg_render::camera::aspect_x(width, viewport_height) as i64;
     let t1 = (ax * tan24) >> 24;
     let t2 = (t1 * projection.roll_cos31 as i64) >> 31;
     let b2_raw = (t2 * 0x1_6a0ai64) >> 16;
@@ -563,8 +563,48 @@ fn print_constant_pair(width: usize, height: usize, base_roll_deg: f64, noise: u
 fn main() {
     let size = 256usize;
     let terrain = build_terrain(size);
-    let width = 320usize;
-    let height = 200usize;
+    let mut width = 320usize;
+    let mut height = 200usize;
+    let mut include_pinhole_reference = true;
+    let mut sweep_step_degrees = 0.25f64;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--no-reference" {
+            include_pinhole_reference = false;
+        } else if let Some(value) = arg.strip_prefix("--width=") {
+            width = value.parse().expect("--width must be a positive integer");
+        } else if let Some(value) = arg.strip_prefix("--height=") {
+            height = value.parse().expect("--height must be a positive integer");
+        } else if let Some(value) = arg.strip_prefix("--sweep-step=") {
+            sweep_step_degrees = value.parse().expect("--sweep-step must be numeric degrees");
+        } else {
+            panic!("unknown jitter_probe argument {arg}; use --width=N --height=N --sweep-step=D --no-reference");
+        }
+    }
+    assert!(width > 0 && height > 0, "probe dimensions must be nonzero");
+    assert!(sweep_step_degrees > 0.0, "sweep step must be positive");
+    println!("probe dimensions: {width}x{height}");
+    let zero_projection = cg_render::camera::presentation_projection(width as i64, height as i64, 1, 4, 0);
+    let ideal_q = 131072.0 / width as f64;
+    let terrain_focal = zero_projection.terrain_vertical_focal_q16() as f64 / 65536.0;
+    let object_x_focal = zero_projection.kx as f64 / 256.0;
+    let object_y_focal = zero_projection.ky.unsigned_abs() as f64 / 256.0;
+    println!("== zero-roll resolution quanta ==");
+    println!(
+        "  q {} vs ideal {:.3}; terrain vertical focal {:.3}, object x {:.3}, object y {:.3}, x/y mismatch {:.2}%",
+        zero_projection.q,
+        ideal_q,
+        terrain_focal,
+        object_x_focal,
+        object_y_focal,
+        (object_x_focal / object_y_focal - 1.0) * 100.0,
+    );
+    println!(
+        "  approximate one-quantum screen effects: a2 edge {:.2} px, b2 bottom {:.2} px, S edge {:.2} px",
+        width as f64 / (2.0 * zero_projection.s as f64),
+        height as f64 / 256.0,
+        height as f64 / (2.0 * zero_projection.s as f64),
+    );
 
     let base_pose = Pose {
         x: 128 << 19,
@@ -575,6 +615,7 @@ fn main() {
         pitch: 0,
     };
 
+    if include_pinhole_reference {
     println!("== floating-point pinhole reference: geometric validation ==");
     println!("depth units are 64/planar cell; near error filters both depths to <176 cells (mip0 crossing)");
     let zero_impl = render_frame(&terrain, width, height, base_pose);
@@ -654,6 +695,7 @@ fn main() {
             shear_mean_depth,
             shear_cov,
         );
+    }
     }
 
     println!("== integer-constant flips for representative dead-zone/cliff angles, +0.02 deg ==");
@@ -833,6 +875,6 @@ fn main() {
             after.mip_threshold - before.mip_threshold,
             after.mip0_crossing_cells - before.mip0_crossing_cells,
         );
-        step += 0.25;
+        step += sweep_step_degrees;
     }
 }

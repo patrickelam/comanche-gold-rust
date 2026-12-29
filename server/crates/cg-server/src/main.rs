@@ -5,11 +5,11 @@
 use cg_server::{AppState, ServerConfig};
 use std::path::PathBuf;
 
-/// Optional production-only admin credential source. This is the single
-/// sanctioned environment-variable exception: operators can avoid the
-/// first-run password-claim window without adding interactive setup flags.
-/// The password itself is never persisted; only its Argon2id hash is kept in
-/// process memory for login verification.
+/// Optional admin credential source. This is the single sanctioned
+/// environment-variable exception: deployment secret managers commonly
+/// inject passwords this way, and the password itself is never persisted;
+/// only its Argon2id hash is kept in process memory for login verification.
+/// When unset or empty, admin authentication is disabled.
 const ADMIN_PASSWORD_ENV: &str = "CG_SERVER_ADMIN_PASSWORD";
 
 fn apply_runtime_admin_password(state: &AppState) {
@@ -21,6 +21,9 @@ fn apply_runtime_admin_password(state: &AppState) {
             std::process::exit(1);
         }
     };
+    if password.is_empty() {
+        return;
+    }
     if password.len() < 8 {
         eprintln!("cg-server: {ADMIN_PASSWORD_ENV} must be at least 8 characters");
         std::process::exit(1);
@@ -52,8 +55,9 @@ fn usage() -> ! {
          together). Use --secure-cookies only behind HTTPS termination.\n\n\
          Defaults: --data data --admin-bind 127.0.0.1:8080 --game-bind 0.0.0.0:7777\n\
          Assets resolve in order: --assets, /assets, <data>/assets.\n\
-         Production may set CG_SERVER_ADMIN_PASSWORD to provide the admin\n\
-         credential for the lifetime of the serve process."
+         CG_SERVER_ADMIN_PASSWORD (8+ characters), when set, provides the\n\
+         admin credential for the lifetime of the serve process. If unset or\n\
+         empty, admin authentication is disabled."
     );
     std::process::exit(2)
 }
@@ -118,7 +122,14 @@ async fn main() {
         "serve" => {
             let state = AppState::init(args.cfg.clone());
             apply_runtime_admin_password(&state);
-            let mode = if state.password_set() { "ready" } else { "setup" };
+            if !state.password_set() {
+                eprintln!("cg-server: warning: admin authentication is disabled ({ADMIN_PASSWORD_ENV} is unset)");
+            }
+            let mode = if state.assets_ready() {
+                "ready"
+            } else {
+                "setup"
+            };
             eprintln!(
                 "cg-server: mode={mode} admin={} game={} assets={}",
                 args.cfg.admin_bind,

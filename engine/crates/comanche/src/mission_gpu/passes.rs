@@ -17,13 +17,25 @@ impl GpuWorldRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         viewport: GpuWorldViewport,
+        aperture_center_offset_ndc: f32,
         terrain: &Terrain,
         scene: &GpuScene,
         clouds: Option<&cg_render::CloudLayer>,
         palette: &[[u8; 3]; 256],
     ) -> Result<(), String> {
         self.render_scene_pass(
-            device, queue, encoder, target, viewport, terrain, scene, clouds, palette, true, false,
+            device,
+            queue,
+            encoder,
+            target,
+            viewport,
+            aperture_center_offset_ndc,
+            terrain,
+            scene,
+            clouds,
+            palette,
+            true,
+            false,
         )
     }
 
@@ -43,7 +55,8 @@ impl GpuWorldRenderer {
         palette: &[[u8; 3]; 256],
     ) -> Result<(), String> {
         self.render_scene_pass(
-            device, queue, encoder, target, viewport, terrain, scene, clouds, palette, false, true,
+            device, queue, encoder, target, viewport, 0.0, terrain, scene, clouds, palette,
+            false, true,
         )
     }
 
@@ -55,6 +68,7 @@ impl GpuWorldRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         viewport: GpuWorldViewport,
+        aperture_center_offset_ndc: f32,
         terrain: &Terrain,
         scene: &GpuScene,
         clouds: Option<&cg_render::CloudLayer>,
@@ -110,6 +124,7 @@ impl GpuWorldRenderer {
                 } else {
                     self.terrain_intermediate_shift
                 },
+                aperture_center_offset_ndc,
             ),
         );
 
@@ -238,6 +253,10 @@ impl GpuWorldRenderer {
         }
         if clouds.is_some_and(|clouds| clouds.altitude != 0 && !clouds.mips.is_empty()) {
             pass.set_pipeline(&self.cloud_pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        if !tads_slot && scene.sun_glare_level > 0 {
+            pass.set_pipeline(&self.glare_pipeline);
             pass.draw(0..3, 0..1);
         }
         Ok(())

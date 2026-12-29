@@ -56,13 +56,13 @@ No executables, DLLs, or video files are required.
 
 1. Explicit CLI flag `--assets <dir>`.
 2. Read-only mount directory `/assets` (default Docker volume mount).
-3. Uploaded asset directory `<data_dir>/assets` populated through the first-run
-   Web UI setup wizard.
+3. Uploaded asset directory `<data_dir>/assets` populated through the
+   authenticated Web UI setup wizard.
 
 When valid `Cgold.pff` and `Resource.pff` archives are absent (verified by
-parsing their PFF headers through `cg-asset`), the server starts in
-**setup mode**: only setup/health endpoints are active until an admin password
-is set and both archives are present.
+parsing their PFF headers through `cg-asset`), the server reports **setup
+mode** until both archives are present. Asset installation requires an admin
+session; there is no anonymous archive-write window.
 
 ---
 
@@ -171,17 +171,20 @@ cg-server mcp --assets <dir> --data <dir> [--server-url http://127.0.0.1:8080 --
 | `--assets <dir>` | both | — | Directory containing `Cgold.pff` + `Resource.pff`. Probe order: flag → `/assets` → `<data>/assets`. |
 | `--admin-bind <addr>` | `serve` only | `127.0.0.1:8080` | Admin HTTP (REST, web UI, WebSockets). Localhost-only by default; bind `0.0.0.0`/LAN IP for remote access. |
 | `--game-bind <addr>` | `serve` only | `0.0.0.0:7777` | Client game port; serves TCP **and** UDP on the same port number. |
-| `--web-dir <dir>` | `serve` only | auto | SPA bundle override; auto-resolves `web/dist`, `../web/dist`, `server/web/dist`. Without a bundle, a built-in first-run setup/login page is served. |
+| `--web-dir <dir>` | `serve` only | auto | SPA bundle override; auto-resolves `web/dist`, `../web/dist`, `server/web/dist`. Without a bundle, a built-in login/asset-setup page is served. |
 | `--secure-cookies` | `serve` only | off | Marks session cookies `Secure` and emits HSTS; use only behind HTTPS termination. |
 | `--server-url <url>` | `mcp` only | — | Proxy MCP calls to a running server's admin API. Requires `--token`. |
 | `--token <token>` | `mcp` only | — | Scoped MCP Bearer token (`cg_mcp_...`); requires `--server-url`. |
 
-Production `serve` deployments may set `CG_SERVER_ADMIN_PASSWORD` before
-startup. The plaintext value is hashed into process memory with Argon2id and
-used as the admin credential for that process, taking precedence over any
-persisted `server.json` password hash; it is not written to `server.json`.
-This production credential mechanism is the single intentional
-environment-variable exception in the project.
+`serve` optionally reads `CG_SERVER_ADMIN_PASSWORD` before startup. When set
+and non-empty, the plaintext value is hashed into process memory with Argon2id
+and used as the admin credential for that process; non-UTF-8 values and values
+shorter than eight characters are startup errors. When the variable is unset
+or empty, startup proceeds with admin authentication disabled and the admin
+plane intentionally accepts unauthenticated requests. Neither the plaintext nor
+the hash is written to `server.json`; a legacy persisted `admin_password_hash`
+is ignored and removed when the state file is loaded. This credential mechanism
+is the single intentional environment-variable exception in the project.
 
 - `--admin-bind` defaults to `127.0.0.1:8080` (safe local-only default unless
   explicitly bound to `0.0.0.0`).
@@ -191,18 +194,26 @@ environment-variable exception in the project.
 
 ### 4.2 Authentication and Security Model
 
-1. **First-Run Setup (`POST /api/setup`)**:
-   - Enabled only while neither a persisted admin password hash nor a runtime
-     `CG_SERVER_ADMIN_PASSWORD` credential exists.
-   - Sets the admin password (hashed with Argon2id, random salt).
-   - Accepts optional upload of `Cgold.pff` and `Resource.pff`
-     (`POST /api/setup/assets`) when `/assets` is not pre-mounted; validates
-     both files with `cg-asset::PffArchive` before committing to disk.
+1. **Optional Environment-Configured Admin Credential**:
+   - `CG_SERVER_ADMIN_PASSWORD` is optional when `serve` starts; there is no
+     interactive password-claim endpoint.
+   - When configured, the plaintext is hashed with Argon2id and retained only
+     in process memory.
+   - When unset or empty, admin authentication is disabled. This mode is for
+     localhost or trusted-network deployments; anyone able to reach the admin
+     port can change settings, upload archives, manage missions/lobbies, and
+     create MCP tokens.
+   - `POST /api/setup/assets/{name}` accepts `Cgold.pff` and `Resource.pff`
+     when `/assets` is not pre-mounted; it follows the admin-plane
+     authentication mode and validates both files with `cg-asset::PffArchive`
+     before committing to disk.
 2. **Web Admin / Editor Sessions**:
-   - `POST /api/auth/login` verifies the admin password and sets an
-     `HttpOnly; SameSite=Strict; Path=/` random 256-bit session cookie with
-     `Max-Age` matching the 7-day server-side TTL. `--secure-cookies` adds
-     `Secure` for HTTPS-terminated production deployments.
+   - When authentication is enabled, `POST /api/auth/login` verifies the admin
+     password and sets an `HttpOnly; SameSite=Strict; Path=/` random 256-bit
+     session cookie with `Max-Age` matching the 7-day server-side TTL.
+     `--secure-cookies` adds `Secure` for HTTPS-terminated production
+     deployments. When authentication is disabled, the endpoint reports success
+     without creating a session because no session is needed.
    - Password verification runs on bounded blocking workers; repeated failures
      temporarily lock out the source address, and a small global attempt
      window prevents distributed sources from keeping verification saturated.
@@ -210,8 +221,10 @@ environment-variable exception in the project.
      stores only the SHA-256 of each live cookie token with its issue time;
      expired rows are dropped on load.
    - `POST /api/auth/logout` invalidates the session.
-   - All `/api/*` and `/ws/*` routes (except `/api/health`, `/api/setup*`, and
-     `/api/auth/login`) require a valid admin session cookie.
+   - When authentication is enabled, all `/api/*` and `/ws/*` routes (except
+     `/api/health`, `/api/setup/status`, and `/api/auth/login`) require a valid
+     admin session cookie. When authentication is disabled, those routes are
+     intentionally open.
    - Browser mutation and WebSocket requests with a cross-origin `Origin` are
      rejected; responses carry conservative security and no-store headers.
      `server.json`, `sessions.json`, and the audit log use owner-only
@@ -220,7 +233,8 @@ environment-variable exception in the project.
    - Authenticates exclusively via **dedicated scoped Bearer tokens**
      (`Authorization: Bearer cg_mcp_<hex>`), never the raw admin password.
    - Tokens are created, labeled, listed, and revoked via
-     `GET/POST/DELETE /api/tokens` (protected by admin session).
+     `GET/POST/DELETE /api/tokens` (protected by an admin session when
+     authentication is enabled, open when it is disabled).
    - Only SHA-256 hashes of tokens are persisted in `<data_dir>/server.json`;
      plaintext is returned once at creation and verified in constant time.
    - **Scopes**:
@@ -350,7 +364,7 @@ join password are never remembered.
 
 | Area | Endpoints |
 |---|---|
-| Health & Setup | `GET /api/health`, `GET /api/setup/status`, `POST /api/setup`, `POST /api/setup/assets` |
+| Health & Setup | `GET /api/health`, `GET /api/setup/status`, `POST /api/setup/assets/{name}` |
 | Auth & Tokens | `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET/POST /api/tokens`, `DELETE /api/tokens/:id` |
 | Asset Catalog | `GET /api/catalog/missions`, `GET /api/catalog/units`, `GET /api/catalog/terrains`, `GET /api/terrains/:stem/map.png` |
 | Mission Library & Editor | `GET /api/missions`, `POST /api/missions` (new or clone from retail), `GET/PUT/DELETE /api/missions/:id`, `POST /api/missions/:id/ops` (semantic edit op), `POST /api/missions/:id/validate`, `GET /api/missions/:id/export.zip`, `GET /api/missions/:id/export.pff` |
@@ -444,8 +458,9 @@ One reusable HTML5 Canvas component shared by both tabs:
 
 ### Application Views
 
-1. **Setup / Login Gate**: first-run admin password + `Cgold.pff`/`Resource.pff`
-   status & drag-and-drop upload wizard; standard login screen thereafter.
+1. **Setup / Login Gate**: optional environment-credential login plus
+   `Cgold.pff`/`Resource.pff` status & drag-and-drop upload wizard. The login
+   step is skipped when admin authentication is disabled.
 2. **Lobbies Tab**: list concurrent lobbies, "Create Lobby" modal (mission
    picker covering retail + custom server missions, 1–10 player cap including
    solo-on-server, optional join password, modifiers toggles), live lobby
@@ -483,11 +498,13 @@ zero Node runtime** in the final image:
 `server/docker-compose.yml` is the local-development deployment: it mounts
 `./assets` read-only at `/assets`, persists `cg-data` at `/data`, and adds
 container hardening (`read_only` root filesystem, bounded `/tmp`,
-`cap_drop: ALL`, `no-new-privileges`, and `pids_limit`). Operators start it
-with their own retail archives present:
+`cap_drop: ALL`, `no-new-privileges`, and `pids_limit`). It passes
+`CG_SERVER_ADMIN_PASSWORD` through when the operator sets it; omitting the
+variable disables admin authentication. Operators can start it with their own
+retail archives present:
 
 ```bash
-docker compose up -d
+CG_SERVER_ADMIN_PASSWORD='choose-a-strong-password' docker compose up -d
 # with ./assets containing Cgold.pff and Resource.pff
 ```
 
@@ -511,7 +528,8 @@ All work packages in `server/` must pass these automated checks before handoff:
      lobby test, modern-capability gate and legacy `sync_mode` rejection
      tests, unanimous-ready START gate test, running-lobby lane rejoin and
      last-player-exit reset tests, optional lobby password accept/reject
-     test, first-run setup + session cookie auth test, MCP Bearer token
+     test, environment-configured login + session cookie auth test,
+     unauthenticated-mode legacy-hash scrub test, MCP Bearer token
      scope enforcement test, and MCP `create_mission` -> `place_unit` ->
      `validate_mission` -> `save_mission` end-to-end test).
 3. **`server/web/`**:

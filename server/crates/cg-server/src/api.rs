@@ -1,5 +1,5 @@
 //! Axum REST + WebSocket surface (spec §4.4). Routes are split into a
-//! public set (health/setup/login) and a session-protected set; `/mcp`
+//! public set (health/status/login) and a session-protected set; `/mcp`
 //! authenticates separately via scoped Bearer tokens.
 //!
 //! Handler groups live in sibling submodules: `catalog` (mission/unit/
@@ -57,7 +57,6 @@ pub fn build_router(state: S) -> Router {
     let public = Router::new()
         .route("/api/health", get(health))
         .route("/api/setup/status", get(setup_status))
-        .route("/api/setup", post(setup))
         .route("/api/auth/login", post(login));
 
     // The retail archives are tens of MB — far over axum's 2 MB default
@@ -111,7 +110,7 @@ pub fn build_router(state: S) -> Router {
         .with_state(state.clone());
 
     // Static SPA bundle (when present) with index fallback; otherwise a
-    // built-in first-run setup/login page so visitors never hit a bare 404.
+    // built-in login/asset-setup page so visitors never hit a bare 404.
     let mut has_spa = false;
     if let Some(dir) = web_dir(&state) {
         let index = dir.join("index.html");
@@ -144,16 +143,16 @@ fn web_dir(state: &AppState) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Session guard for all protected routes. While setup is incomplete
-/// (no admin password), protected routes answer 428 so the UI can route
-/// to the wizard.
+/// Session guard for all protected routes. When no environment-supplied
+/// admin credential exists, authentication is disabled and the routes are
+/// intentionally open; otherwise a valid admin session is required.
 async fn session_guard(
     State(state): State<S>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
     if !state.password_set() {
-        return err(StatusCode::PRECONDITION_REQUIRED, "setup required");
+        return next.run(req).await;
     }
     match auth::session_cookie(req.headers()) {
         Some(tok) if state.sessions.valid(&tok) => next.run(req).await,
@@ -225,66 +224,31 @@ fn same_origin_request(headers: &HeaderMap) -> bool {
 async fn health(State(state): State<S>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
-        "mode": if state.password_set() { "ready" } else { "setup" },
+        "mode": if state.assets_ready() { "ready" } else { "setup" },
         "assets": state.assets_ready(),
     }))
 }
 
 async fn setup_status(State(state): State<S>, headers: HeaderMap) -> Json<serde_json::Value> {
-    // This endpoint is necessarily reachable before authentication during
-    // first-run setup, so do not disclose host filesystem layout there. The
+    // This endpoint is reachable before authentication so the login/asset
+    // gate can render, so do not disclose host filesystem layout there. The
     // path remains available to an authenticated administrator for settings
     // and diagnostics.
-    let authenticated = auth::session_cookie(&headers)
-        .map(|token| state.sessions.valid(&token))
-        .unwrap_or(false);
+    let authenticated = !state.password_set()
+        || auth::session_cookie(&headers)
+            .map(|token| state.sessions.valid(&token))
+            .unwrap_or(false);
     let asset_dir = if authenticated {
         state.asset_dir.lock().unwrap().clone()
     } else {
         None
     };
     Json(serde_json::json!({
-        "needs_password": !state.password_set(),
+        "auth_required": state.password_set(),
         "assets_present": state.assets_ready(),
         "asset_dir": asset_dir,
-        "needs_setup": !state.password_set() || !state.assets_ready(),
+        "needs_setup": !state.assets_ready(),
     }))
-}
-
-#[derive(Deserialize)]
-struct SetupBody {
-    password: String,
-}
-
-async fn setup(
-    State(state): State<S>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(body): Json<SetupBody>,
-) -> Response {
-    if state.password_set() {
-        return err(StatusCode::CONFLICT, "admin password already set");
-    }
-    if body.password.len() < 8 {
-        return err(StatusCode::BAD_REQUEST, "password must be at least 8 characters");
-    }
-    match auth::hash_password(&body.password) {
-        Ok(password_hash) => match state.set_password(password_hash) {
-            Ok(()) => {
-                state.audit_with_metadata(
-                    "admin",
-                    "admin",
-                    "setup",
-                    None,
-                    None,
-                    Some(peer),
-                    "admin password set".into(),
-                );
-                Json(serde_json::json!({"ok": true})).into_response()
-            }
-            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        },
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
 }
 
 /// Upload one retail archive (`?name=cgold|resource` or the raw filename).
@@ -298,9 +262,9 @@ async fn setup_assets(
     AxumPath(name): AxumPath<String>,
     body: axum::body::Body,
 ) -> Response {
-    // Before setup this endpoint is open (part of first-run wizard); once
-    // an admin password exists it requires a valid session like every
-    // other protected route — archives are never anonymously writable.
+    // Archive writes follow the same optional authentication policy as the
+    // rest of the admin plane: when a credential is configured they require
+    // an admin session; when authentication is disabled they are open.
     if state.password_set() {
         match auth::session_cookie(&headers) {
             Some(tok) if state.sessions.valid(&tok) => {}
@@ -431,7 +395,7 @@ async fn login(
     Json(body): Json<LoginBody>,
 ) -> Response {
     if !state.password_set() {
-        return err(StatusCode::PRECONDITION_REQUIRED, "setup required");
+        return Json(serde_json::json!({"ok": true, "auth_required": false})).into_response();
     }
     if let Err(retry_after) = state.login_throttle.check(peer.ip()) {
         let mut response = err(
@@ -443,9 +407,9 @@ async fn login(
         }
         return response;
     }
-    let Some(password_hash) = state.admin_password_hash() else {
-        return err(StatusCode::PRECONDITION_REQUIRED, "setup required");
-    };
+    let password_hash = state
+        .admin_password_hash()
+        .expect("password_set implies a runtime admin password hash");
     let permit = state
         .password_verify_permits
         .acquire()

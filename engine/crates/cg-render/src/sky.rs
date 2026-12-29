@@ -1126,7 +1126,7 @@ pub fn sun_flare_glare_level(
 /// Expand one ghost's mutable scale seed into the four screen corners written
 /// by `billboard_quad_setup` (`00458472`). The return order is the oracle write
 /// order shared with the celestial billboard.
-fn sun_flare_quad_corners(
+pub fn sun_flare_quad_corners(
     center_x8: i32,
     center_y8: i32,
     scale_seed: i32,

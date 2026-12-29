@@ -103,6 +103,7 @@ pub(crate) fn render_scene_offscreen(
             source_width: width as i32,
             source_height: height as i32,
         },
+        0.0,
         terrain,
         scene,
         clouds,

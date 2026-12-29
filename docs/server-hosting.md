@@ -19,9 +19,9 @@ The proxy must:
 
 Pass `--secure-cookies` only when HTTPS is terminated in front of the server. It marks the session cookie `Secure` and emits HSTS. Do not enable it for direct plain-HTTP local access: browsers will not send a `Secure` cookie over plain HTTP, so the login session will not persist.
 
-Do not expose a fresh instance publicly while first-run setup is unclaimed. For unattended or public deployments, set `CG_SERVER_ADMIN_PASSWORD` before startup. It must be at least eight characters, is hashed into process memory rather than written to `server.json`, and supplies the admin credential for the lifetime of that process, overriding any persisted admin password. It remains visible through normal environment/process inspection, so prefer Docker, Kubernetes, or another secret manager's protected injection rather than putting it in a shell history or committed file. MCP clients still authenticate with scoped Bearer tokens created in the admin UI.
+`CG_SERVER_ADMIN_PASSWORD` optionally enables admin authentication. When set, it must be at least eight characters, is hashed into process memory rather than written to `server.json`, and supplies the admin credential for the lifetime of that process. When unset or empty, startup proceeds with admin authentication disabled: the admin REST API, WebSockets, settings, archive upload, and token administration are unauthenticated. There is no interactive password-claim flow, and a legacy `admin_password_hash` in `server.json` is ignored and removed when the state file is loaded. The environment value remains visible through normal environment/process inspection, so prefer Docker, Kubernetes, or another secret manager's protected injection rather than putting it in a shell history or committed file. MCP clients still authenticate with scoped Bearer tokens created in the admin UI; those tokens can be created by anyone able to reach the admin plane while authentication is disabled.
 
-The persistent data directory contains admin/session/token hashes, the audit log, and edited missions. Protect that volume or directory with normal host permissions; do not publish it through an unrelated web server.
+The persistent data directory contains session/token hashes, the audit log, and edited missions. Protect that volume or directory with normal host permissions; do not publish it through an unrelated web server.
 
 ## Docker
 
@@ -33,6 +33,8 @@ A minimal published-image service definition looks like this:
 services:
   cg-server:
     image: ghcr.io/patrickelam/comanche-gold-rust/cg-server:latest
+    environment:
+      CG_SERVER_ADMIN_PASSWORD: ${CG_SERVER_ADMIN_PASSWORD-}
     ports:
       - "8080:8080/tcp"   # keep private to the proxy/server; do not publish directly
       - "7777:7777/tcp"

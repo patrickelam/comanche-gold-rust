@@ -57,11 +57,10 @@ fn cleanup_asset_upload_fragments(data_dir: &std::path::Path) {
 
 pub struct AppState {
     pub config: ServerConfig,
-    /// Persisted `server.json` (password hash + token hashes).
+    /// Persisted `server.json` (token hashes and server settings).
     data: Mutex<ServerData>,
-    /// Process-lifetime admin credential override supplied by production
-    /// deployment configuration. Kept separate so later `server.json` writes
-    /// never persist it accidentally.
+    /// Process-lifetime admin credential supplied by deployment configuration.
+    /// Kept separate so `server.json` writes never persist it accidentally.
     runtime_admin_password_hash: Mutex<Option<String>>,
     /// Retail archives; `None` until both PFFs are present (setup mode).
     vault: Mutex<Option<AssetVault>>,
@@ -161,27 +160,17 @@ impl AppState {
 
     pub fn password_set(&self) -> bool {
         self.runtime_admin_password_hash.lock().unwrap().is_some()
-            || self.data.lock().unwrap().admin_password_hash.is_some()
     }
 
-    pub fn set_password(&self, password_hash: String) -> std::io::Result<()> {
-        let mut server_data = self.data.lock().unwrap();
-        server_data.admin_password_hash = Some(password_hash);
-        server_data.save(&self.config.data_dir)
-    }
-
-    /// Install a process-lifetime credential override. Unlike `set_password`,
-    /// this never enters `ServerData`, so token/settings persistence cannot
-    /// write the deployment-supplied hash back to disk.
+    /// Install the process-lifetime credential. This never enters
+    /// `ServerData`, so token/settings persistence cannot write the
+    /// deployment-supplied hash back to disk.
     pub fn set_runtime_admin_password_hash(&self, password_hash: String) {
         *self.runtime_admin_password_hash.lock().unwrap() = Some(password_hash);
     }
 
     pub fn admin_password_hash(&self) -> Option<String> {
-        if let Some(hash) = self.runtime_admin_password_hash.lock().unwrap().clone() {
-            return Some(hash);
-        }
-        self.data.lock().unwrap().admin_password_hash.clone()
+        self.runtime_admin_password_hash.lock().unwrap().clone()
     }
 
     pub fn tokens(&self) -> Vec<TokenRecord> {
@@ -370,18 +359,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_admin_password_is_not_persisted() {
+    fn runtime_admin_password_is_not_persisted_and_legacy_hash_is_scrubbed() {
         let dir = std::env::temp_dir().join(format!(
             "cgserver-runtime-auth-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            ServerData::path(&dir),
+            r#"{"admin_password_hash":"legacy-hash","mcp_connection_log":false}"#,
+        )
+        .unwrap();
+
         let state = AppState::init(ServerConfig {
             data_dir: dir.clone(),
             assets_dir: Some(dir.join("missing-assets")),
             ..ServerConfig::default()
         });
         assert!(!state.password_set());
+        assert_eq!(state.admin_password_hash(), None);
+        let scrubbed = std::fs::read_to_string(ServerData::path(&dir)).unwrap();
+        assert!(!scrubbed.contains("admin_password_hash"), "{scrubbed}");
+        assert!(!scrubbed.contains("legacy-hash"), "{scrubbed}");
+
         state.set_runtime_admin_password_hash("runtime-hash".into());
         assert!(state.password_set());
         assert_eq!(state.admin_password_hash().as_deref(), Some("runtime-hash"));
@@ -389,8 +390,9 @@ mod tests {
         // Force a server.json write through an unrelated settings path; the
         // runtime credential must remain process-only even then.
         state.set_mcp_connection_log(true).unwrap();
-        let persisted = ServerData::load(&dir);
-        assert_eq!(persisted.admin_password_hash, None);
+        let persisted = std::fs::read_to_string(ServerData::path(&dir)).unwrap();
+        assert!(!persisted.contains("runtime-hash"), "{persisted}");
+        assert!(!persisted.contains("admin_password_hash"), "{persisted}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

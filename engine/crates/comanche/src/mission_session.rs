@@ -917,6 +917,19 @@ impl MissionSession {
             + panel_slide
     }
 
+    /// Pilot-eye aperture height for world projection. Chin-window layouts
+    /// clip the extended aperture but keep the unextended aperture as the
+    /// optical reference; every other viewport uses its clipped height.
+    pub(crate) fn optical_aperture_height(&self, clipped_aperture_height: i32) -> i32 {
+        if self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT
+            && crate::cockpit_custom::aperture_extends_to_frame_bottom(self.cockpit_style)
+        {
+            self.unextended_aperture_height()
+        } else {
+            clipped_aperture_height
+        }
+    }
+
     /// Fill never-written holes in the chin-window aperture extension rows.
     /// The voxel fan leaves zero bytes in columns whose rays terminate
     /// early, so transparent lower-panel openings would otherwise show raw
@@ -2812,13 +2825,7 @@ impl FrameSource for MissionSession {
         // to the UNEXTENDED aperture center: the fan zero-point is a property
         // of the pilot eye, not of the clipped region, so extension rows
         // continue the scanline fan without re-sloping the overlap.
-        let aperture_extended = self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT
-            && crate::cockpit_custom::aperture_extends_to_frame_bottom(self.cockpit_style);
-        let projection_center_h = if aperture_extended {
-            self.unextended_aperture_height()
-        } else {
-            world_viewport.h
-        };
+        let projection_center_h = self.optical_aperture_height(world_viewport.h);
         let live_center = projection_center_h / 2;
         let render_cam = Camera {
             x: self.cam.x,
@@ -3988,6 +3995,7 @@ impl FrameSource for MissionSession {
                     viewport_y: world_viewport.y,
                     viewport_width: world_viewport.w,
                     viewport_height: world_viewport.h,
+                    optical_viewport_height: projection_center_h,
                 }
             });
             let project_gpu_target = |world_x: i64, world_y: i64, world_z: i64| {
@@ -5093,6 +5101,12 @@ impl FrameSource for MissionSession {
                 self.gpu_fxaa,
             ));
         }
+        let world_viewport = self.world_viewport_rect();
+        let optical_viewport_height = self.optical_aperture_height(world_viewport.h);
+        let center_offset_ndc = crate::mission_gpu::projection::aperture_center_offset_ndc(
+            world_viewport.h,
+            optical_viewport_height,
+        );
         let scene = self.extract_gpu_scene();
         let mut result = self
             .gpu_renderer
@@ -5104,6 +5118,7 @@ impl FrameSource for MissionSession {
                 encoder,
                 target,
                 viewport,
+                center_offset_ndc,
                 &self.terrain,
                 &scene,
                 self.clouds.as_ref(),

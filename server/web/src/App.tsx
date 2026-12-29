@@ -35,10 +35,6 @@ export default function App() {
     try {
       const statusResponse = await api.setupStatus();
       setStatus(statusResponse);
-      if (statusResponse.needs_password) {
-        setAuthed(false);
-        return;
-      }
       await api.me();
       setAuthed(true);
       refreshLibrary();
@@ -54,8 +50,14 @@ export default function App() {
   if (authed === null) {
     return <div className="flex h-full items-center justify-center text-neutral-500">…</div>;
   }
-  if (!authed) {
-    return <Gate status={status ?? { needs_password: false, assets_present: false, asset_dir: null, needs_setup: true }} onDone={() => void checkAuth()} />;
+  if (!authed || status?.needs_setup) {
+    return (
+      <Gate
+        status={status ?? { auth_required: false, assets_present: false, asset_dir: null, needs_setup: true }}
+        authed={authed}
+        onDone={() => void checkAuth()}
+      />
+    );
   }
 
   return (
@@ -82,15 +84,20 @@ export default function App() {
           ))}
         </nav>
         <div className="flex-1" />
+        {status && !status.auth_required && (
+          <span className="text-xs text-amber-400">admin auth disabled</span>
+        )}
         {!status?.assets_present && (
           <span className="text-xs text-amber-400">assets missing — setup mode</span>
         )}
-        <button
-          onClick={() => void api.logout().then(() => setAuthed(false))}
-          className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-400"
-        >
-          log out
-        </button>
+        {status?.auth_required && (
+          <button
+            onClick={() => void api.logout().then(() => setAuthed(false))}
+            className="rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-400"
+          >
+            log out
+          </button>
+        )}
       </header>
 
       {error && (

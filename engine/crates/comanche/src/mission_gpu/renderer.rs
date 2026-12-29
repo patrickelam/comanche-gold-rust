@@ -10,6 +10,7 @@ pub(crate) struct GpuWorldRenderer {
     pub(crate) object_opaque_pipeline: wgpu::RenderPipeline,
     pub(crate) object_transparent_pipeline: wgpu::RenderPipeline,
     pub(crate) cloud_pipeline: wgpu::RenderPipeline,
+    pub(crate) glare_pipeline: wgpu::RenderPipeline,
     pub(crate) bind_group_layout: wgpu::BindGroupLayout,
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) tads_uniform_buffer: wgpu::Buffer,
@@ -108,6 +109,7 @@ struct CameraUniforms {
     light: vec4<f32>,
     cloud: vec4<f32>,
     detail: vec4<f32>,
+    aperture: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
 @group(0) @binding(1) var terrain_tex: texture_2d<u32>;
@@ -521,7 +523,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
     let direction = normalize(
         uniforms.forward.xyz +
         uniforms.right.xyz * (input.uv.x / uniforms.right.w) +
-        uniforms.up.xyz * (input.uv.y / uniforms.up.w)
+        uniforms.up.xyz * ((input.uv.y - uniforms.aperture.x) / uniforms.up.w)
     );
     let camera = uniforms.camera.xyz;
     let max_distance = uniforms.camera.w;
@@ -711,6 +713,9 @@ struct CameraUniforms {
     sky: vec4<f32>,
     misc: vec4<f32>,
     light: vec4<f32>,
+    cloud: vec4<f32>,
+    detail: vec4<f32>,
+    aperture: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
 @group(0) @binding(2) var palette_tex: texture_2d<f32>;
@@ -779,7 +784,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.position = vec4<f32>(
         input.position.x * uniforms.right.w,
-        input.position.y * uniforms.up.w,
+        input.position.y * uniforms.up.w + uniforms.aperture.x * z,
         z * z / uniforms.forward.w,
         z
     );
@@ -883,6 +888,8 @@ struct CameraUniforms {
     misc: vec4<f32>,
     light: vec4<f32>,
     cloud: vec4<f32>,
+    detail: vec4<f32>,
+    aperture: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
 @group(0) @binding(10) var cloud_tex: texture_2d<u32>;
@@ -950,7 +957,7 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
     let direction = normalize(
         uniforms.forward.xyz +
         uniforms.right.xyz * (input.uv.x / uniforms.right.w) +
-        uniforms.up.xyz * (input.uv.y / uniforms.up.w)
+        uniforms.up.xyz * ((input.uv.y - uniforms.aperture.x) / uniforms.up.w)
     );
     if abs(direction.z) <= 0.00001 {
         return no_cloud_output();
@@ -989,6 +996,61 @@ fn fs_main(input: VertexOutput) -> FragmentOutput {
     out.color = vec4<f32>(linear_output(cloud_filter.rgb), cloud_filter.a);
     out.depth = clamp(planar_depth / uniforms.forward.w, 0.0, 1.0);
     return out;
+}
+"#;
+
+    // Full-screen sun-glare composite. The oracle applies the flare glare row
+    // as a whole-viewport shade-table remap after world/object rendering. GPU
+    // passes cannot read back the destination as a palette index, so this
+    // source-over fog-colored layer uses the same row-to-alpha approximation
+    // as the object hi-color filter path.
+    const GLARE_SHADER: &'static str = r#"
+struct CameraUniforms {
+    camera: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    forward: vec4<f32>,
+    fog: vec4<f32>,
+    sky: vec4<f32>,
+    misc: vec4<f32>,
+    light: vec4<f32>,
+    cloud: vec4<f32>,
+    detail: vec4<f32>,
+    aperture: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> uniforms: CameraUniforms;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var out: VertexOutput;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    return out;
+}
+
+fn linear_output(color: vec3<f32>) -> vec3<f32> {
+    if uniforms.misc.x > 0.5 {
+        return pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    return color;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let row = clamp(uniforms.aperture.y, 0.0, 63.0);
+    let weight = max((row - 32.0) * 8.0 - 1.0, 0.0) / 255.0;
+    if row <= 32.0 || weight <= 0.002 {
+        discard;
+    }
+    return vec4<f32>(linear_output(uniforms.fog.rgb), weight);
 }
 "#;
 
@@ -1111,7 +1173,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(160),
+                        min_binding_size: wgpu::BufferSize::new(176),
                     },
                     count: None,
                 },
@@ -1233,6 +1295,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let cloud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("comanche_gpu_cloud_shader"),
             source: wgpu::ShaderSource::Wgsl(Self::CLOUD_SHADER.into()),
+        });
+        let glare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("comanche_gpu_glare_shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::GLARE_SHADER.into()),
         });
         let object_depth_stencil = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
@@ -1392,6 +1458,38 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }),
             multiview: None,
         });
+        let glare_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("comanche_gpu_glare_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &glare_shader,
+                entry_point: "vs_main",
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &glare_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+        });
         let (fxaa_pipeline, fxaa_bind_group_layout, fxaa_sampler) = if fxaa_enabled {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("comanche_gpu_fxaa_bind_group_layout"),
@@ -1465,13 +1563,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         };
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("comanche_gpu_world_uniforms"),
-            size: 160,
+            size: 176,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let tads_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("comanche_gpu_tads_uniforms"),
-            size: 160,
+            size: 176,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1601,6 +1699,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             object_opaque_pipeline,
             object_transparent_pipeline,
             cloud_pipeline,
+            glare_pipeline,
             bind_group_layout,
             uniform_buffer,
             tads_uniform_buffer,

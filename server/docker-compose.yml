@@ -5,6 +5,9 @@ services:
       context: ..
       dockerfile: server/Dockerfile
     image: cg-server:latest
+    environment:
+      # Optional. When unset or empty, admin authentication is disabled.
+      CG_SERVER_ADMIN_PASSWORD: ${CG_SERVER_ADMIN_PASSWORD-}
     ports:
       - "8080:8080/tcp"   # admin REST + web SPA + MCP
       - "7777:7777/tcp"   # game protocol

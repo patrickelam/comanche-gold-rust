@@ -1,5 +1,5 @@
-// First-run setup + login gate (spec §5 view 1): admin password wizard,
-// Cgold.pff/Resource.pff status + drag-and-drop upload, then login.
+// Login + asset-setup gate (spec §5 view 1): optional environment-configured
+// admin credential, then Cgold.pff/Resource.pff status + drag-and-drop upload.
 // Every action shows progress + success feedback — uploads are large
 // (59/152 MB) and used to look dead mid-transfer.
 
@@ -9,6 +9,7 @@ import type { SetupStatus } from "../types";
 
 interface Props {
   status: SetupStatus;
+  authed: boolean;
   onDone: () => void;
 }
 
@@ -43,9 +44,8 @@ function uploadWithProgress(assetKind: "cgold" | "resource", file: File, onPerce
   });
 }
 
-export default function Gate({ status, onDone }: Props) {
+export default function Gate({ status, authed, onDone }: Props) {
   const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -56,7 +56,6 @@ export default function Gate({ status, onDone }: Props) {
   });
   const dragCounter = useRef<Record<string, number>>({});
 
-  const needsPassword = uploaded.needs_password;
   const needsAssets = !uploaded.assets_present;
 
   const doUpload = async (assetKind: "cgold" | "resource", file: File) => {
@@ -75,26 +74,10 @@ export default function Gate({ status, onDone }: Props) {
           ? `${file.name} uploaded — all assets present`
           : `${file.name} uploaded — upload the other archive to finish`,
       );
+      if (setupStatus.assets_present && authed) onDone();
     } catch (error) {
       setUploads((uploadStates) => ({ ...uploadStates, [assetKind]: { phase: "idle" } }));
       setError(error instanceof Error ? error.message : "upload failed");
-    }
-  };
-
-  const submitPassword = async () => {
-    setError(null);
-    setNotice(null);
-    if (password.length < 8) return setError("Password must be at least 8 characters");
-    if (password !== confirmPassword) return setError("Passwords do not match");
-    setBusy(true);
-    try {
-      await api.setup(password);
-      setNotice("Admin password saved — signing you in…");
-      onDone();
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "setup failed");
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -116,9 +99,12 @@ export default function Gate({ status, onDone }: Props) {
   const Drop = ({ assetKind, label }: { assetKind: "cgold" | "resource"; label: string }) => {
     const uploadState = uploads[assetKind];
     const uploading = uploadState.phase === "uploading";
+    const uploadDisabled = uploading || !authed;
     return (
       <label
-        className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded border-2 border-dashed p-4 text-xs transition-colors ${
+        className={`flex flex-col items-center justify-center gap-1 rounded border-2 border-dashed p-4 text-xs transition-colors ${
+          uploadDisabled ? "cursor-not-allowed opacity-70" : "cursor-pointer"
+        } ${
           uploading
             ? "border-sky-500 bg-sky-950/30"
             : uploadState.phase === "done"
@@ -137,7 +123,7 @@ export default function Gate({ status, onDone }: Props) {
           event.preventDefault();
           dragCounter.current[assetKind] = 0;
           const droppedFile = event.dataTransfer.files?.[0];
-          if (droppedFile && !uploading) void doUpload(assetKind, droppedFile);
+          if (droppedFile && !uploadDisabled) void doUpload(assetKind, droppedFile);
         }}
       >
         <span className="font-semibold">{label}</span>
@@ -157,12 +143,12 @@ export default function Gate({ status, onDone }: Props) {
         ) : uploadState.phase === "done" ? (
           <span className="text-emerald-400">✓ {uploadState.file} uploaded</span>
         ) : (
-          <span className="text-neutral-500">drop file or click to browse</span>
+          <span className="text-neutral-500">{authed ? "drop file or click to browse" : "log in to upload"}</span>
         )}
         <input
           type="file"
           className="hidden"
-          disabled={uploading}
+          disabled={uploadDisabled}
           onChange={(event) => {
             const selectedFile = event.target.files?.[0];
             event.target.value = "";
@@ -177,10 +163,16 @@ export default function Gate({ status, onDone }: Props) {
     <div className="mx-auto mt-24 w-full max-w-md rounded border border-neutral-800 bg-neutral-900 p-6">
       <h1 className="mb-4 text-lg font-bold text-emerald-400">Comanche Gold Server</h1>
 
+      {!uploaded.auth_required && (
+        <p className="mb-4 rounded border border-amber-800 bg-amber-950/40 p-2 text-xs text-amber-300">
+          Admin authentication is disabled because <code>CG_SERVER_ADMIN_PASSWORD</code> is unset.
+        </p>
+      )}
+
       {needsAssets && (
         <div className="mb-4">
           <p className="mb-2 text-sm text-neutral-300">
-            Retail archives not found. Mount <code>/assets</code> or upload
+            Retail archives not found. Mount <code>/assets</code> before startup, or upload
             <code> Cgold.pff</code> and <code>Resource.pff</code> from your game install:
           </p>
           <div className="grid grid-cols-2 gap-2">
@@ -190,32 +182,8 @@ export default function Gate({ status, onDone }: Props) {
         </div>
       )}
 
-      {needsPassword ? (
-        <div className="space-y-3">
-          <p className="text-sm text-neutral-300">First run: set the admin password.</p>
-          <input
-            type="password"
-            placeholder="Admin password (≥ 8 chars)"
-            className="w-full rounded border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-          />
-          <input
-            type="password"
-            placeholder="Confirm password"
-            className="w-full rounded border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm"
-            value={confirmPassword}
-            onChange={(event) => setConfirmPassword(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && void submitPassword()}
-          />
-          <button
-            disabled={busy}
-            onClick={() => void submitPassword()}
-            className="w-full rounded bg-emerald-600 py-2 text-sm font-semibold hover:bg-emerald-500 disabled:opacity-50"
-          >
-            {busy ? "Saving…" : "Complete Setup"}
-          </button>
-        </div>
+      {authed ? (
+        <p className="text-sm text-emerald-300">Signed in. Upload the missing retail archives to finish setup.</p>
       ) : (
         <div className="space-y-3">
           <input

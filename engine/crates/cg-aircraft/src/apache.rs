@@ -69,6 +69,7 @@ pub fn profile() -> VehicleProfile {
         // 30mm-class guns report with the heavier GUN.WAV; 20mm and under
         // keep the stock CANNON.WAV.
         cannon_sound: "GUN.WAV",
+        default_cannon_rounds: Some(1200),
         store_caps,
         default_ordnance_loadout: max_hellfires_then_rockets(16, store_caps),
         cannon_fire_control_refresh_period: 1,

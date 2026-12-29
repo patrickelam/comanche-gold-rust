@@ -205,6 +205,15 @@ pub(crate) fn gpu_viewport_point(position: [f32; 3], focal_x: f32, focal_y: f32,
     ]
 }
 
+pub(crate) fn aperture_center_offset_ndc(
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) -> f32 {
+    let viewport_height = viewport_height.max(1);
+    let optical_viewport_height = optical_viewport_height.clamp(0, viewport_height);
+    1.0 - optical_viewport_height as f32 / viewport_height as f32
+}
+
 /// CPU half of the GPU object camera projection for world-anchored overlay
 /// points. The indexed HUD is drawn before the shell scales it, so this
 /// projection returns source-framebuffer coordinates inside the same world
@@ -223,6 +232,7 @@ pub(crate) struct GpuObjectProjection {
     pub(crate) viewport_y: i32,
     pub(crate) viewport_width: i32,
     pub(crate) viewport_height: i32,
+    pub(crate) optical_viewport_height: i32,
 }
 
 impl GpuObjectProjection {
@@ -253,9 +263,13 @@ impl GpuObjectProjection {
             viewport_width,
             viewport_height,
         );
+        let center_offset_ndc = aperture_center_offset_ndc(
+            self.viewport_height,
+            self.optical_viewport_height,
+        );
         Some((
             self.viewport_x as f32 + projected[0],
-            self.viewport_y as f32 + projected[1],
+            self.viewport_y as f32 + projected[1] - center_offset_ndc * viewport_height * 0.5,
             depth,
         ))
     }

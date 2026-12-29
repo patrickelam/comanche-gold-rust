@@ -1,5 +1,5 @@
 //! Server configuration (CLI flags) and the persisted `server.json` state
-//! (admin password hash, MCP token hashes) under the data directory.
+//! (MCP token hashes and server settings) under the data directory.
 
 use crate::proto::Modifiers;
 use serde::{Deserialize, Serialize};
@@ -121,9 +121,6 @@ impl Default for LobbyDefaults {
 /// Persisted `<data>/server.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerData {
-    /// Argon2id PHC string; `None` until first-run setup completes.
-    #[serde(default)]
-    pub admin_password_hash: Option<String>,
     #[serde(default)]
     pub tokens: Vec<TokenRecord>,
     #[serde(default)]
@@ -145,13 +142,28 @@ impl ServerData {
 
     pub fn load(data_dir: &Path) -> Self {
         let path = Self::path(data_dir);
+        let mut legacy_admin_hash_present = false;
         let mut data: Self = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|contents| serde_json::from_str(&contents).ok())
+            .and_then(|contents| {
+                let mut value: serde_json::Value = serde_json::from_str(&contents).ok()?;
+                let legacy_hash_in_file = value
+                    .as_object_mut()
+                    .is_some_and(|object| object.remove("admin_password_hash").is_some());
+                let parsed = serde_json::from_value(value).ok()?;
+                legacy_admin_hash_present = legacy_hash_in_file;
+                Some(parsed)
+            })
             .unwrap_or_default();
         data.lobby_defaults.sync_mode = "modern".into();
         if crate::proto::validate_death_policy(&data.lobby_defaults.modifiers.death_policy).is_err() {
             data.lobby_defaults.modifiers.death_policy = "manual_respawn".into();
+        }
+        // The interactive-setup credential is a legacy format. It is neither
+        // honored nor carried forward; rewriting the valid document removes
+        // the obsolete hash while preserving tokens and server settings.
+        if legacy_admin_hash_present {
+            let _ = data.save(data_dir);
         }
         data
     }

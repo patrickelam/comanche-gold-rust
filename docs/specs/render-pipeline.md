@@ -703,6 +703,33 @@ deliberate non-oracle correction path with higher-precision frame
 constants; it cannot be treated as a fidelity repair to the byte-decoded
 oracle chain.
 
+The visible cost of those integer quanta is resolution-dependent. At the
+default angular zoom the horizontal quantum is `q = floor(2^17 / width)`;
+its relative error therefore grows approximately linearly with width,
+while the number of screen rows and columns over which a one-quantum shear
+or focal error accumulates also grows. At 1900×1200 the default-FOV chain
+has `q = 68` against an ideal value of about 68.985: terrain vertical focal
+and object horizontal focal are both about 963.8 px, while the independent
+object vertical focal is about 950.0 px, a static x/y focal mismatch of
+about 1.45%. One final integer quantum corresponds approximately to these
+screen-edge displacements:
+
+| resolution | `a2` vertical shear at side edge | `b2` horizontal shear at bottom | one-`S` vertical focal error at vertical edge |
+|---:|---:|---:|---:|
+| 320×200 | 0.20 px | 0.78 px | 0.12 px |
+| 640×480 | 0.78 px | 1.88 px | 0.59 px |
+| 1024×768 | 2.00 px | 3.00 px | 1.50 px |
+| 1900×1200 | 6.99 px | 4.69 px | 4.41 px |
+
+The polygon shear chain retains the raw fractional coefficient, while the
+terrain chain arithmetic-shifts that coefficient right by eight before use.
+Terrain therefore rounds the horizontal shear to a whole 8.8 quantum per
+scanline; object and terrain shear can diverge by almost `height/256` px at
+the bottom of the aperture (about 4.69 px at 1200 rows) even before the
+larger integer dead-zone/cliff response is considered. High resolution does
+not create new oracle arithmetic, but it makes the arithmetic's truncation
+error visible at modern pixel scales.
+
 ## Byte-level projection and trig facts
 
 Confidence: [BYTES] for the instruction dataflow; [INFER] for naming the

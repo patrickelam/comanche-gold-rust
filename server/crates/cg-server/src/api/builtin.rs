@@ -1,9 +1,8 @@
-//! Built-in first-run page served when no web bundle (`web/dist`) is
-//! present — e.g. a server built and run without Node. Mirrors the SPA
-//! `Gate` view: setup-status check, optional PFF upload, admin password
-//! creation (first run only), then login. Once a session exists the page
-//! shows a minimal ready/status panel; the full console still requires
-//! the built SPA.
+//! Built-in login/asset-setup page served when no web bundle (`web/dist`)
+//! is present — e.g. a server built and run without Node. Mirrors the SPA
+//! `Gate` view: optional environment-configured admin login, then optional
+//! PFF upload. Once authentication/assets are satisfied the page shows a
+//! minimal ready/status panel; the full console still requires the built SPA.
 
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -46,21 +45,16 @@ const PAGE: &str = r##"<!doctype html>
 <body>
 <div class="card">
   <h1>Comanche Gold Server</h1>
-  <div id="setupView" class="hidden">
-    <div id="assetBox">
-      <p>Retail archives not found. Place <code>Cgold.pff</code> and
-      <code>Resource.pff</code> from your game install:</p>
-      <label class="drop" id="dropCgold">Cgold.pff — drop file or click
-        <input type="file" id="fileCgold" class="hidden"></label>
-      <label class="drop" id="dropResource">Resource.pff — drop file or click
-        <input type="file" id="fileResource" class="hidden"></label>
-      <div id="uploadStatus" class="dim"></div>
-    </div>
-    <p class="dim" style="margin-top:1rem">First run: choose an admin password
-    (8+ characters). This can only be set once.</p>
-    <input type="password" id="pw" placeholder="Admin password" autocomplete="new-password">
-    <input type="password" id="pw2" placeholder="Confirm password" autocomplete="new-password">
-    <button id="setupBtn">Complete setup</button>
+  <p id="authWarning" class="dim hidden">Admin authentication is disabled because
+  <code>CG_SERVER_ADMIN_PASSWORD</code> is unset.</p>
+  <div id="assetsView" class="hidden">
+    <p>Retail archives not found. Place <code>Cgold.pff</code> and
+    <code>Resource.pff</code> from your game install:</p>
+    <label class="drop" id="dropCgold">Cgold.pff — drop file or click
+      <input type="file" id="fileCgold" class="hidden"></label>
+    <label class="drop" id="dropResource">Resource.pff — drop file or click
+      <input type="file" id="fileResource" class="hidden"></label>
+    <div id="uploadStatus" class="dim"></div>
   </div>
   <div id="loginView" class="hidden">
     <input type="password" id="lpw" placeholder="Admin password" autocomplete="current-password">
@@ -78,7 +72,7 @@ const PAGE: &str = r##"<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const msg = (t, cls) => { const m=$("msg"); m.textContent=t; m.className=cls||"dim"; };
-const show = (id) => ["setupView","loginView","readyView"].forEach(v=>$(v).classList.toggle("hidden", v!==id));
+const show = (id) => ["assetsView","loginView","readyView"].forEach(v=>$(v).classList.toggle("hidden", v!==id));
 
 async function status(){ const r=await fetch("/api/setup/status"); return r.json(); }
 
@@ -101,28 +95,20 @@ wireDrop("resource","dropResource","fileResource");
 
 async function render(){
   const s=await status();
-  $("assetBox").classList.toggle("hidden", s.assets_present);
-  if(s.needs_password) show("setupView");
-  else show("loginView");
+  $("authWarning").classList.toggle("hidden", s.auth_required);
+  $("logoutBtn").classList.toggle("hidden", !s.auth_required);
+  const me=await fetch("/api/auth/me");
+  if(!me.ok){ show("loginView"); return; }
+  if(!s.assets_present){ show("assetsView"); return; }
+  show("readyView");
+  finish();
 }
-
-$("setupBtn").onclick=async()=>{
-  const p=$("pw").value;
-  if(p.length<8) return msg("Password must be at least 8 characters","err");
-  if(p!==$("pw2").value) return msg("Passwords do not match","err");
-  $("setupBtn").disabled=true;
-  const r=await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:p})});
-  const j=await r.json().catch(()=>({}));
-  $("setupBtn").disabled=false;
-  if(r.ok){ msg("Admin password saved — log in below."); render(); }
-  else msg(j.error||"setup failed","err");
-};
 
 $("loginBtn").onclick=async()=>{
   $("loginBtn").disabled=true;
   const r=await fetch("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("lpw").value})});
   $("loginBtn").disabled=false;
-  if(r.ok){ show("readyView"); finish(); }
+  if(r.ok){ render(); }
   else{ const j=await r.json().catch(()=>({})); msg(j.error||"login failed","err"); }
 };
 $("lpw").addEventListener("keydown",e=>{if(e.key==="Enter")$("loginBtn").click()});

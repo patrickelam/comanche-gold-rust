@@ -84,6 +84,24 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         render_test_frame_sequence_config(&passes, palette, with_tads, sample_count, fxaa)
     }
 
+    fn render_test_frame_with_center_offset(
+        terrain: &Terrain,
+        scene: &GpuScene,
+        palette: &[[u8; 3]; 256],
+        center_offset_ndc: f32,
+    ) -> Option<Vec<u8>> {
+        let passes = [(terrain, scene)];
+        render_test_frame_sequence_full(
+            &passes,
+            palette,
+            false,
+            4,
+            false,
+            center_offset_ndc,
+            false,
+        )
+    }
+
     fn render_test_frame_sequence_config(
         passes: &[(&Terrain, &GpuScene)],
         palette: &[[u8; 3]; 256],
@@ -91,7 +109,9 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         sample_count: u32,
         fxaa: bool,
     ) -> Option<Vec<u8>> {
-        render_test_frame_sequence_full(passes, palette, with_tads, sample_count, fxaa, false)
+        render_test_frame_sequence_full(
+            passes, palette, with_tads, sample_count, fxaa, 0.0, false,
+        )
     }
 
     fn render_test_frame_sequence_full(
@@ -100,6 +120,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         with_tads: bool,
         sample_count: u32,
         fxaa: bool,
+        center_offset_ndc: f32,
         disable_intermediate_rejection: bool,
     ) -> Option<Vec<u8>> {
         let _gpu_lock = gpu_test_lock();
@@ -151,6 +172,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                     &mut encoder,
                     &target,
                     full_viewport,
+                    center_offset_ndc,
                     pass_terrain,
                     pass_scene,
                     None,
@@ -239,6 +261,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             viewport_y: 31,
             viewport_width: 301,
             viewport_height: 181,
+            optical_viewport_height: 181,
         };
         let quarter_cell = WORLD_UNITS_PER_CELL as i64 / 4;
         let target = (
@@ -284,6 +307,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             viewport_y: 0,
             viewport_width: 64,
             viewport_height: 64,
+            optical_viewport_height: 64,
         };
         let at_near_plane = (0, 0, 8 * cell - cell / 4);
         assert!(
@@ -304,6 +328,33 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             None,
             "a point behind the camera is suppressed"
         );
+    }
+
+    #[test]
+    fn gpu_target_projection_uses_unextended_aperture_center() {
+        let cell = WORLD_UNITS_PER_CELL as i64;
+        let projection = super::projection::GpuObjectProjection {
+            camera_x: 0,
+            camera_z: 8 * cell,
+            camera_alt: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 64,
+            viewport_height: 64,
+            optical_viewport_height: 48,
+        };
+        let continuous = projection
+            .project_continuous(0, 0, 0)
+            .expect("straight-ahead target is in front of the camera");
+        assert!(
+            (continuous.0 - 32.0).abs() <= 0.001 && (continuous.1 - 24.0).abs() <= 0.001,
+            "straight-ahead projection must use the unextended aperture center row 24 rather than the extended viewport center row 32: {continuous:?}"
+        );
+        assert_eq!(projection.project(0, 0, 0), Some((32, 24)));
     }
 
     #[test]
@@ -340,6 +391,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: vec![GpuSceneObjectPart {
                 model: Rc::new(centered_billboard_model(1)),
                 x: target.0,
@@ -350,9 +402,13 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                 scale: OBJECT_SCALE,
                 face_offset: 0,
                 world_vertices: None,
+                camera_vertices: None,
             }],
         };
-        let Some(pixels) = render_test_frame(&terrain, &scene, &palette, false) else {
+        let center_offset_ndc = super::projection::aperture_center_offset_ndc(64, 48);
+        let Some(pixels) =
+            render_test_frame_with_center_offset(&terrain, &scene, &palette, center_offset_ndc)
+        else {
             return;
         };
         let projection = super::projection::GpuObjectProjection {
@@ -367,6 +423,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             viewport_y: 0,
             viewport_width: 64,
             viewport_height: 64,
+            optical_viewport_height: 48,
         };
         let (projected_x, projected_y, _) = projection
             .project_continuous(target.0, target.1, target.2)
@@ -499,6 +556,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         let Some(pixels) = render_test_frame(&terrain, &scene, &palette, false) else {
@@ -527,6 +585,205 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             top[..3].iter().any(|&channel| channel != 0),
             "sky pixel should not remain at the black clear color, got {top:?}"
         );
+    }
+
+    #[test]
+    fn gpu_aperture_center_offset_shifts_level_terrain_horizon_by_half_aperture_extension() {
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![8u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        palette[3] = [0, 255, 0];
+        palette[4] = [112, 142, 158];
+        palette[5] = [0, 0, 255];
+        let scene = GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 12 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 2 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            sun_glare_level: 0,
+            objects: Vec::new(),
+        };
+        let Some(centered) = render_test_frame(&terrain, &scene, &palette, false) else {
+            return;
+        };
+        let center_offset_ndc = super::projection::aperture_center_offset_ndc(64, 48);
+        let Some(unextended) =
+            render_test_frame_with_center_offset(&terrain, &scene, &palette, center_offset_ndc)
+        else {
+            return;
+        };
+        let first_terrain_row = |pixels: &[u8]| {
+            (0..64)
+                .find(|row| {
+                    let offset = (row * 64 + 32) * 4;
+                    let red = pixels[offset];
+                    let green = pixels[offset + 1];
+                    let blue = pixels[offset + 2];
+                    green > 32 && green > red.saturating_add(16) && green > blue.saturating_add(16)
+                })
+                .expect("flat terrain must be visible below the horizon")
+        };
+        let centered_row = first_terrain_row(&centered);
+        let unextended_row = first_terrain_row(&unextended);
+        assert!(
+            (28..=34).contains(&centered_row),
+            "zero pitch should put the flat-terrain horizon near the extended viewport center, got row {centered_row}"
+        );
+        assert!(
+            unextended_row < centered_row,
+            "the unextended aperture must move the horizon upward, not downward: centered row {centered_row}, unextended row {unextended_row}"
+        );
+        assert_eq!(
+            centered_row as i32 - unextended_row as i32,
+            8,
+            "the horizon shift must equal half the 16-row aperture extension"
+        );
+    }
+
+    #[test]
+    fn gpu_camera_space_billboard_renders_in_sky_and_is_terrain_depth_occluded() {
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![8u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        palette[3] = [0, 255, 0];
+        palette[4] = [112, 142, 158];
+        palette[5] = [78, 116, 174];
+        palette[250] = [255, 0, 255];
+        let model = Rc::new(centered_billboard_model(250));
+        let camera_card = |center_y: f32| GpuSceneObjectPart {
+            model: model.clone(),
+            x: 8 * WORLD_UNITS_PER_CELL as i64,
+            z: 12 * WORLD_UNITS_PER_CELL as i64,
+            y: 2 * WORLD_UNITS_PER_CELL as i64,
+            entries: Vec::new(),
+            anim_regs: [0; 8],
+            scale: OBJECT_SCALE,
+            face_offset: 0,
+            world_vertices: None,
+            camera_vertices: Some(vec![
+                [-4.0, center_y - 4.0, 50.0],
+                [4.0, center_y - 4.0, 50.0],
+                [4.0, center_y + 4.0, 50.0],
+                [-4.0, center_y + 4.0, 50.0],
+            ]),
+        };
+        let scene = GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 12 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 2 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            sun_glare_level: 0,
+            objects: vec![camera_card(16.0), camera_card(-8.0)],
+        };
+        let Some(pixels) = render_test_frame(&terrain, &scene, &palette, false) else {
+            return;
+        };
+        let red_positions = positions_rgb(&pixels, [255, 0, 255]);
+        assert!(
+            red_positions.iter().any(|&(_, row)| row < 30),
+            "the far camera-space card must compare equal against untouched sky depth and render: {red_positions:?}"
+        );
+        assert!(
+            red_positions.iter().all(|&(_, row)| row < 30),
+            "the second far card lies behind terrain and must be depth-occluded below the horizon: {red_positions:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_sun_glare_level_applies_world_whiteout_postprocess() {
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![8u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        palette[3] = [0, 255, 0];
+        palette[4] = [224, 224, 224];
+        palette[5] = [78, 116, 174];
+        let mut scene = GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 12 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 2 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            sun_glare_level: 0,
+            objects: Vec::new(),
+        };
+        let Some(baseline) = render_test_frame(&terrain, &scene, &palette, false) else {
+            return;
+        };
+        scene.sun_glare_level = 56;
+        let Some(glared) = render_test_frame(&terrain, &scene, &palette, false) else {
+            return;
+        };
+        let rgb_at = |pixels: &[u8], x: usize, y: usize| {
+            let offset = (y * 64 + x) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        };
+        let distance_to_fog = |rgb: [u8; 3]| {
+            rgb.iter()
+                .zip([224u8; 3])
+                .map(|(&channel, fog)| channel.abs_diff(fog) as u32)
+                .sum::<u32>()
+        };
+        for (x, y, label) in [(32, 32, "terrain"), (32, 2, "sky")] {
+            let before = rgb_at(&baseline, x, y);
+            let after = rgb_at(&glared, x, y);
+            assert!(
+                distance_to_fog(after) < distance_to_fog(before),
+                "{label} pixel must move toward the fog/whiteout color: before {before:?}, after {after:?}"
+            );
+        }
     }
 
     #[test]
@@ -563,6 +820,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         let Some(pixels) = render_test_frame_config(&terrain, &scene, &palette, false, 4, true)
@@ -619,6 +877,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         let Some(pixels) = render_test_frame(&terrain, &scene, &palette, true) else {
@@ -665,6 +924,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -708,6 +968,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                     source_width: 1,
                     source_height: 1,
                 },
+                0.0,
                 &terrain,
                 &scene,
                 None,
@@ -823,6 +1084,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             scale: OBJECT_SCALE,
             face_offset: 0,
             world_vertices: None,
+            camera_vertices: None,
         }
     }
 
@@ -885,6 +1147,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: vec![billboard_part(1, 11), billboard_part(2, 6)],
         };
         (hilly, flat, palette, scene)
@@ -1022,16 +1285,17 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             shade_table: None,
             blend_table: None,
             object_lighting: None,
+            sun_glare_level: 0,
             objects: vec![billboard_part(1, 11), billboard_part(2, 6)],
         };
         let passes = [(&terrain, &scene)];
         let Some(rejected) =
-            render_test_frame_sequence_full(&passes, &palette, false, 4, false, false)
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, false)
         else {
             return;
         };
         let Some(reference) =
-            render_test_frame_sequence_full(&passes, &palette, false, 4, false, true)
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, true)
         else {
             return;
         };

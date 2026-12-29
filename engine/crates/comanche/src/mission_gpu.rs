@@ -33,6 +33,7 @@ const OBJECT_SCALE: i64 = cg_mission::position_units_for_feet(1);
 const STOCK_GPU_DISTANCE_CELLS: f32 = 6144.0;
 const INITIAL_VERTEX_CAPACITY: usize = 32_768;
 
+#[derive(Clone)]
 pub(crate) struct GpuSceneObjectPart {
     pub(crate) model: Rc<Model>,
     pub(crate) x: i64,
@@ -49,8 +50,14 @@ pub(crate) struct GpuSceneObjectPart {
     /// simulation's `(x, altitude, z)` order and bypass ordinary model-space
     /// transformation.
     pub(crate) world_vertices: Option<Vec<(i64, i64, i64)>>,
+    /// Screen-space celestial/flare primitives are already inverse-projected
+    /// into camera-space cell units. They bypass both model/world transforms
+    /// and the camera-basis conversion because their screen placement is the
+    /// authoritative oracle projection result.
+    pub(crate) camera_vertices: Option<Vec<[f32; 3]>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct GpuScene {
     pub(crate) camera_x: i64,
     pub(crate) camera_z: i64,
@@ -82,5 +89,8 @@ pub(crate) struct GpuScene {
     pub(crate) blend_table: Option<std::sync::Arc<Vec<u8>>>,
     /// Oracle sun/occlusion environment for exact fixed-point object lighting.
     pub(crate) object_lighting: Option<cg_render::poly::ObjectLighting>,
+    /// Primary shade-table whiteout row contributed by the visible sun-flare
+    /// chain. Zero means no glare postprocess contribution.
+    pub(crate) sun_glare_level: u8,
     pub(crate) objects: Vec<GpuSceneObjectPart>,
 }

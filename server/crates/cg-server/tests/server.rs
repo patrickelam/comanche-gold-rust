@@ -1,6 +1,6 @@
-//! Server integration tests: first-run setup + cookie auth, scoped Bearer MCP
-//! enforcement, MCP create→place→validate→save end-to-end, lobby lifecycle,
-//! mission synchronization, and state-sync capability gates.
+//! Server integration tests: environment-configured login + cookie auth,
+//! scoped Bearer MCP enforcement, MCP create→place→validate→save end-to-end,
+//! lobby lifecycle, mission synchronization, and state-sync capability gates.
 
 use cg_server::missions::{MissionStore, StoreId};
 use cg_server::proto::{self, Frame, JoinRequest, ty};
@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -36,11 +36,19 @@ fn test_state_with_secure_cookies(tag: &str, secure_cookies: bool) -> Arc<AppSta
         lobbies.set_asset_dir(dir);
     }
     Arc::get_mut(&mut state).expect("fresh test state is unique").lobbies = lobbies;
+    install_test_admin_password(&state);
     state
 }
 
 fn test_state(tag: &str) -> Arc<AppState> {
     test_state_with_secure_cookies(tag, false)
+}
+
+fn install_test_admin_password(state: &AppState) {
+    static TEST_ADMIN_HASH: OnceLock<String> = OnceLock::new();
+    let hash = TEST_ADMIN_HASH
+        .get_or_init(|| cg_server::auth::hash_password("s3cret-password").unwrap());
+    state.set_runtime_admin_password_hash(hash.clone());
 }
 
 /// Spawn the axum app on an ephemeral port; returns the base URL.
@@ -198,10 +206,9 @@ fn tool_json(response: &Value) -> Value {
 }
 
 async fn admin_http(state: Arc<AppState>) -> (String, Http) {
+    install_test_admin_password(&state);
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
-    let response = http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
-    assert_eq!(response.status, 200, "{}", response.body);
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     assert_eq!(response.status, 200, "{}", response.body);
     http.cookie = response.set_cookie;
@@ -238,7 +245,7 @@ fn create_http_lobby(http: &mut Http, name: &str, mission_ref: &str, min_players
 // ---- HTTP / auth / MCP -------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_login_and_cookie_auth() {
+async fn environment_login_and_cookie_auth() {
     let state = test_state("auth");
     *state.asset_dir.lock().unwrap() = Some(PathBuf::from("/private-assets"));
     let host = spawn_http(state).await;
@@ -247,16 +254,23 @@ async fn setup_login_and_cookie_auth() {
     // Health is public; protected routes demand a session. Public setup
     // status does not disclose the host asset path.
     assert_eq!(http.get("/api/health").status, 200);
-    assert_eq!(http.get("/api/missions").status, 428); // setup incomplete
+    assert_eq!(http.get("/api/missions").status, 401);
     let status: Value = serde_json::from_str(&http.get("/api/setup/status").body).unwrap();
     assert!(status["asset_dir"].is_null(), "{status}");
+    assert_eq!(status["auth_required"], true, "{status}");
 
-    // First-run setup.
-    let response = http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
-    assert_eq!(response.status, 200, "{}", response.body);
-    // Second setup attempt is rejected.
-    assert_eq!(http.post_json("/api/setup", &json!({"password": "another-pass"})).status, 409);
-    // Still unauthenticated.
+    // Interactive password claiming is not an API surface.
+    let setup_status = http.post_json("/api/setup", &json!({"password": "another-pass"})).status;
+    assert!(matches!(setup_status, 404 | 405), "setup status {setup_status}");
+    let upload_status = http
+        .request(
+            "POST",
+            "/api/setup/assets/cgold",
+            Some(("application/octet-stream".into(), Vec::<u8>::new())),
+            None,
+        )
+        .status;
+    assert_eq!(upload_status, 401);
     assert_eq!(http.get("/api/missions").status, 401);
 
     // Bad password rejected; good password returns the session cookie.
@@ -296,6 +310,51 @@ async fn setup_login_and_cookie_auth() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_persisted_admin_hash_is_ignored() {
+    let data_dir = temp_data_dir("legacy-admin-hash");
+    let legacy_hash = cg_server::auth::hash_password("s3cret-password").unwrap();
+    std::fs::write(
+        cg_server::ServerData::path(&data_dir),
+        format!(r#"{{"admin_password_hash":"{legacy_hash}","tokens":[]}}"#),
+    )
+    .unwrap();
+    let state = AppState::init(ServerConfig {
+        assets_dir: None,
+        data_dir: data_dir.clone(),
+        admin_bind: "127.0.0.1:0".parse().unwrap(),
+        game_bind: "127.0.0.1:0".parse().unwrap(),
+        web_dir: None,
+        secure_cookies: false,
+    });
+    let host = spawn_http(state).await;
+    let mut http = Http::new(&host);
+
+    let status: Value = serde_json::from_str(&http.get("/api/setup/status").body).unwrap();
+    assert_eq!(status["auth_required"], false, "{status}");
+
+    // With no environment credential installed, the legacy disk hash neither
+    // authenticates nor gates the admin plane: startup is intentionally in
+    // unauthenticated mode.
+    assert_eq!(http.get("/api/missions").status, 200);
+    let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let login: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(login["auth_required"], false, "{login}");
+
+    let archive = cg_mission_edit::pff_write::build_pff(&[("HELLO.TXT", b"hi")]).unwrap();
+    let response = http.request(
+        "POST",
+        "/api/setup/assets/cgold",
+        Some(("application/octet-stream".into(), archive)),
+        None,
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let scrubbed = std::fs::read_to_string(cg_server::ServerData::path(&data_dir)).unwrap();
+    assert!(!scrubbed.contains("admin_password_hash"), "{scrubbed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_security_headers_and_origin_guard() {
     let state = test_state("web-security");
     let host = spawn_http(state).await;
@@ -313,7 +372,7 @@ async fn browser_security_headers_and_origin_guard() {
     let body = Some(("application/json".to_string(), json!({"password": "s3cret-password"}).to_string().into_bytes()));
     let hostile = http.request_with_headers(
         "POST",
-        "/api/setup",
+        "/api/auth/login",
         body.clone(),
         None,
         &[("Origin", "https://attacker.example")],
@@ -321,7 +380,7 @@ async fn browser_security_headers_and_origin_guard() {
     assert_eq!(hostile.status, 403, "{}", hostile.body);
     let same_origin = http.request_with_headers(
         "POST",
-        "/api/setup",
+        "/api/auth/login",
         body,
         None,
         &[("Origin", &format!("http://{host}"))],
@@ -334,7 +393,6 @@ async fn secure_cookie_mode_marks_cookies_and_sends_hsts() {
     let state = test_state_with_secure_cookies("secure-cookies", true);
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
-    assert_eq!(http.post_json("/api/setup", &json!({"password": "s3cret-password"})).status, 200);
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     assert_eq!(response.status, 200, "{}", response.body);
     let head = response.head.to_ascii_lowercase();
@@ -353,7 +411,6 @@ async fn retail_missions_are_write_proof() {
     let data_dir = state.config.data_dir.clone();
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
 
@@ -474,7 +531,6 @@ async fn mcp_bearer_scope_enforcement() {
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
 
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
 
@@ -548,7 +604,6 @@ async fn mcp_create_place_validate_save_e2e() {
     let host = spawn_http(state.clone()).await;
     let mut http = Http::new(&host);
 
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
     let response = http.post_json("/api/tokens", &json!({"label": "bot", "scopes": ["editor:read", "editor:write"]}));
@@ -1188,7 +1243,6 @@ async fn lobby_rest_and_mission_sync() {
     let game_addr = spawn_game(state.lobbies.clone()).await;
     let mut http = Http::new(&host);
 
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
 
@@ -1322,7 +1376,6 @@ async fn lobby_create_defaults_to_sync_mode() {
     let state = test_state("default-sync");
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
     let mission_id = create_custom_mission(&mut http, "MODDEF", "Default Mission");
@@ -1344,7 +1397,6 @@ async fn lobby_create_rejects_legacy_sync_modes() {
     let state = test_state("reject-legacy-modes");
     let host = spawn_http(state).await;
     let mut http = Http::new(&host);
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
     let mission_id = create_custom_mission(&mut http, "MODEREJ", "Mode Rejection");
@@ -1748,7 +1800,6 @@ async fn lobby_update_enhancements_waiting_only_and_capability_gated() {
     let host = spawn_http(state.clone()).await;
     let game_addr = spawn_game(state.lobbies.clone()).await;
     let mut http = Http::new(&host);
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
 
@@ -1896,7 +1947,6 @@ async fn gameplay_tuning_lobby_edit_gate_start_and_freeze() {
     let host = spawn_http(state.clone()).await;
     let game_addr = spawn_game(state.lobbies.clone()).await;
     let mut http = Http::new(&host);
-    http.post_json("/api/setup", &json!({"password": "s3cret-password"}));
     let response = http.post_json("/api/auth/login", &json!({"password": "s3cret-password"}));
     http.cookie = response.set_cookie;
 

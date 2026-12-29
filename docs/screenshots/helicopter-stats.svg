@@ -92,7 +92,7 @@
     <rect class="barc" x="760" y="15" width="45.3" height="9" rx="2"/><text class="v" x="824" y="23">172</text>
     <rect class="bpwr" x="855" y="15" width="19.3" height="9" rx="2"/><text class="v" x="919" y="23">4.0</text>
     <rect class="bslot" x="950" y="15" width="19.3" height="9" rx="2"/><text class="v" x="1014" y="23">16</text>
-    <text class="n" x="1060" y="24">1200 cap · 16 HF</text>
+    <text class="n" x="1060" y="24">1200 belt · 16 HF</text>
   </g>
   <g transform="translate(0,258)">
     <rect class="alt" x="20" y="0" width="1555" height="42"/>

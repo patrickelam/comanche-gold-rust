@@ -11,7 +11,9 @@ use crate::mission_objects::{
 };
 use crate::mission_session::{MissionSession, MissionView};
 
-use super::projection::{nearest_palette_index, sun_light_vector};
+use super::projection::{
+    aperture_center_offset_ndc, camera_basis, nearest_palette_index, normalize, sun_light_vector,
+};
 use super::{GpuScene, GpuSceneObjectPart, OBJECT_SCALE, STOCK_GPU_DISTANCE_CELLS, WORLD_UNITS_PER_CELL};
 
 fn unpowered_rotor_airborne(
@@ -277,6 +279,7 @@ fn append_assembly_parts(
             scale: OBJECT_SCALE,
             face_offset: 0,
             world_vertices: None,
+            camera_vertices: None,
         });
     }
 }
@@ -370,6 +373,7 @@ fn append_coma_ownship_parts(
                 scale: OBJECT_SCALE,
                 face_offset: 0,
                 world_vertices: None,
+            camera_vertices: None,
             });
         }
     };
@@ -578,6 +582,7 @@ fn push_gpu_part(
         scale,
         face_offset,
         world_vertices,
+        camera_vertices: None,
     });
 }
 
@@ -617,6 +622,394 @@ fn push_gpu_flipbook(
         scale,
         frame,
         Some(vertices),
+    );
+}
+
+/// Convert oracle 8.8 screen-space billboard corners into the GPU object
+/// pipeline's camera-space cell coordinates. The inverse projection includes
+/// the viewport aperture-center shift applied by the object vertex shader, so
+/// hardware rasterization lands on the same source-framebuffer pixels as the
+/// CPU billboard pass rather than merely placing an approximate world sprite.
+#[allow(clippy::too_many_arguments)]
+fn screen_billboard_camera_vertices(
+    corners8: &[(i64, i64)],
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+    zoom_focal_scale: f32,
+    depth_cells: f32,
+) -> Vec<[f32; 3]> {
+    let width = viewport_width.max(1) as f32;
+    let height = viewport_height.max(1) as f32;
+    let focal_x = zoom_focal_scale.max(0.1);
+    let focal_y = focal_x * width / height;
+    let center_offset_ndc = aperture_center_offset_ndc(viewport_height, optical_viewport_height);
+    corners8
+        .iter()
+        .map(|&(x8, y8)| {
+            let frame_x = x8 as f32 / 256.0;
+            let frame_y = y8 as f32 / 256.0;
+            let local_x = frame_x - viewport_x as f32;
+            let local_y = frame_y - viewport_y as f32;
+            let ndc_x = local_x * 2.0 / width - 1.0;
+            let ndc_y = 1.0 - local_y * 2.0 / height;
+            [
+                ndc_x * depth_cells / focal_x,
+                (ndc_y - center_offset_ndc) * depth_cells / focal_y,
+                depth_cells,
+            ]
+        })
+        .collect()
+}
+
+/// Construct the same oracle celestial/projection camera used by the CPU
+/// compositor. Positions are irrelevant to the screen-space billboard but the
+/// yaw, focal coefficients, pitch displacement, roll shear, and aperture
+/// pivot are all behaviorally significant.
+fn gpu_celestial_poly_camera(
+    session: &MissionSession,
+    viewport_y: i32,
+    optical_viewport_height: i32,
+) -> cg_render::poly::PolyCamera {
+    let frame_width = session.frame.width as i64;
+    let frame_height = session.frame.height as i64;
+    let view = session.view;
+    let roll = view.roll as u32;
+    let zoom_scalar = session.camera_system.zoom_scalar();
+    let (kx, ky, shear_a, shear_b) = cg_render::poly::rolled_projection_coefficients_zoom(
+        frame_width,
+        frame_height,
+        zoom_scalar,
+        0,
+        roll,
+    );
+    let pitch8 = cg_render::camera::presentation_object_pitch_displacement8(
+        frame_width,
+        frame_height,
+        zoom_scalar,
+        0,
+        roll,
+        view.pitch as u32,
+    );
+    cg_render::poly::PolyCamera {
+        x: session.player_world.0,
+        y: session.player_world.1,
+        z: session.player_world.2,
+        yaw: session.cam.angle,
+        object_lighting: None,
+        kx,
+        ky,
+        center_x8: frame_width * 128,
+        center_y8: viewport_y as i64 * 256
+            + optical_viewport_height as i64 * 128
+            + pitch8 as i64,
+        shear_pivot_y8: viewport_y as i64 * 256 + optical_viewport_height as i64 * 128,
+        depth_scale: 0,
+        pitch_roll_cos: 1 << 30,
+        roll_shear_a: shear_a,
+        roll_shear_b: shear_b,
+    }
+}
+
+/// Append the mission sun/moon as the oracle's screen-space celestial
+/// billboard. The generated card is placed at the GPU far plane; terrain and
+/// opaque objects therefore occlude it through the same depth target as the
+/// CPU compositor, while untouched sky at depth one still compares equal and
+/// leaves the disc visible.
+fn append_gpu_celestial_object(
+    session: &MissionSession,
+    scene: &mut GpuScene,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) {
+    let Some(model) = session.celestial_object.clone() else {
+        return;
+    };
+    if model.vertices.len() < 4 {
+        return;
+    }
+    let frame_width = session.frame.width as i64;
+    let frame_height = session.frame.height as i64;
+    let view = session.view;
+    let roll = view.roll as u32;
+    let celestial_cam = gpu_celestial_poly_camera(session, viewport_y, optical_viewport_height);
+    let Some(billboard) = cg_render::project_celestial_billboard(
+        &celestial_cam,
+        roll,
+        session.sun_bearing,
+        session.sun_pitch_angle,
+        frame_width,
+        frame_height,
+    ) else {
+        return;
+    };
+    let vertices = screen_billboard_camera_vertices(
+        &billboard.corners8,
+        viewport_x,
+        viewport_y,
+        viewport_width,
+        viewport_height,
+        optical_viewport_height,
+        scene.zoom_focal_scale,
+        scene.max_distance_cells,
+    );
+    scene.objects.push(GpuSceneObjectPart {
+        model,
+        x: scene.camera_x,
+        z: scene.camera_z,
+        y: scene.camera_alt,
+        entries: Vec::new(),
+        anim_regs: [0; 8],
+        scale: OBJECT_SCALE,
+        face_offset: 0,
+        world_vertices: None,
+        camera_vertices: Some(vertices),
+    });
+}
+
+/// Inverse-project one oracle framebuffer sample into a world-frame ray in
+/// the GPU renderer's `(x, z, y)` coordinate order. This is used only for
+/// flare visibility probes; the sprite placement itself remains the oracle
+/// fixed-point screen-space result.
+#[allow(clippy::too_many_arguments)]
+fn screen_sample_world_direction(
+    sample_x: i32,
+    sample_y: i32,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+    zoom_focal_scale: f32,
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+) -> [f32; 3] {
+    let width = viewport_width.max(1) as f32;
+    let height = viewport_height.max(1) as f32;
+    let focal_x = zoom_focal_scale.max(0.1);
+    let focal_y = focal_x * width / height;
+    let center_offset_ndc = aperture_center_offset_ndc(viewport_height, optical_viewport_height);
+    let local_x = sample_x as f32 + 0.5 - viewport_x as f32;
+    let local_y = sample_y as f32 + 0.5 - viewport_y as f32;
+    let ndc_x = local_x * 2.0 / width - 1.0;
+    let ndc_y = 1.0 - local_y * 2.0 / height;
+    let camera_x = ndc_x / focal_x;
+    let camera_y = (ndc_y - center_offset_ndc) / focal_y;
+    normalize([
+        right[0] * camera_x + up[0] * camera_y + forward[0],
+        right[1] * camera_x + up[1] * camera_y + forward[1],
+        right[2] * camera_x + up[2] * camera_y + forward[2],
+    ])
+}
+
+/// Approximate the oracle depth-buffer visibility predicate with a heightfield
+/// ray cast. The GPU depth target is not read back, and a shader cannot make
+/// one sprite's uniform visibility depend on a distant depth texel. Terrain is
+/// the dominant sun occluder; mission objects are intentionally not included
+/// in this presentation-only approximation.
+fn terrain_ray_visible(
+    terrain: &cg_render::Terrain,
+    camera_x: i64,
+    camera_z: i64,
+    camera_alt: i64,
+    direction: [f32; 3],
+    max_distance_cells: f32,
+) -> bool {
+    let max_distance = max_distance_cells.min(768.0).max(1.0);
+    let vertical = direction[2];
+    // Terrain elevation bytes cannot exceed this generously padded bound in
+    // object-position units. Once an ascending ray is above it, no later
+    // heightfield sample can occlude the sun.
+    let max_terrain_height = ((320i64) << terrain.scale_bits()) >> 3;
+    if vertical > 0.0 && camera_alt > max_terrain_height {
+        return true;
+    }
+    let mut distance = 1.0f32;
+    while distance < max_distance {
+        let world_x = camera_x + (direction[0] * distance * WORLD_UNITS_PER_CELL) as i64;
+        let world_z = camera_z + (direction[1] * distance * WORLD_UNITS_PER_CELL) as i64;
+        let world_alt = camera_alt + (direction[2] * distance * WORLD_UNITS_PER_CELL) as i64;
+        if vertical > 0.0 && world_alt > max_terrain_height {
+            return true;
+        }
+        let terrain_height = i64::from(terrain.height_world(world_x as i32, world_z as i32));
+        if world_alt <= terrain_height {
+            return false;
+        }
+        distance += 1.0;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_gpu_flare_visible(
+    terrain: &cg_render::Terrain,
+    scene: &GpuScene,
+    samples: &[(i32, i32); 9],
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) -> u8 {
+    let (right, up, forward) = camera_basis(scene.yaw, scene.pitch, scene.roll);
+    let right_edge = viewport_x.wrapping_add(viewport_width);
+    let bottom_edge = viewport_y.wrapping_add(viewport_height);
+    let mut count = 0u8;
+    for &(sample_x, sample_y) in samples {
+        if sample_x < viewport_x
+            || sample_x > right_edge
+            || sample_y < viewport_y
+            || sample_y > bottom_edge
+        {
+            continue;
+        }
+        let direction = screen_sample_world_direction(
+            sample_x,
+            sample_y,
+            viewport_x,
+            viewport_y,
+            viewport_width,
+            viewport_height,
+            optical_viewport_height,
+            scene.zoom_focal_scale,
+            right,
+            up,
+            forward,
+        );
+        if terrain_ray_visible(
+            terrain,
+            scene.camera_x,
+            scene.camera_z,
+            scene.camera_alt,
+            direction,
+            scene.max_distance_cells,
+        ) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Append the oracle six-ghost lens-flare chain after all world/ordnance
+/// objects. Each generated card is inverse-projected at one cell of camera
+/// depth, so the translucent pass draws it over the scene just as the oracle's
+/// near-depth flare cards do. The number of visible terrain samples selects
+/// the same FLARE.3DO flipbook frames as the CPU depth-buffer implementation.
+#[allow(clippy::too_many_arguments)]
+fn append_gpu_sun_lens_flare(
+    session: &MissionSession,
+    scene: &mut GpuScene,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) {
+    let flare_camera_gate = crate::camera::MODE_TABLE[session.camera_system.mode() as usize].aux4 != 0;
+    if !session.celestial_is_sun || !flare_camera_gate {
+        return;
+    }
+    let Some(model) = session.ordnance_assets.flare.clone() else {
+        return;
+    };
+    if model.vertices.len() < 4 {
+        return;
+    }
+    let frame_width = session.frame.width as i64;
+    let frame_height = session.frame.height as i64;
+    let roll = session.view.roll as u32;
+    let celestial_cam = gpu_celestial_poly_camera(session, viewport_y, optical_viewport_height);
+    let Some(projected) = cg_render::project_sun_flare_billboard(
+        &celestial_cam,
+        roll,
+        session.sun_bearing,
+        session.sun_pitch_angle,
+        frame_width,
+        frame_height,
+    ) else {
+        return;
+    };
+    let center_x8 = projected.center_x8 as i32;
+    let center_y8 = projected.center_y8 as i32;
+    let samples = cg_render::sun_flare_visibility_samples(
+        center_x8,
+        center_y8,
+        projected.x_cos,
+        projected.x_sin,
+    );
+    let visible_count = count_gpu_flare_visible(
+        &session.terrain,
+        scene,
+        &samples,
+        viewport_x,
+        viewport_y,
+        viewport_width,
+        viewport_height,
+        optical_viewport_height,
+    );
+    let base_frame = 9u8.wrapping_sub(visible_count);
+    if base_frame > 7 {
+        return;
+    }
+    let screen_center_x8 = celestial_cam.center_x8 as i32;
+    let screen_center_y8 = celestial_cam.shear_pivot_y8 as i32;
+    let ghosts = cg_render::sun_flare_ghost_chain(
+        center_x8,
+        center_y8,
+        screen_center_x8,
+        screen_center_y8,
+        projected.scale_seed,
+        base_frame,
+    );
+    for ghost in &ghosts {
+        let (corners8, _, _) = cg_render::sky::sun_flare_quad_corners(
+            ghost.center_x8,
+            ghost.center_y8,
+            ghost.scale_seed,
+            roll,
+            frame_width,
+            frame_height,
+        );
+        let vertices = screen_billboard_camera_vertices(
+            &corners8,
+            viewport_x,
+            viewport_y,
+            viewport_width,
+            viewport_height,
+            optical_viewport_height,
+            scene.zoom_focal_scale,
+            1.0,
+        );
+        let mut anim_regs = [0u8; 8];
+        anim_regs[1] = ghost.frame_index;
+        scene.objects.push(GpuSceneObjectPart {
+            model: model.clone(),
+            x: scene.camera_x,
+            z: scene.camera_z,
+            y: scene.camera_alt,
+            entries: Vec::new(),
+            anim_regs,
+            scale: OBJECT_SCALE,
+            face_offset: 0,
+            world_vertices: None,
+            camera_vertices: Some(vertices),
+        });
+    }
+    let last = ghosts[5];
+    scene.sun_glare_level = cg_render::sun_flare_glare_level(
+        last.center_x8,
+        last.center_y8,
+        screen_center_x8,
+        screen_center_y8,
+        base_frame,
+        frame_width as u32,
     );
 }
 
@@ -1079,6 +1472,8 @@ impl MissionSession {
         let mip_quality = self.effective_mip_quality();
         let detail_mip0 = cg_render::voxel::mip0_crossing_cells(mip_quality, view.roll as u32);
         let detail_cutoff = detail_mip0;
+        let world_viewport = self.world_viewport_rect();
+        let optical_viewport_height = self.optical_aperture_height(world_viewport.h);
         let mut scene = GpuScene {
             camera_x: view.x,
             camera_z: view.z,
@@ -1102,6 +1497,7 @@ impl MissionSession {
                 terrain_occlusion: Some(self.terrain_occlusion.clone()),
                 use_mmx: true,
             }),
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         let object_viewport_width = self.world_viewport_rect().w as i64;
@@ -1119,12 +1515,33 @@ impl MissionSession {
             fallback_view = MissionView::from_sim(&self.sim);
             &fallback_view
         };
+        // Celestial cards come first in insertion order. If the asset uses a
+        // translucent/filter face family, later translucent world geometry
+        // still blends over it because those passes do not write depth.
+        append_gpu_celestial_object(
+            self,
+            &mut scene,
+            world_viewport.x,
+            world_viewport.y,
+            world_viewport.w,
+            world_viewport.h,
+            optical_viewport_height,
+        );
         collect_scene_objects(
             self,
             mission_view,
             &mut scene,
             self.camera_system.zoom_scalar(),
             object_viewport_width,
+        );
+        append_gpu_sun_lens_flare(
+            self,
+            &mut scene,
+            world_viewport.x,
+            world_viewport.y,
+            world_viewport.w,
+            world_viewport.h,
+            optical_viewport_height,
         );
         scene
     }
@@ -1219,6 +1636,7 @@ impl MissionSession {
                 terrain_occlusion: Some(self.terrain_occlusion.clone()),
                 use_mmx: true,
             }),
+            sun_glare_level: 0,
             objects: Vec::new(),
         };
         collect_scene_objects(self, mission_view, &mut scene, TADS_ZOOM_SCALAR, inset_width);
@@ -1303,6 +1721,70 @@ mod tests {
     }
 
     #[test]
+    fn screen_billboard_inverse_projection_reproduces_oracle_pixels_with_aperture_offset() {
+        let corners8 = [
+            ((20.5 * 256.0) as i64, (10.5 * 256.0) as i64),
+            ((41.5 * 256.0) as i64, (10.5 * 256.0) as i64),
+            ((41.5 * 256.0) as i64, (31.5 * 256.0) as i64),
+            ((20.5 * 256.0) as i64, (31.5 * 256.0) as i64),
+        ];
+        let depth = 7.25f32;
+        let zoom = 1.37f32;
+        let vertices = screen_billboard_camera_vertices(
+            &corners8,
+            0,
+            0,
+            64,
+            64,
+            48,
+            zoom,
+            depth,
+        );
+        let focal_x = zoom;
+        let focal_y = zoom;
+        let center_offset = aperture_center_offset_ndc(64, 48);
+        for (vertex, &(x8, y8)) in vertices.iter().zip(corners8.iter()) {
+            let ndc_x = vertex[0] * focal_x / vertex[2];
+            let ndc_y = vertex[1] * focal_y / vertex[2] + center_offset;
+            let screen_x = (ndc_x + 1.0) * 32.0;
+            let screen_y = (1.0 - ndc_y) * 32.0;
+            assert!(
+                (screen_x - x8 as f32 / 256.0).abs() < 0.001
+                    && (screen_y - y8 as f32 / 256.0).abs() < 0.001,
+                "inverse projection must round-trip the oracle screen coordinate: vertex {vertex:?}, expected ({},{}), got ({screen_x},{screen_y})",
+                x8 as f32 / 256.0,
+                y8 as f32 / 256.0,
+            );
+        }
+        let straight_ahead = screen_billboard_camera_vertices(&[(32 * 256, 24 * 256)], 0, 0, 64, 64, 48, zoom, depth);
+        assert!(
+            straight_ahead[0][0].abs() < 0.001 && straight_ahead[0][1].abs() < 0.001,
+            "the unextended aperture center must inverse-project to the camera straight-ahead axis: {:?}",
+            straight_ahead[0],
+        );
+    }
+
+    #[test]
+    fn terrain_ray_visibility_tracks_heightfield_occlusion() {
+        let size = 16usize;
+        let elevations = vec![8u8; size * size];
+        let colors = vec![0u8; size * size];
+        let characters = vec![0u8; size * size];
+        let terrain = cg_render::Terrain::from_oracle_maps(size, &elevations, &colors, &characters, 19);
+        let cell = WORLD_UNITS_PER_CELL as i64;
+        let ground = i64::from(terrain.height_world(0, 0));
+        let camera_alt = ground + cell / 4;
+        assert!(
+            terrain_ray_visible(&terrain, 0, 0, camera_alt, [0.0, 0.0, 0.5], 50.0),
+            "an ascending ray above the heightfield remains visible"
+        );
+        assert!(
+            !terrain_ray_visible(&terrain, 0, 0, camera_alt, [0.0, 0.0, -0.5], 50.0),
+            "a descending ray intersects the heightfield"
+        );
+    }
+
+    #[test]
     fn gpu_object_parts_carry_structure_animation_registers() {
         let binding = rigid_binding(Some(5));
         let mut object = helicopter_at_alt(0);
@@ -1346,6 +1828,148 @@ mod tests {
             return None;
         }
         Some(crate::asset_stack::build_vfs(archive.to_str().unwrap()))
+    }
+
+    #[test]
+    fn gpu_scene_extracts_celestial_disc_and_six_flare_ghosts_as_camera_space_cards() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        if session.celestial_object.is_none() || session.ordnance_assets.flare.is_none() {
+            return;
+        }
+        session.sun_bearing = session.cam.angle.wrapping_add(0x8000_0000);
+        session.sun_pitch_angle = 0xf000_0000;
+        session.celestial_is_sun = true;
+        session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+        session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
+
+        let scene = session.extract_gpu_scene();
+        let camera_cards: Vec<_> = scene
+            .objects
+            .iter()
+            .filter(|part| part.camera_vertices.is_some())
+            .collect();
+        assert_eq!(
+            camera_cards.len(),
+            7,
+            "one celestial billboard plus six oracle lens-flare ghosts should be extracted"
+        );
+        assert!(
+            camera_cards[0]
+                .camera_vertices
+                .as_ref()
+                .is_some_and(|vertices| vertices.len() == 4
+                    && vertices.iter().all(|vertex| vertex[2] == scene.max_distance_cells)),
+            "the celestial card uses the far-depth sky layer"
+        );
+        assert!(
+            camera_cards[1..].iter().all(|part| {
+                part.camera_vertices
+                    .as_ref()
+                    .is_some_and(|vertices| vertices.len() == 4 && vertices.iter().all(|vertex| vertex[2] == 1.0))
+            }),
+            "the six flare ghosts use the oracle near-depth overlay layer"
+        );
+    }
+
+    #[test]
+    fn gpu_render_draws_extracted_celestial_disc_and_flare_ghosts() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        if session.celestial_object.is_none() || session.ordnance_assets.flare.is_none() {
+            return;
+        }
+        session.sun_bearing = session.cam.angle.wrapping_add(0x8000_0000);
+        session.sun_pitch_angle = 0xf000_0000;
+        session.celestial_is_sun = true;
+        session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+        session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
+
+        let scene = session.extract_gpu_scene();
+        if scene
+            .objects
+            .iter()
+            .filter(|part| part.camera_vertices.is_some())
+            .count()
+            != 7
+        {
+            return;
+        }
+        let viewport = session.world_viewport_rect();
+        let optical_height = session.optical_aperture_height(viewport.h);
+        let celestial_cam = gpu_celestial_poly_camera(&session, viewport.y, optical_height);
+        let Some(projected) = cg_render::project_sun_flare_billboard(
+            &celestial_cam,
+            session.view.roll as u32,
+            session.sun_bearing,
+            session.sun_pitch_angle,
+            session.frame.width as i64,
+            session.frame.height as i64,
+        ) else {
+            return;
+        };
+        let ghosts = cg_render::sun_flare_ghost_chain(
+            projected.center_x8 as i32,
+            projected.center_y8 as i32,
+            celestial_cam.center_x8 as i32,
+            celestial_cam.shear_pivot_y8 as i32,
+            projected.scale_seed,
+            0,
+        );
+        let mut with_cards = scene.clone();
+        with_cards.sun_glare_level = 0;
+        let mut without_cards = scene;
+        without_cards
+            .objects
+            .retain(|part| part.camera_vertices.is_none());
+        without_cards.sun_glare_level = 0;
+        let render = |scene: &GpuScene| {
+            match crate::mission_gpu::render_scene_offscreen(
+                session.frame.width as u32,
+                session.frame.height as u32,
+                &session.terrain,
+                scene,
+                session.clouds.as_ref(),
+                &session.palette,
+            ) {
+                Ok(pixels) => Some(pixels),
+                Err(error) if error.contains("no wgpu adapter") => None,
+                Err(error) => panic!("GPU celestial validation render failed: {error}"),
+            }
+        };
+        let Some(with_pixels) = render(&with_cards) else { return };
+        let Some(without_pixels) = render(&without_cards) else { return };
+        let changed_near = |center_x8: i32, center_y8: i32, radius: i32| {
+            let center_x = center_x8.div_euclid(256);
+            let center_y = center_y8.div_euclid(256);
+            let mut changed = 0usize;
+            for y in (center_y - radius)..=(center_y + radius) {
+                for x in (center_x - radius)..=(center_x + radius) {
+                    if x < 0 || y < 0 || x >= session.frame.width as i32 || y >= session.frame.height as i32 {
+                        continue;
+                    }
+                    let offset = (y as usize * session.frame.width as usize + x as usize) * 4;
+                    if with_pixels[offset..offset + 4] != without_pixels[offset..offset + 4] {
+                        changed += 1;
+                    }
+                }
+            }
+            changed
+        };
+        let ghost_changes: Vec<_> = ghosts
+            .iter()
+            .map(|ghost| changed_near(ghost.center_x8, ghost.center_y8, 5))
+            .collect();
+        assert!(
+            changed_near(projected.center_x8 as i32, projected.center_y8 as i32, 8) != 0,
+            "the extracted celestial camera-space card must alter the rendered GPU frame near the sun position"
+        );
+        assert!(
+            ghost_changes.iter().filter(|&&changed| changed != 0).count() >= 3,
+            "at least three oracle flare-ghost positions must alter the rendered GPU frame; per-ghost changes {ghost_changes:?}"
+        );
     }
 
     #[test]

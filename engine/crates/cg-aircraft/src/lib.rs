@@ -399,6 +399,10 @@ mod tests {
         let rooivalk = resolve_profile("rooivalk").unwrap();
         assert_eq!(rooivalk.cannon_rof_scale, scale(1.2));
 
+        let apache = resolve_profile("apache").unwrap();
+        assert_eq!(apache.default_cannon_rounds, Some(1200));
+        assert_eq!(apache.store_caps.unwrap().cannon, 1200);
+
         let gazelle = resolve_profile("gazelle").unwrap();
         assert_eq!(gazelle.hull_override, Some(16));
         assert!(gazelle.trainable_cannon);

@@ -90,23 +90,23 @@ Use the same layout: executable, optional `comanche.cfg`, `Cgold.pff`, `Resource
 
 ## Hosting a server
 
-`cg-server` needs the same two retail PFF archives plus persistent storage for the admin credential, sessions, lobbies, and edited missions. Players connect over **TCP and UDP port 7777**; forward or open both protocols.
+`cg-server` needs the same two retail PFF archives plus persistent storage for sessions, lobbies, tokens, and edited missions. Players connect over **TCP and UDP port 7777**; forward or open both protocols.
 
 The admin/editor interface does not provide TLS. Do not publish port 8080 directly to the internet. Keep it on a trusted network / VPN, or put it behind an HTTPS reverse proxy. [`docs/server-hosting.md`](docs/server-hosting.md) covers the non-obvious deployment caveats.
 
-Do not expose a fresh instance publicly while first-run setup is still unclaimed. Production deployments can optionally set `CG_SERVER_ADMIN_PASSWORD` before startup; the server then uses that credential for the lifetime of the process instead of enabling the first-run password-claim flow.
+`CG_SERVER_ADMIN_PASSWORD` (at least eight characters) optionally enables admin authentication. The server hashes it into process memory for that process's lifetime and never writes the password or hash to disk; there is no interactive password-claim flow. When the variable is unset or empty, admin authentication is disabled and the admin API is unauthenticated, so keep the admin port on localhost or a trusted network.
 
 A working local-development compose file exists at [`server/docker-compose.yml`](server/docker-compose.yml). The minimal service shape and deployment notes are in [`docs/server-hosting.md`](docs/server-hosting.md).
 
 To build and run the checked-in version locally:
 
 ```sh
-docker compose -f server/docker-compose.yml up --build
+CG_SERVER_ADMIN_PASSWORD='choose-a-strong-password' docker compose -f server/docker-compose.yml up --build
 ```
 
 To use a published image with the checked-in compose file, remove its `build` section and set `image` to `ghcr.io/patrickelam/comanche-gold-rust/cg-server:latest` or a specific release version.
 
-For a native installation, run `cg-server serve`. The admin interface defaults to `127.0.0.1:8080`. First-run setup creates the admin password and can upload the required PFF archives. See [`docs/specs/server-and-editor-spec.md`](docs/specs/server-and-editor-spec.md) for the full interface.
+For a native installation, run `cg-server serve`; set `CG_SERVER_ADMIN_PASSWORD` when admin authentication is wanted. The admin interface defaults to `127.0.0.1:8080`. After any required login, the setup screen can upload the required PFF archives when they are not mounted. See [`docs/specs/server-and-editor-spec.md`](docs/specs/server-and-editor-spec.md) for the full interface.
 
 ## Building from source
 

@@ -278,7 +278,9 @@ pub(crate) fn push_object_vertices(
             .rotation_trig
             .extend(ordered_transform_entries(&part.entries).map(RotationTrig::for_entry));
         scratch.transformed.clear();
-        if let Some(world_vertices) = part.world_vertices.as_ref() {
+        if let Some(camera_vertices) = part.camera_vertices.as_ref() {
+            scratch.transformed.extend_from_slice(camera_vertices);
+        } else if let Some(world_vertices) = part.world_vertices.as_ref() {
             for &(world_x, world_y, world_z) in world_vertices {
                 let world = [
                     cg_render::object_delta32(world_x - scene.camera_x) as f32
@@ -314,7 +316,7 @@ pub(crate) fn push_object_vertices(
             }
         }
         scratch.transformed_normals.clear();
-        if scene.object_lighting.is_none() && part.world_vertices.is_none() {
+        if scene.object_lighting.is_none() && part.world_vertices.is_none() && part.camera_vertices.is_none() {
             for &normal in &model.normals {
                 let transformed_normal = transform_part_normal(normal, &scratch.rotation_trig);
                 scratch.transformed_normals.push(transformed_normal);
@@ -429,7 +431,7 @@ pub(crate) fn push_object_vertices(
                     scratch.transformed.get(*vertex_index).copied(),
                     model.vertices.get(*vertex_index),
                 ) {
-                    let shade_row = if part.world_vertices.is_some() {
+                    let shade_row = if part.world_vertices.is_some() || part.camera_vertices.is_some() {
                         -1.0
                     } else {
                         exact_rows.map(|rows| rows[corner]).unwrap_or_else(|| {

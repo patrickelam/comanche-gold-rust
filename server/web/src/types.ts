@@ -1,7 +1,7 @@
 // DTOs mirroring the cg-server REST/WS JSON contracts (spec §4.4/§5).
 
 export interface SetupStatus {
-  needs_password: boolean;
+  auth_required: boolean;
   assets_present: boolean;
   asset_dir: string | null;
   needs_setup: boolean;

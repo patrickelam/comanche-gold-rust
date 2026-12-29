@@ -48,7 +48,6 @@ export class ApiError extends Error {
 export const api = {
   health: () => apiRequest<{ ok: boolean; mode: string; assets: boolean }>("/api/health"),
   setupStatus: () => apiRequest<SetupStatus>("/api/setup/status"),
-  setup: (password: string) => apiRequest("/api/setup", { method: "POST", body: JSON.stringify({ password }) }),
   uploadAsset: async (name: "cgold" | "resource", file: File) => {
     const response = await fetch(`/api/setup/assets/${name}`, {
       method: "POST",

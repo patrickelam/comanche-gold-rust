@@ -300,50 +300,39 @@ impl PilotAssists {
     pub fn from_config(config: Option<&Config>) -> PilotAssists {
         let mut a = Self::oracle();
         if let Some(c) = config {
-            a.fantail_mix_cyclic =
-                c.bool_or("assist", "fantail_mix_cyclic", a.fantail_mix_cyclic);
-            a.limit_cyclic_range =
-                c.bool_or("assist", "limit_cyclic_range", a.limit_cyclic_range);
-            a.limit_collective_overtorque = c.bool_or(
-                "assist",
-                "limit_collective_overtorque",
-                a.limit_collective_overtorque,
-            );
-            // Legacy [flight] keys are honoured as fallbacks so existing
-            // config files keep their meaning.
-            a.hover_hold = c.bool_or(
-                "assist",
-                "hover_hold",
-                c.bool_or("flight", "hover_hold", a.hover_hold),
-            );
-            a.vertical_stabilizer = c.bool_or(
-                "assist",
-                "vertical_stabilizer",
-                c.bool_or("flight", "vertical_stabilizer", a.vertical_stabilizer),
-            );
+            // Canonical section is `[flight-assists]`, matching the Options
+            // menu page. Legacy `[assist]` keys and the older `[flight]`
+            // hover/vertical spellings remain read-only migration sources:
+            // the first section that defines a key wins in that order.
+            let assist_bool = |key: &str, default: bool| -> bool {
+                for section in ["flight-assists", "assist", "flight"] {
+                    if let Some(value) = c.get(section, key) {
+                        return matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "true" | "yes" | "1" | "on"
+                        );
+                    }
+                }
+                default
+            };
+            a.fantail_mix_cyclic = assist_bool("fantail_mix_cyclic", a.fantail_mix_cyclic);
+            a.limit_cyclic_range = assist_bool("limit_cyclic_range", a.limit_cyclic_range);
+            a.limit_collective_overtorque =
+                assist_bool("limit_collective_overtorque", a.limit_collective_overtorque);
+            a.hover_hold = assist_bool("hover_hold", a.hover_hold);
+            a.vertical_stabilizer = assist_bool("vertical_stabilizer", a.vertical_stabilizer);
         }
         a
     }
 }
 
-/// Flight tuning - the oracle's control-unit magnitudes as DATA. Defaults
-/// are the decoded original values (flight-model-spec §4/§5); the config
-/// file can override every one. Units are documented per field.
+/// Flight tuning - the user-facing flight options. The oracle's internal
+/// control-unit magnitudes are compiled constants of the legacy case-1
+/// prototype in `crate::flight`, not user configuration: they were never
+/// meaningful player settings, and the live caseD path does not consume
+/// them at all.
 #[derive(Debug, Clone, Copy)]
 pub struct FlightTuning {
-    /// Collective magnitude at full input, thrust units per tick (oracle
-    /// 0x1800).
-    pub collective_full: i32,
-    /// Cyclic magnitude at full input (oracle 0x300 key / 0x1800 stick).
-    pub cyclic_full: i32,
-    /// Attitude integration rate per control unit (oracle 0x80000).
-    pub attitude_rate: i32,
-    /// Roll absolute scaling (oracle 0x200000).
-    pub roll_scale: i32,
-    /// Gravity constant - thrust units per tick subtracted from vertical
-    /// velocity. Zero until the oracle value is decoded (spec §10.5);
-    /// the config can supply a value, and the decode will pin the default.
-    pub gravity: i32,
     /// Easy/Advanced selector - oracle menu variable `I`. Its static
     /// default in the oracle is zero (Easy).
     pub flight_model: FlightModel,
@@ -357,11 +346,6 @@ impl FlightTuning {
     /// Oracle defaults - the original game's values exactly as decoded.
     pub fn oracle() -> Self {
         FlightTuning {
-            collective_full: 6_144,
-            cyclic_full: 768,
-            attitude_rate: 1 << 19,
-            roll_scale: 1 << 21,
-            gravity: 0,
             flight_model: FlightModel::Easy,
             assists: PilotAssists::oracle(),
         }
@@ -370,12 +354,12 @@ impl FlightTuning {
     pub fn from_config(config: Option<&Config>) -> Self {
         let mut t = Self::oracle();
         if let Some(c) = config {
-            t.collective_full = c.int_or("flight", "collective_full", t.collective_full);
-            t.cyclic_full = c.int_or("flight", "cyclic_full", t.cyclic_full);
-            t.attitude_rate = c.int_or("flight", "attitude_rate", t.attitude_rate);
-            t.roll_scale = c.int_or("flight", "roll_scale", t.roll_scale);
-            t.gravity = c.int_or("flight", "gravity", t.gravity);
-            if let Some(model) = c.get("flight", "flight_model").and_then(FlightModel::parse) {
+            // Canonical section is `[flight-assists]`; legacy `[flight]`
+            // remains a read-only migration source.
+            let model_text = c
+                .get("flight-assists", "flight_model")
+                .or_else(|| c.get("flight", "flight_model"));
+            if let Some(model) = model_text.and_then(FlightModel::parse) {
                 t.flight_model = model;
             }
             t.assists = PilotAssists::from_config(config);
@@ -486,6 +470,12 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "select_wingman", section: "weapons", default: "N", oracle: "N" },
     KeybindSpec { action: "weapon_cycle_previous", section: "weapons", default: "BracketLeft", oracle: "BracketLeft" },
     KeybindSpec { action: "weapon_cycle_next", section: "weapons", default: "BracketRight", oracle: "BracketRight" },
+    // Non-oracle convenience: steps the host-side rocket burst-mode input
+    // preset (1x/2x/4x/8x/auto). The oracle has no such control, so the row
+    // ships unbound and oracle-reset clears it. It is deliberately not a
+    // chord on X: plain bindings are modifier-tolerant, so Ctrl+X would
+    // also re-trigger select_rockets on every step.
+    KeybindSpec { action: "rocket_burst_cycle", section: "weapons", default: "unbound", oracle: "" },
 
     // Targeting and navigation.
     KeybindSpec { action: TARGET_CYCLE, section: "targeting", default: "Enter,CapsLock", oracle: "Enter,CapsLock" },
@@ -641,9 +631,18 @@ impl Keybinds {
                         .insert(spec.action.to_string(), parse_binding_list(value));
                 }
             }
-            k.invert_pitch = c.bool_or("axes", "invert_pitch", k.invert_pitch);
-            k.invert_roll = c.bool_or("axes", "invert_roll", k.invert_roll);
-            k.invert_yaw = c.bool_or("axes", "invert_yaw", k.invert_yaw);
+            // Canonical section is `[controls]`, matching the Options menu
+            // page; legacy `[axes]` remains a read-only migration source.
+            let inversion = |key: &str, default: bool| -> bool {
+                if let Some(value) = c.get("controls", key) {
+                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
+                } else {
+                    c.bool_or("axes", key, default)
+                }
+            };
+            k.invert_pitch = inversion("invert_pitch", k.invert_pitch);
+            k.invert_roll = inversion("invert_roll", k.invert_roll);
+            k.invert_yaw = inversion("invert_yaw", k.invert_yaw);
         }
         k
     }
@@ -692,11 +691,31 @@ mod tests {
     #[test]
     fn missing_keys_fall_back_to_oracle_defaults() {
         let t = FlightTuning::from_config(None);
-        assert_eq!(t.collective_full, 0x1800);
-        let partial = Config::parse("[flight]\ngravity = 100\n");
-        let t2 = FlightTuning::from_config(Some(&partial));
-        assert_eq!(t2.gravity, 100);
-        assert_eq!(t2.collective_full, 0x1800, "unlisted keys keep oracle default");
+        assert_eq!(t.flight_model, FlightModel::Easy);
+        assert!(t.assists.vertical_stabilizer);
+        // Canonical `[flight-assists]` wins; legacy `[flight]` migrates.
+        let canonical = Config::parse("[flight-assists]\nflight_model = advanced\n");
+        assert_eq!(
+            FlightTuning::from_config(Some(&canonical)).flight_model,
+            FlightModel::Advanced
+        );
+        let legacy = Config::parse("[flight]\nflight_model = advanced\nhover_hold = true\n");
+        let migrated = FlightTuning::from_config(Some(&legacy));
+        assert_eq!(migrated.flight_model, FlightModel::Advanced);
+        assert!(migrated.assists.hover_hold);
+        let both = Config::parse(
+            "[flight-assists]\nflight_model = easy\n[flight]\nflight_model = advanced\n",
+        );
+        assert_eq!(
+            FlightTuning::from_config(Some(&both)).flight_model,
+            FlightModel::Easy,
+            "the canonical section wins over the legacy migration source"
+        );
+        // Legacy `[assist]` keys still migrate.
+        let legacy_assist = Config::parse("[assist]\nlimit_cyclic_range = true\n");
+        assert!(FlightTuning::from_config(Some(&legacy_assist))
+            .assists
+            .limit_cyclic_range);
     }
 
     #[test]

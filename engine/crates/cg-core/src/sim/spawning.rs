@@ -31,6 +31,10 @@ pub struct MissileState {
     /// Sidewinder guidance law select: class-6 spawns share the Hellfire
     /// visual template and loft machinery but use their own target link.
     pub sidewinder: bool,
+    /// Beam-riding manual ATGM select. Beam riders retain the Hellfire
+    /// visual/damage class but reject every target-link guidance path in
+    /// favor of continuous pursuit of the launcher's current beam.
+    pub beam_rider: bool,
 }
 
 /// +4° in oracle degree quanta, positive nose-up - the guided-missile
@@ -81,10 +85,20 @@ impl Sim {
         weapon_class: WeaponSlot,
         lock_index: i64,
         owner_index: i64,
+        beam_rider: bool,
         snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     ) -> (crate::object::Object, MissileState) {
-        let biased_pitch = player.pitch.wrapping_add(GUIDED_SPAWN_PITCH_BIAS);
-        let commanded_pitch = biased_pitch as i32;
+        let launch_pitch = if beam_rider {
+            player.pitch.wrapping_add(player.dynamics.beam_pitch_offset as u32)
+        } else {
+            player.pitch.wrapping_add(GUIDED_SPAWN_PITCH_BIAS)
+        };
+        let launch_yaw = if beam_rider {
+            player.yaw.wrapping_add(player.dynamics.beam_yaw_offset as u32)
+        } else {
+            player.yaw
+        };
+        let commanded_pitch = launch_pitch as i32;
         // Forward impulse of -0x355 along the longitudinal body axis,
         // rotated through the freshly written missile attitude - biased
         // launcher pitch (eax still holds launcher pitch + 0x2d82d80 at
@@ -96,9 +110,9 @@ impl Sim {
             -853,
             0,
             cg_mission::TransformEntry {
-                pitch: biased_pitch,
+                pitch: launch_pitch,
                 roll: 0,
-                yaw: player.yaw,
+                yaw: launch_yaw,
             },
         );
         let velocity_x = player.vx + i64::from(impulse_x);
@@ -116,7 +130,9 @@ impl Sim {
         } else {
             None
         };
-        let (initial_range, half_range) = if let Some((_, target_x, target_z, _, _, _)) =
+        let (initial_range, half_range) = if beam_rider {
+            (0, 0)
+        } else if let Some((_, target_x, target_z, _, _, _)) =
             target_entry
         {
             // Oracle 004a8594..004a85f0: horizontal terms are the missile's
@@ -134,12 +150,18 @@ impl Sim {
         };
         // Loft-bias tiers: ≈40°, halved at half-range ≤ ≈265.1 wu, halved
         // again at ≤ ≈133.3 wu.
-        let mut loft_bias = i64::from(cg_mission::oracle_angle_degrees(40));
-        if half_range <= cg_mission::position_units_for_feet(200) {
-            loft_bias = i64::from(cg_mission::oracle_angle_degrees(20));
-        }
-        if half_range <= cg_mission::position_units_for_feet(100) {
-            loft_bias >>= 1;
+        let mut loft_bias = if beam_rider {
+            0
+        } else {
+            i64::from(cg_mission::oracle_angle_degrees(40))
+        };
+        if !beam_rider {
+            if half_range <= cg_mission::position_units_for_feet(200) {
+                loft_bias = i64::from(cg_mission::oracle_angle_degrees(20));
+            }
+            if half_range <= cg_mission::position_units_for_feet(100) {
+                loft_bias >>= 1;
+            }
         }
         let behavior = if weapon_class == WeaponSlot::Stingers {
             crate::object::Behavior::Stinger
@@ -175,22 +197,23 @@ impl Sim {
             vx: velocity_x,
             vz: velocity_z,
             vy: velocity_y,
-            pitch: biased_pitch,
-            yaw: player.yaw,
+            pitch: launch_pitch,
+            yaw: launch_yaw,
             roll: 0,
             rotor: 0,
             blast_radius: 0,
             dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
         };
         let missile_guidance = MissileState {
-            own_target: lock_index,
+            own_target: if beam_rider { -1 } else { lock_index },
             owner: owner_index,
             guidance_range: initial_range,
             half_range,
             loft_bias,
             desired_pitch: commanded_pitch,
-            desired_yaw: player.yaw,
+            desired_yaw: launch_yaw,
             sidewinder: weapon_class == WeaponSlot::Sidewinders,
+            beam_rider,
         };
         (projectile, missile_guidance)
     }

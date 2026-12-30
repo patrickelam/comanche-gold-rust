@@ -457,6 +457,38 @@ than a hard-coded screen-center sprite. For rockets it forms the stationary
 reference against which the servo-driven I-beam of §2.3 visibly drops or
 rises.
 
+### 2.6 Beam-rider designator cue, clean-room extension
+
+The beam-riding ATGM uses the same fixed boresight reference plus a separate
+moving designator pipper. The pipper is a downward-pointing V whose arms sit
+at roughly fifty degrees from horizontal. Its two arms stop short of the
+lower apex so the exact beam point remains visually open. The apex pixel is
+the tiered magnetism cue: it is plotted in the secondary colour while the
+outer magnetism cone only leans the beam in weakly, and in the primary
+colour once the inner snap cone has placed the beam exactly on the target.
+
+The pipper's world projection uses the same longitudinal reference-vector
+family as the other weapon sights, but its orientation is airframe attitude
+plus the two virtual beam-designator servo lanes. It never projects a target
+object position directly. With no assistance the servo lanes return to zero
+and the pipper rejoins the fixed boresight reference.
+
+When a beam-riding aircraft has the missile class selected and a live direct
+lock is available, a dotted octagonal aperture is drawn around the fixed
+boresight center. The aperture represents the ±3.0° raw-boresight inner snap
+cone: its full angular width is 6.0°, scaled through the same optical
+projection-scalar relationship as the Hellfire engagement rectangle. The
+wider ±5.0° outer magnetism cone is not drawn; its onset is communicated by
+the pipper leaning in and the secondary-coloured apex pixel instead. The
+octagon is centered on the raw boresight rather than on the displaced pipper
+because the capture test itself is measured from raw airframe attitude.
+Without a live direct lock the aperture is hidden, while the centered pipper
+still communicates that the weapon remains manually beam-guided.
+
+This extension replaces only the beam-riding aircraft's Hellfire-state sight.
+Stock Hellfire aircraft retain the dotted engagement rectangle and range bar
+of §2.4 unchanged.
+
 ## 3. `004b0c4c`: target designation box and labels [BYTES]
 
 `004b0c4c` is the target-positioned TD-box orchestrator. It does not draw the

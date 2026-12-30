@@ -3,14 +3,18 @@ use super::radar::{
     radar_blip_colors, radar_blip_shape, radar_scope_aspect_q16, radar_scope_geometry,
     RADAR_WORLD_SPAN,
 };
-use super::systems::{mission_message_origin, targets_remaining_line, targets_remaining_origin};
+use super::systems::{
+    draw_rocket_burst_status, mission_message_origin, targets_remaining_line,
+    targets_remaining_origin,
+};
 use super::targeting::{clip_td_box, td_box_half_sizes, td_box_margin_halves};
 use super::weapons::{
+    beam_pipper_metrics, beam_sight_world_point, beam_snap_aperture_half_extents,
     boresight_reference_metrics, boresight_world_point, cannon_mount_sight_world_point,
-    draw_boresight_reference_shape, draw_cannon_sight, draw_hellfire_engagement,
-    draw_rocket_ibeam, hellfire_bar_length, hellfire_engagement_half_extents,
-    rocket_sight_world_point, weapon_count_uses_primary, weapon_count_width,
-    CANNON_SIGHT_PITCH_BIAS,
+    draw_beam_pipper, draw_beam_snap_aperture, draw_boresight_reference_shape, draw_cannon_sight,
+    draw_hellfire_engagement, draw_rocket_ibeam, hellfire_bar_length,
+    hellfire_engagement_half_extents, rocket_sight_world_point, weapon_count_uses_primary,
+    weapon_count_width, CANNON_SIGHT_PITCH_BIAS,
 };
 use super::*;
 
@@ -168,7 +172,7 @@ fn target_line_test_font() -> FntFont {
     data[6] = 1;
     data[7] = 3;
     let offset = data.len() as u32;
-    for char_code in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789".iter().copied() {
+    for char_code in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789:".iter().copied() {
         let glyph_offset = 8 + char_code as usize * 4;
         data[glyph_offset..glyph_offset + 4]
             .copy_from_slice(&((offset << 8) | 3).to_le_bytes());
@@ -231,6 +235,32 @@ fn targets_remaining_draws_at_oracle_cell_top_in_primary_pen() {
         0,
         "the one-row synthetic glyph occupies only the top row"
     );
+}
+
+#[test]
+fn rocket_burst_status_draws_in_the_vacant_malfunction_row() {
+    let font = target_line_test_font();
+    let mut frame = Frame::new(640, 480);
+    let colors = HudColors {
+        primary: 42,
+        secondary: 43,
+        warning: 44,
+        inset: 45,
+    };
+    draw_rocket_burst_status(&mut frame, &font, colors, "ROCKETS: 2X");
+    // Eleven width-three glyphs plus one spacing pixel per byte measure 44;
+    // layout subtracts the trailing spacing count for width 43. Center x is
+    // 7/8*640=560, so x=560-(43>>1)=539. The row is the status cluster's
+    // first cell top: 480-2*7-(480>>2)=346, the vacant MALFUNCTION slot.
+    let pixel_at = |px: i32, py: i32| frame.pixels[py as usize * frame.width + px as usize];
+    assert_eq!(pixel_at(539, 346), 42);
+    assert_eq!(pixel_at(539, 345), 0, "y is the cell top, not a baseline");
+    let row_has_pen = |row: i32| {
+        (0..frame.width as i32).any(|x| frame.pixels[row as usize * frame.width + x as usize] == 42)
+    };
+    assert!(!row_has_pen(354), "the BAY row is not touched");
+    assert!(!row_has_pen(362), "the GEAR row is not touched");
+    assert!(!row_has_pen(370), "the TARGETS row is not touched");
 }
 
 #[test]
@@ -427,6 +457,7 @@ fn stores_rail_threshold_is_unsigned_40000000() {
         stores_rail: 0x4000_0000,
         internal_bay: true,
         hellfire_count_no_dim: false,
+        beam_riding_atgm: false,
         target_priority: false,
         target_hold: false,
         target_hold_count: 0,
@@ -541,6 +572,85 @@ fn hellfire_engagement_draw_gate_is_strict_oracle_threshold() {
         frame.pixels.iter().any(|&pixel| pixel == 11),
         "the default optical scalar draws the dotted rectangle"
     );
+}
+
+#[test]
+fn beam_snap_aperture_scales_with_optical_angle() {
+    // The default 90-degree scalar maps the six-degree total aperture width
+    // to forty-two pixels at 640 wide, or a twenty-one-pixel radius.
+    assert_eq!(
+        beam_snap_aperture_half_extents(0x4000_0000, 640, 0x1_0000),
+        (21, 21)
+    );
+    assert_eq!(
+        beam_snap_aperture_half_extents(0x4000_0000, 320, 0x1_0000),
+        (10, 10)
+    );
+    assert_eq!(beam_snap_aperture_half_extents(0, 640, 0x1_0000), (0, 0));
+}
+
+#[test]
+fn beam_snap_aperture_is_a_dotted_octagon() {
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    let mut frame = Frame::new(320, 200);
+    draw_beam_snap_aperture(&mut frame, colors, 160, 100, 8, 8);
+    // Radius eight gives horizontal/vertical sides plus diagonal corners.
+    // Each edge uses the shared four-on/four-off dotted cadence.
+    assert_eq!(frame.pixels[92 * 320 + 156], 11);
+    assert_eq!(frame.pixels[92 * 320 + 159], 11);
+    assert_eq!(frame.pixels[92 * 320 + 160], 0);
+    assert_eq!(frame.pixels[92 * 320 + 164], 11);
+    assert_eq!(frame.pixels[96 * 320 + 168], 11);
+}
+
+#[test]
+fn beam_pipper_leaves_open_apex_until_assist_is_active() {
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    assert_eq!(beam_pipper_metrics(320), (5, 6));
+    let mut frame = Frame::new(320, 200);
+    draw_beam_pipper(&mut frame, colors, 160, 100, false, false);
+    assert_eq!(frame.pixels[94 * 320 + 155], 11);
+    assert_eq!(frame.pixels[94 * 320 + 165], 11);
+    assert_eq!(frame.pixels[100 * 320 + 160], 0, "manual beam apex remains open");
+    draw_beam_pipper(&mut frame, colors, 160, 100, true, false);
+    assert_eq!(
+        frame.pixels[100 * 320 + 160],
+        12,
+        "outer-cone magnetism plots the apex pixel in the secondary colour"
+    );
+    draw_beam_pipper(&mut frame, colors, 160, 100, true, true);
+    assert_eq!(
+        frame.pixels[100 * 320 + 160],
+        11,
+        "the inner snap cone plots the apex pixel in the primary colour"
+    );
+}
+
+#[test]
+fn beam_sight_uses_virtual_designator_servos() {
+    let mut player = test_player();
+    player.dynamics.beam_pitch_offset = 0x0100_0000;
+    player.dynamics.beam_yaw_offset = 0x0100_0000;
+    player.dynamics.rocket_pitch_offset = -0x0100_0000;
+    player.dynamics.rocket_yaw_offset = -0x0100_0000;
+    let (x, alt, z) = beam_sight_world_point(
+        &player,
+        (player.x, player.z, player.alt),
+        0x1000_0000,
+    );
+    assert!(x < 0, "positive beam yaw projects left in oracle angle convention: {x:x}");
+    assert!(alt > player.alt, "positive beam pitch raises the designator point: {alt:x}");
+    assert!(z < -0xf0_0000, "the designator remains forward at small offsets: {z:x}");
 }
 
 #[test]

@@ -82,23 +82,14 @@ fn free_port() -> u16 {
 
 /// Minimal blocking HTTP/1.1 request for the admin API. Returns
 /// (status, headers, body).
-fn http_request(
-    method: &str,
-    port: u16,
-    path: &str,
-    body: Option<&str>,
-    cookie: Option<&str>,
-) -> (u16, String, String) {
+fn http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("admin connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
-    let cookie_header = cookie
-        .map(|cookie_value| format!("Cookie: {cookie_value}\r\n"))
-        .unwrap_or_default();
     let body = body.unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cookie_header}Connection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -114,8 +105,8 @@ fn http_request(
     (status, head.to_string(), body.to_string())
 }
 
-fn http_post(port: u16, path: &str, body: &str, cookie: Option<&str>) -> (u16, String, String) {
-    http_request("POST", port, path, Some(body), cookie)
+fn http_post(port: u16, path: &str, body: &str) -> (u16, String, String) {
+    http_request("POST", port, path, Some(body))
 }
 
 fn wait_child(child: &mut Child, deadline: Duration, what: &str) -> bool {
@@ -178,18 +169,14 @@ impl Drop for ClientGuard {
 /// everything else around this lock.
 static E2E_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-
-
-
-
-/// Spawn a real server and complete its admin setup/login flow. E2E
-/// scenarios share this fixture but intentionally keep independent
-/// temp data dirs because the admin password persists server-side.
-fn spawn_admin_server(
+/// Spawn a real server with authentication disabled. E2E scenarios share
+/// this fixture but intentionally keep independent temp data dirs because
+/// lobby state persists server-side.
+fn spawn_unauthenticated_server(
     root: &Path,
     server_bin: &Path,
     label: &str,
-) -> (ServerGuard, u16, u16, PathBuf, String) {
+) -> (ServerGuard, u16, u16, PathBuf) {
     let admin_port = free_port();
     let game_port = free_port();
     let work = std::env::temp_dir().join(format!(
@@ -200,6 +187,7 @@ fn spawn_admin_server(
     let data_dir = work.join("server-data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let mut server = Command::new(server_bin)
+        .env_remove("CG_SERVER_ADMIN_PASSWORD")
         .arg("serve")
         .arg("--assets")
         .arg(root.join("game/install"))
@@ -231,29 +219,7 @@ fn spawn_admin_server(
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(ready, "cg-server did not bind the admin port within 30s");
-    let password = "e2e-admin-pass";
-    let (status, _, _) = http_post(
-        admin_port,
-        "/api/setup",
-        &format!("{{\"password\": \"{password}\"}}"),
-        None,
-    );
-    assert_eq!(status, 200, "setup: unexpected status");
-    let (status, headers, _) = http_post(
-        admin_port,
-        "/api/auth/login",
-        &format!("{{\"password\": \"{password}\"}}"),
-        None,
-    );
-    assert_eq!(status, 200, "login: unexpected status");
-    let cookie = headers
-        .lines()
-        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
-        .and_then(|line| line.split_once(':').map(|(_, value)| value.trim()))
-        .and_then(|value| value.split(';').next())
-        .expect("login cookie")
-        .to_string();
-    (ServerGuard(server), admin_port, game_port, work, cookie)
+    (ServerGuard(server), admin_port, game_port, work)
 }
 
 fn spawn_headless_comanche_client(
@@ -399,8 +365,8 @@ fn run_scenario_mixed_impairment(
         eprintln!("skipping e2e: comanche binary predates --connect (stale build artifact)");
         return None;
     }
-    let (_server, admin_port, game_port, work, cookie) =
-        spawn_admin_server(&root, &server_bin, label);
+    let (_server, admin_port, game_port, work) =
+        spawn_unauthenticated_server(&root, &server_bin, label);
     let mut create_body = serde_json::json!({
         "name": format!("e2e-{label}"),
         "mission": mission_ref,
@@ -411,7 +377,7 @@ fn run_scenario_mixed_impairment(
     if let Some(modifiers) = modifiers {
         create_body["modifiers"] = modifiers;
     }
-    let (status, _, body) = http_post(admin_port, "/api/lobbies", &create_body.to_string(), Some(&cookie));
+    let (status, _, body) = http_post(admin_port, "/api/lobbies", &create_body.to_string());
     assert_eq!(status, 200, "lobby create: {body}");
     let lobby = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
         .as_u64()
@@ -455,7 +421,6 @@ fn run_scenario_mixed_impairment(
         admin_port,
         &format!("/api/lobbies/{lobby}"),
         None,
-        Some(&cookie),
     );
     assert_eq!(status, 200, "lobby detail: {body}");
     let detail = serde_json::from_str::<serde_json::Value>(&body).expect("lobby detail json");
@@ -1286,8 +1251,8 @@ fn client_disconnect_rejoins_running_mission() {
         eprintln!("skipping reconnect e2e: comanche binary predates --connect");
         return;
     }
-    let (_server, admin_port, game_port, work, cookie) =
-        spawn_admin_server(&root, &server_bin, "reconnect2");
+    let (_server, admin_port, game_port, work) =
+        spawn_unauthenticated_server(&root, &server_bin, "reconnect2");
     let create_body = serde_json::json!({
         "name": "e2e-reconnect2",
         "mission": "retail:C1M1",
@@ -1295,7 +1260,7 @@ fn client_disconnect_rejoins_running_mission() {
         "max_players": 2,
         "sync_mode": "modern",
     });
-    let (status, _, body) = http_post(admin_port, "/api/lobbies", &create_body.to_string(), Some(&cookie));
+    let (status, _, body) = http_post(admin_port, "/api/lobbies", &create_body.to_string());
     assert_eq!(status, 200, "reconnect lobby create: {body}");
     let lobby = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
         .as_u64()
@@ -1337,7 +1302,6 @@ fn client_disconnect_rejoins_running_mission() {
         admin_port,
         &format!("/api/lobbies/{lobby}"),
         None,
-        Some(&cookie),
     );
     assert_eq!(status, 200, "pre-kill lobby detail: {body}");
     let pre_kill: serde_json::Value = serde_json::from_str(&body).expect("pre-kill lobby json");
@@ -1414,7 +1378,6 @@ fn client_disconnect_rejoins_running_mission() {
         admin_port,
         &format!("/api/lobbies/{lobby}"),
         None,
-        Some(&cookie),
     );
     assert_eq!(status, 200, "reconnect lobby detail: {body}");
     let detail: serde_json::Value = serde_json::from_str(&body).expect("lobby detail json");

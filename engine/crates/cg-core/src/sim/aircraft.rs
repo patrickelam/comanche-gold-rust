@@ -1880,7 +1880,7 @@ impl Sim {
             .map(|target_id| target_id.index as i64)
             .unwrap_or(-1);
         let (projectile, mut guidance) =
-            Self::guided_spawn(object, spawn_position, weapon_class, target_lock, index as i64, snapshot);
+            Self::guided_spawn(object, spawn_position, weapon_class, target_lock, index as i64, false, snapshot);
         if ai_state.move_verb == AircraftMoveVerb::Wing && mode == 3 {
             // 0045ca98: the WING class-3 branch overwrites the spawned
             // type-6 round's tick vector with 004a96f5, the fire-and-forget

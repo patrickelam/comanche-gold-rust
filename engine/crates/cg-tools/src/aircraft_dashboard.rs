@@ -193,7 +193,15 @@ fn note(profile: &VehicleProfile, arc_coverage: f64) -> String {
     }
 
     let hellfire_cap = stores.map(|stores| stores.hellfires);
-    if profile.disabled_weapons & weapon_toggle::HELLFIRES != 0 || hellfire_cap == Some(0) {
+    if profile.beam_riding_atgm {
+        if let Some(cap) = hellfire_cap {
+            if cap < i64::MAX {
+                parts.push(format!("{cap} ATGM"));
+            } else {
+                parts.push("ATGM".to_string());
+            }
+        }
+    } else if profile.disabled_weapons & weapon_toggle::HELLFIRES != 0 || hellfire_cap == Some(0) {
         parts.push("no HF".to_string());
     } else if let Some(cap) = hellfire_cap {
         if cap < i64::MAX {
@@ -497,6 +505,14 @@ mod tests {
         let hind = profile("hind");
         assert!((horizontal_arc_coverage(&hind) - 25.0).abs() < 0.1);
         assert!((cannon_power(&hind) - 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn beam_rider_caps_are_labeled_atgm() {
+        let svg = render_dashboard();
+        assert!(svg.contains("4 ATGM"));
+        assert!(svg.contains("8 ATGM"));
+        assert!(svg.contains("16 ATGM"));
     }
 
     #[test]

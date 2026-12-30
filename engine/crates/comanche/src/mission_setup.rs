@@ -1986,6 +1986,15 @@ fn build_mission_session_inner(
         altitude_modal: None,
         wingman_orders_modal: false,
         previous_mapper_collective: 128,
+        // `[enhancements] rocket_burst_mode` - non-oracle input-mapping
+        // preset. Unlike the gameplay enhancements above it needs no
+        // multiplayer/replay authority split: it only reshapes live local
+        // input into ordinary oracle fire events, and playback injects
+        // below the mapper entirely, so every session type can share the
+        // file value. Absent or stock means exact pass-through.
+        rocket_burst_mode: config_store::EnhancementSettings::from_config(config.as_ref())
+            .rocket_burst_mode,
+        rocket_burst: crate::mission_session::rocket_burst::RocketBurstInput::default(),
         panel_pitch_smoothed: 0,
         target_persistence_timer: 22,
         target_persistence_id: None,

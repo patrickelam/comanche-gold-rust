@@ -190,7 +190,7 @@ impl WorldProjection {
                 missile.loft_bias as i32,
                 missile.desired_pitch,
                 missile.desired_yaw as i32,
-                i32::from(missile.sidewinder),
+                i32::from(missile.sidewinder) | i32::from(missile.beam_rider) << 1,
             ];
         } else if matches!(
             object.behavior,

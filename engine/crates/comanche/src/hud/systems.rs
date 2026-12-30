@@ -224,6 +224,35 @@ pub fn draw_targets_remaining_status(
     let _ = draw_text(frame, font, origin_x, origin_y, &status_line, colors.primary);
 }
 
+/// Host-extension rocket burst-mode readout (non-oracle enhancement
+/// overlay). Draws one centered line in the first row of the `004af141`
+/// status cluster - the slot the oracle reserves for the MALFUNCTION line,
+/// whose health counters are not modeled and which therefore never emits -
+/// so the active preset sits directly above the BAY and GEAR advisories
+/// without shifting any oracle row. If the malfunction stream is ever
+/// wired, the two writers share this row and the placement must be
+/// revisited. The caller suppresses the readout entirely at the stock 1x
+/// preset, keeping the retail HUD clean.
+pub fn draw_rocket_burst_status(frame: &mut Frame, font: &FntFont, colors: HudColors, label: &str) {
+    let center_x = frame.width as i32 - (frame.width as i32 >> 3);
+    let initial_y =
+        frame.height as i32 - 2 * i32::from(font.cell_height) - (frame.height as i32 >> 2);
+    let measured = measure_text(font, 0, 0, label).max_x;
+    let layout_width = if measured == 0 {
+        0
+    } else {
+        measured - i32::from(font.horizontal_spacing)
+    };
+    let _ = draw_text(
+        frame,
+        font,
+        center_x - (layout_width >> 1),
+        initial_y,
+        label,
+        colors.primary,
+    );
+}
+
 /// Mission-clock text held in the oracle `004aee62` status buffer: a
 /// `MTC HH:MM:SS` line derived from the 60 Hz mission tick. The mission-side
 /// writer is not modeled; the line is formatted here from `input.tick`.

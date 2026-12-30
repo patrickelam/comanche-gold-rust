@@ -397,6 +397,142 @@ pub fn rocket_sight_world_point(
     oriented_sight_world_point(camera_position, distance, pitch, yaw)
 }
 
+/// Beam-rider designator point. The moving pipper follows airframe attitude
+/// plus the virtual beam servos. It deliberately does not consume any target
+/// object position: target magnetism influences only those servo lanes in
+/// the simulation.
+pub fn beam_sight_world_point(
+    player: &Object,
+    camera_position: (i64, i64, i64),
+    distance: i64,
+) -> (i64, i64, i64) {
+    let pitch = player
+        .pitch
+        .wrapping_add(player.dynamics.beam_pitch_offset as u32);
+    let yaw = player
+        .yaw
+        .wrapping_add(player.dynamics.beam_yaw_offset as u32);
+    oriented_sight_world_point(camera_position, distance, pitch, yaw)
+}
+
+/// Beam-rider snap-aperture angular radius in screen pixels. The aperture
+/// represents twice the simulation's raw-boresight half-angle, scaled by the
+/// same optical projection scalar relationship as the Hellfire engagement
+/// rectangle. Returns `(horizontal_radius, vertical_radius)`.
+pub fn beam_snap_aperture_half_extents(scale: i64, screen_width: i32, aspect: i64) -> (i32, i32) {
+    if scale <= 0 {
+        return (0, 0);
+    }
+    let quotient = (i128::from(cg_core::BEAM_SNAP_CONE.wrapping_mul(2)) << 32) / scale as i128;
+    let scaled_width = ((quotient * screen_width as i128) >> 32) as i64;
+    let radius_x = (scaled_width >> 1) as i32;
+    let radius_y = (((scaled_width >> 1) * aspect) as i128 >> 16) as i32;
+    (radius_x, radius_y)
+}
+
+/// Dotted octagonal beam-magnetism aperture centred on the raw boresight
+/// projection. Straight horizontal/vertical edges plus forty-five-degree
+/// corners keep the cue readable in the HUD's vector style while avoiding a
+/// rectangular envelope's oversized diagonal corners.
+pub(crate) fn draw_beam_snap_aperture(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+    radius_x: i32,
+    radius_y: i32,
+) {
+    if radius_x < 2 || radius_y < 2 {
+        return;
+    }
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let corner_x = ((radius_x + 1) >> 1).min(radius_x);
+    let corner_y = ((radius_y + 1) >> 1).min(radius_y);
+    let vertices = [
+        (center_x - radius_x + corner_x, center_y - radius_y),
+        (center_x + radius_x - corner_x, center_y - radius_y),
+        (center_x + radius_x, center_y - radius_y + corner_y),
+        (center_x + radius_x, center_y + radius_y - corner_y),
+        (center_x + radius_x - corner_x, center_y + radius_y),
+        (center_x - radius_x + corner_x, center_y + radius_y),
+        (center_x - radius_x, center_y + radius_y - corner_y),
+        (center_x - radius_x, center_y - radius_y + corner_y),
+    ];
+    for edge in 0..vertices.len() {
+        let (x0, y0) = vertices[edge];
+        let (x1, y1) = vertices[(edge + 1) % vertices.len()];
+        draw_line_dotted_indexed(
+            &mut frame.pixels,
+            frame_width,
+            frame_width,
+            frame_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            colors.primary,
+        );
+    }
+}
+
+/// Resolution-scaled beam pipper metrics: `(half_width, height)`. The shape
+/// is a downward V whose open lower apex is the exact designator point. The
+/// arm slope ratio 6:5 puts each arm at about fifty degrees from horizontal.
+pub fn beam_pipper_metrics(screen_width: i32) -> (i32, i32) {
+    let half_width = ((screen_width + 64) >> 7) + 2;
+    (half_width, (half_width * 6 / 5).max(3))
+}
+
+/// Downward-V beam pipper. The two arms stop short of the lower apex so the
+/// exact beam point stays visually open. The apex pixel is the tiered
+/// magnetism cue: secondary colour while the outer cone only leans the beam
+/// in weakly, primary colour once the inner cone snaps the beam onto the
+/// target.
+pub(crate) fn draw_beam_pipper(
+    frame: &mut Frame,
+    colors: HudColors,
+    center_x: i32,
+    center_y: i32,
+    assist_active: bool,
+    snap_active: bool,
+) {
+    let (frame_width, frame_height) = (frame.width, frame.height);
+    let (half_width, height) = beam_pipper_metrics(frame_width as i32);
+    draw_line_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        center_x - half_width,
+        center_y - height,
+        center_x - 1,
+        center_y - 1,
+        colors.primary,
+    );
+    draw_line_indexed(
+        &mut frame.pixels,
+        frame_width,
+        frame_width,
+        frame_height,
+        center_x + half_width,
+        center_y - height,
+        center_x + 1,
+        center_y - 1,
+        colors.primary,
+    );
+    if assist_active {
+        plot_indexed(
+            &mut frame.pixels,
+            frame_width,
+            frame_width,
+            frame_height,
+            center_x,
+            center_y,
+            if snap_active { colors.primary } else { colors.secondary },
+        );
+    }
+}
+
 /// Fixed pitch bias magnitude in the cannon sight projection,
 /// hud-geometry-spec §2.1. The byte stream subtracts `0xb60b60` (about 1°)
 /// in the oracle positive-up/model-forward-negative coordinate convention.
@@ -488,7 +624,40 @@ pub(crate) fn draw_weapon_sight(
             }
         }
         cg_core::WeaponSlot::Hellfires => {
-            if let Some((screen_x, screen_y)) = boresight_center {
+            if input.player.dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_CAPABLE != 0 {
+                if input.player.dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_LOCK != 0 {
+                    if let Some((screen_x, screen_y)) = boresight_center {
+                        let (radius_x, radius_y) = beam_snap_aperture_half_extents(
+                            i64::from(input.optical_zoom_scalar),
+                            frame.width as i32,
+                            1 << 16,
+                        );
+                        draw_beam_snap_aperture(
+                            frame,
+                            colors,
+                            screen_x,
+                            screen_y,
+                            radius_x,
+                            radius_y,
+                        );
+                    }
+                }
+                let (aim_x, aim_alt, aim_z) = beam_sight_world_point(
+                    input.player,
+                    input.camera_position,
+                    i64::from(32 * cg_core::flight::CELL_UNITS),
+                );
+                if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
+                    draw_beam_pipper(
+                        frame,
+                        colors,
+                        screen_x,
+                        screen_y,
+                        input.player.dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_ASSIST != 0,
+                        input.player.dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_SNAP != 0,
+                    );
+                }
+            } else if let Some((screen_x, screen_y)) = boresight_center {
                 // Oracle bytes at 004b0b51 consume DAT_00429882 directly. That
                 // global is the camera optical-zoom/projection scalar written by
                 // the zoom keys at 004bfd80/004c0a8b; target distance is not read
@@ -563,6 +732,9 @@ pub struct WeaponStatusInput {
     pub internal_bay: bool,
     /// `DAT_0043621f` analog: suppresses the Hellfire secondary fallback.
     pub hellfire_count_no_dim: bool,
+    /// Beam-riding missile class replaces the stock HELLFIRES label with the
+    /// generic ATGM label while retaining the same weapon-slot index.
+    pub beam_riding_atgm: bool,
     /// Control byte bit 0x80: target-priority mode.
     pub target_priority: bool,
     /// Control byte bit 0x40: targeting-memory mode (overrides priority).
@@ -625,7 +797,11 @@ pub fn draw_weapon_status_block(
     let state = input.state & 7;
 
     if state != 7 {
-        let label = WEAPON_STATUS_LABELS[state as usize];
+        let label = if state == cg_core::WeaponSlot::Hellfires.index() as u8 && input.beam_riding_atgm {
+            "ATGM"
+        } else {
+            WEAPON_STATUS_LABELS[state as usize]
+        };
         let text_x = centered_start_x(font, center_x, label);
         let _ = draw_text(frame, font, text_x, cell_top_y, label, colors.primary);
         cell_top_y += font.line_advance();

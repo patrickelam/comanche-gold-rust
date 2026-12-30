@@ -2,6 +2,16 @@ use super::*;
 
     static MENU_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Removes the resolved test comanche.cfg on drop - critically also when
+    /// the test panics, so a failed assertion cannot leave a stray config
+    /// file behind that poisons every later config-touching test run.
+    struct ConfigFileCleanup(std::path::PathBuf);
+    impl Drop for ConfigFileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     fn test_app() -> GameApp {
         GameApp::new(Vfs::new(), PathBuf::new())
     }
@@ -266,7 +276,8 @@ use super::*;
         );
 
         // An actual aircraft change starts the new airframe's package. The
-        // Hind has no Hellfire class and fills its thirty-two rocket packages.
+        // Hind's eight beam-riding ATGMs occupy eight stations and the other
+        // twenty-four stations carry rocket packages.
         let hind_index = app
             .helicopters
             .iter()
@@ -275,8 +286,8 @@ use super::*;
         app.preflight_flow.as_mut().unwrap().aircraft_index = hind_index;
         preflight_housekeeping_tick(&mut app);
         let loadout = &app.preflight.as_ref().unwrap().loadout;
-        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Hellfires), 0);
-        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Rockets), 128);
+        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Hellfires), 8);
+        assert_eq!(loadout.count(cg_mission::OrdnanceFamily::Rockets), 96);
     }
 
     #[test]
@@ -1472,8 +1483,8 @@ use super::*;
         assert_eq!(app.options_selected, 0);
         // The page is exactly its gameplay-enhancement rows plus Back - no
         // scroll window. Rendering rows live on the Video page.
-        assert_eq!(app.options_entries().len(), 5);
-        for expected in 1..=4 {
+        assert_eq!(app.options_entries().len(), 6);
+        for expected in 1..=5 {
             app.advance(&key_tap(Key::ArrowDown));
             assert_eq!(app.options_selected, expected);
         }
@@ -1520,6 +1531,7 @@ use super::*;
             !cfg.exists(),
             "test requires no pre-existing resolved comanche.cfg"
         );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
         let mut app = test_app();
         app.enter_options(Some(MenuScreen::Main));
         assert_eq!(app.enhancements, config_store::EnhancementSettings::stock());
@@ -1558,9 +1570,54 @@ use super::*;
             .expect("enhanced rockets row");
         assert!(rockets.0.contains("ON"), "row shows ON: {}", rockets.0);
 
-        // The second gameplay row persists independently through the same
+        // The Rocket Burst row sits between the rocket and cannon rows: it
+        // cycles the input preset rather than toggling, persisting each
+        // step through the same document write.
+        app.options_page = OptionsPage::Enhancements;
+        app.options_selected = 1; // Rocket Burst
+        assert_eq!(
+            app.enhancements.rocket_burst_mode,
+            config_store::RocketBurstMode::Single
+        );
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.enhancements.rocket_burst_mode,
+            config_store::RocketBurstMode::Pair
+        );
+        let text = std::fs::read_to_string(&cfg).expect("burst mode must persist");
+        assert!(text.contains("rocket_burst_mode = 2x"), "{text}");
+        // LEFT steps backward through the cyclic values and wraps to AUTO.
+        app.advance(&key_tap(Key::ArrowLeft));
+        app.advance(&key_tap(Key::ArrowLeft));
+        assert_eq!(
+            app.enhancements.rocket_burst_mode,
+            config_store::RocketBurstMode::Auto
+        );
+        app.enter_options(Some(MenuScreen::Main));
+        assert_eq!(
+            app.enhancements.rocket_burst_mode,
+            config_store::RocketBurstMode::Auto
+        );
+        app.options_page = OptionsPage::Enhancements;
+        app.options_selected = 1; // Rocket Burst
+        let rows = app.options_record_lines();
+        let burst = rows
+            .iter()
+            .find(|(label, _)| label.contains("Rocket Burst"))
+            .expect("rocket burst row");
+        assert!(burst.0.contains("AUTO"), "row shows AUTO: {}", burst.0);
+        // Restore stock so the rows below reason about their own keys only.
+        // Re-entering Options reset the selection to the first row.
+        app.options_selected = 1; // Rocket Burst
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(
+            app.enhancements.rocket_burst_mode,
+            config_store::RocketBurstMode::Single
+        );
+
+        // The third gameplay row persists independently through the same
         // enhancement document write.
-        app.options_selected = 1; // Enhanced Cannon
+        app.options_selected = 2; // Enhanced Cannon
         app.advance(&key_tap(Key::Enter));
         assert!(app.enhancements.enhanced_cannon);
         let text = std::fs::read_to_string(&cfg).expect("enhanced cannon must persist");
@@ -1568,10 +1625,10 @@ use super::*;
         app.enter_options(Some(MenuScreen::Main));
         assert!(app.enhancements.enhanced_cannon);
 
-        // Enhanced Hellfires is the third gameplay row: it persists through
+        // Enhanced Hellfires is the fourth gameplay row: it persists through
         // the same document write as the other setup-resolved enhancements.
         app.options_page = OptionsPage::Enhancements;
-        app.options_selected = 2; // Enhanced Hellfires
+        app.options_selected = 3; // Enhanced Hellfires
         app.advance(&key_tap(Key::Enter));
         assert!(app.enhancements.enhanced_hellfires);
         let text = std::fs::read_to_string(&cfg).expect("enhanced hellfires must persist");

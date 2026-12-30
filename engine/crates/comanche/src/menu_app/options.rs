@@ -46,6 +46,7 @@ impl GameApp {
     const OPTION_PAD_YAW_SENSITIVITY: usize = 30;
     const OPTION_PAD_ENDPOINT_MARGIN: usize = 31;
     const OPTION_PAD_COLLECTIVE_RATE: usize = 32;
+    const OPTION_ROCKET_BURST_MODE: usize = 33;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -226,6 +227,10 @@ impl GameApp {
                     adjust(Self::OPTION_ENHANCED_ROCKETS),
                 ),
                 (
+                    "Rocket Burst".to_string(),
+                    adjust(Self::OPTION_ROCKET_BURST_MODE),
+                ),
+                (
                     "Enhanced Cannon".to_string(),
                     adjust(Self::OPTION_ENHANCED_CANNON),
                 ),
@@ -322,6 +327,9 @@ impl GameApp {
                 self.gamepad_settings.collective_rate.to_string()
             }
             Self::OPTION_ENHANCED_ROCKETS => on_off_label(self.enhancements.enhanced_rockets).to_string(),
+            Self::OPTION_ROCKET_BURST_MODE => {
+                self.enhancements.rocket_burst_mode.label().to_string()
+            }
             Self::OPTION_ENHANCED_CANNON => on_off_label(self.enhancements.enhanced_cannon).to_string(),
             Self::OPTION_ENHANCED_HELLFIRES => {
                 on_off_label(self.enhancements.enhanced_hellfires).to_string()
@@ -601,6 +609,11 @@ impl GameApp {
             }
             Self::OPTION_ENHANCED_ROCKETS => {
                 self.enhancements.enhanced_rockets = !self.enhancements.enhanced_rockets;
+                self.persist_enhancement_settings();
+            }
+            Self::OPTION_ROCKET_BURST_MODE => {
+                self.enhancements.rocket_burst_mode =
+                    self.enhancements.rocket_burst_mode.cycle(forward);
                 self.persist_enhancement_settings();
             }
             Self::OPTION_ENHANCED_CANNON => {

@@ -192,7 +192,8 @@ fn missile_from_wire(state: &ObjectState) -> Option<MissileState> {
         loft_bias: i64::from(state.visual_ai[4]),
         desired_pitch: state.visual_ai[5],
         desired_yaw: state.visual_ai[6] as u32,
-        sidewinder: state.visual_ai[7] != 0,
+        sidewinder: state.visual_ai[7] & 1 != 0,
+        beam_rider: state.visual_ai[7] & 2 != 0,
     })
 }
 

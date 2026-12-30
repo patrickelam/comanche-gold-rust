@@ -196,15 +196,17 @@ fn bool_text(value: bool) -> String {
 /// authoritative extended host configuration rather than a save-file image:
 /// every bindable action is written explicitly, so menu rebinding cannot
 /// silently drop extensibility rows that are absent from the oracle's fixed
-/// option set. Oracle flight/control options are written in parallel under
-/// their existing `[flight]`, `[assist]`, and `[axes]` keys.
+/// option set. Flight options write to `[flight-assists]` and inversion to
+/// `[controls]` - the canonical sections matching the Options menu pages;
+/// legacy `[flight]`/`[assist]`/`[axes]` keys in old files are never
+/// rewritten but remain readable as migration sources.
 pub(crate) fn persist_control_configuration(
     keybinds: &Keybinds,
     tuning: &FlightTuning,
 ) -> io::Result<()> {
     let mut owned: Vec<(String, String, String)> = Vec::new();
     owned.push((
-        "flight".to_string(),
+        "flight-assists".to_string(),
         "flight_model".to_string(),
         match tuning.flight_model {
             FlightModel::Easy => "easy",
@@ -213,42 +215,42 @@ pub(crate) fn persist_control_configuration(
         .to_string(),
     ));
     owned.push((
-        "assist".to_string(),
+        "flight-assists".to_string(),
         "fantail_mix_cyclic".to_string(),
         bool_text(tuning.assists.fantail_mix_cyclic),
     ));
     owned.push((
-        "assist".to_string(),
+        "flight-assists".to_string(),
         "limit_cyclic_range".to_string(),
         bool_text(tuning.assists.limit_cyclic_range),
     ));
     owned.push((
-        "assist".to_string(),
+        "flight-assists".to_string(),
         "limit_collective_overtorque".to_string(),
         bool_text(tuning.assists.limit_collective_overtorque),
     ));
     owned.push((
-        "assist".to_string(),
+        "flight-assists".to_string(),
         "hover_hold".to_string(),
         bool_text(tuning.assists.hover_hold),
     ));
     owned.push((
-        "assist".to_string(),
+        "flight-assists".to_string(),
         "vertical_stabilizer".to_string(),
         bool_text(tuning.assists.vertical_stabilizer),
     ));
     owned.push((
-        "axes".to_string(),
+        "controls".to_string(),
         "invert_pitch".to_string(),
         bool_text(keybinds.invert_pitch),
     ));
     owned.push((
-        "axes".to_string(),
+        "controls".to_string(),
         "invert_roll".to_string(),
         bool_text(keybinds.invert_roll),
     ));
     owned.push((
-        "axes".to_string(),
+        "controls".to_string(),
         "invert_yaw".to_string(),
         bool_text(keybinds.invert_yaw),
     ));
@@ -314,6 +316,12 @@ pub(crate) fn enhanced_cannon_from_config(config: &Config) -> bool {
         config.bool_or("enhancements", "advanced_cannon", false)
     }
 }
+/// Rocket burst-mode input preset. Unlike the gameplay enhancements above
+/// this one never touches sim behavior: it is host input mapping that
+/// reshapes the local trigger into ordinary oracle fire-event counts, so
+/// recordings, multiplayer packing, and thin-client replication need no
+/// wire or lobby authority for it. `1x` is stock-exact pass-through.
+pub(crate) const ROCKET_BURST_MODE_KEY: &str = "rocket_burst_mode";
 /// Legacy single-slider key. Read-only migration source: when a channel's
 /// new key is absent the legacy level seeds it, but `persist_enhancements`
 /// never rewrites this key - an existing user level survives untouched.
@@ -384,12 +392,22 @@ impl RendererMode {
     }
 }
 
+/// Read a graphics key from its canonical `[video]` home first, falling
+/// back to the legacy `[enhancements]` section where pre-reorganization
+/// configurations carry them. The legacy section is a read-only migration
+/// source: persistence always writes `[video]`.
+fn graphics_key<'a>(config: &'a Config, key: &str) -> Option<&'a str> {
+    config
+        .get("video", key)
+        .or_else(|| config.get("enhancements", key))
+}
+
 /// Resolve the renderer mode from a parsed config. The explicit tri-state
 /// key wins; when it is absent, the legacy boolean remains honored exactly
 /// so existing `gpu_renderer = false` configurations still select the
 /// oracle CPU renderer rather than being force-migrated.
 pub(crate) fn renderer_mode_from_config(config: &Config) -> RendererMode {
-    if let Some(value) = config.get("enhancements", RENDERER_KEY) {
+    if let Some(value) = graphics_key(config, RENDERER_KEY) {
         if let Some(mode) = RendererMode::parse(value) {
             return mode;
         }
@@ -495,6 +513,82 @@ impl GpuMsaaMode {
     }
 }
 
+/// Rocket burst-mode input preset. Host input mapping only: the mode
+/// reshapes the local trigger into ordinary oracle fire-event counts before
+/// recording/packing/stepping, so the deterministic sim, replays, and
+/// multiplayer replication all observe plain input either way. `Single` is
+/// stock-exact pass-through (including keyboard typematic); the burst modes
+/// are edge-triggered one burst per trigger pull so typematic repeat cannot
+/// re-fire them, and `Auto` sustains the oracle's one-per-tick ordnance
+/// consumption rate while the trigger is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RocketBurstMode {
+    Single,
+    Pair,
+    Quad,
+    Octet,
+    Auto,
+}
+
+impl RocketBurstMode {
+    pub(crate) const ALL: [RocketBurstMode; 5] = [
+        RocketBurstMode::Single,
+        RocketBurstMode::Pair,
+        RocketBurstMode::Quad,
+        RocketBurstMode::Octet,
+        RocketBurstMode::Auto,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Single => "1X",
+            Self::Pair => "2X",
+            Self::Quad => "4X",
+            Self::Octet => "8X",
+            Self::Auto => "AUTO",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "1x" | "single" | "semi" | "off" => Some(Self::Single),
+            "2" | "2x" | "pair" => Some(Self::Pair),
+            "4" | "4x" | "quad" => Some(Self::Quad),
+            "8" | "8x" | "octet" => Some(Self::Octet),
+            "auto" | "full" | "fullauto" | "full-auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Single => "1x",
+            Self::Pair => "2x",
+            Self::Quad => "4x",
+            Self::Octet => "8x",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Rockets queued per trigger-pull edge in the burst modes. `Single`
+    /// passes raw press events through untouched and `Auto` is held-level
+    /// driven, so neither has a per-edge count.
+    pub(crate) fn burst_count(self) -> Option<u32> {
+        match self {
+            Self::Single | Self::Auto => None,
+            Self::Pair => Some(2),
+            Self::Quad => Some(4),
+            Self::Octet => Some(8),
+        }
+    }
+
+    pub(crate) fn cycle(self, forward: bool) -> Self {
+        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0) as i32;
+        let count = Self::ALL.len() as i32;
+        Self::ALL[(index + if forward { 1 } else { -1 }).rem_euclid(count) as usize]
+    }
+}
+
 /// Effective `[enhancements]` settings as the Options screen edits them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnhancementSettings {
@@ -518,6 +612,9 @@ pub(crate) struct EnhancementSettings {
     /// stock always-a-Comanche campaign exactly, ignoring any configured
     /// selection.
     pub allow_aircraft_selection: bool,
+    /// Rocket burst-mode input preset - host input mapping only, never a
+    /// sim/lobby authority concern. Stock is `Single` (1x pass-through).
+    pub rocket_burst_mode: RocketBurstMode,
 }
 
 impl EnhancementSettings {
@@ -535,6 +632,7 @@ impl EnhancementSettings {
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
             allow_aircraft_selection: true,
+            rocket_burst_mode: RocketBurstMode::Single,
         }
     }
 
@@ -566,20 +664,25 @@ impl EnhancementSettings {
             terrain_distance_level: channel(TERRAIN_DISTANCE_KEY),
             object_distance_level: channel(OBJECT_DISTANCE_KEY),
             renderer_mode: renderer_mode_from_config(config),
-            gpu_msaa: config
-                .get("enhancements", GPU_MSAA_KEY)
+            gpu_msaa: graphics_key(config, GPU_MSAA_KEY)
                 .and_then(GpuMsaaMode::parse)
                 .unwrap_or(if config.bool_or("enhancements", GPU_ANTI_ALIASING_KEY, false) {
                     GpuMsaaMode::X4
                 } else {
                     GpuMsaaMode::Off
                 }),
-            gpu_fxaa: config.bool_or("enhancements", GPU_FXAA_KEY, false),
+            gpu_fxaa: graphics_key(config, GPU_FXAA_KEY)
+                .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
+                .unwrap_or(false),
             allow_aircraft_selection: config.bool_or(
                 "enhancements",
                 ALLOW_AIRCRAFT_SELECTION_KEY,
                 true,
             ),
+            rocket_burst_mode: config
+                .get("enhancements", ROCKET_BURST_MODE_KEY)
+                .and_then(RocketBurstMode::parse)
+                .unwrap_or(RocketBurstMode::Single),
         }
     }
 }
@@ -589,7 +692,13 @@ impl EnhancementSettings {
 /// original 2x preset level).
 /// `None` means the key is absent or unparseable.
 fn render_distance_level_value(config: &Config, key: &str) -> Option<u8> {
-    let raw = config.get("enhancements", key)?;
+    // `enhanced_render_distance` is legacy-only and never moved sections;
+    // the split terrain/object channels read `[video]` first.
+    let raw = if key == ENHANCED_RENDER_DISTANCE_KEY {
+        config.get("enhancements", key)?
+    } else {
+        graphics_key(config, key)?
+    };
     if let Ok(level) = raw.parse::<u8>() {
         return Some(level.min(crate::mission_objects::RENDER_DISTANCE_LEVEL_COUNT as u8 - 1));
     }
@@ -623,35 +732,57 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
         ),
         (
             "enhancements".to_string(),
+            ALLOW_AIRCRAFT_SELECTION_KEY.to_string(),
+            bool_text(settings.allow_aircraft_selection),
+        ),
+        (
+            "enhancements".to_string(),
+            ROCKET_BURST_MODE_KEY.to_string(),
+            settings.rocket_burst_mode.as_config_value().to_string(),
+        ),
+        // Graphics keys write to their canonical `[video]` home; the
+        // legacy `[enhancements]` copies in old files stay unread once the
+        // canonical key exists. All `[video]` edits stay contiguous at the
+        // end because `update_text` appends missing sections in edit order.
+        (
+            "video".to_string(),
             TERRAIN_DISTANCE_KEY.to_string(),
             settings.terrain_distance_level.to_string(),
         ),
         (
-            "enhancements".to_string(),
+            "video".to_string(),
             OBJECT_DISTANCE_KEY.to_string(),
             settings.object_distance_level.to_string(),
         ),
         (
-            "enhancements".to_string(),
+            "video".to_string(),
             RENDERER_KEY.to_string(),
             settings.renderer_mode.as_config_value().to_string(),
         ),
         (
-            "enhancements".to_string(),
+            "video".to_string(),
             GPU_MSAA_KEY.to_string(),
             settings.gpu_msaa.as_config_value().to_string(),
         ),
         (
-            "enhancements".to_string(),
+            "video".to_string(),
             GPU_FXAA_KEY.to_string(),
             bool_text(settings.gpu_fxaa),
         ),
-        (
-            "enhancements".to_string(),
-            ALLOW_AIRCRAFT_SELECTION_KEY.to_string(),
-            bool_text(settings.allow_aircraft_selection),
-        ),
     ]
+}
+
+/// Targeted single-key write for the in-flight burst-mode cycle keybind:
+/// mid-mission the session holds no other live enhancement state, so the
+/// full-block `persist_enhancements` would risk clobbering concurrent edits
+/// with stale values. The one-key transform leaves everything else on disk
+/// byte-identical.
+pub(crate) fn persist_rocket_burst_mode(mode: RocketBurstMode) -> io::Result<()> {
+    write_config_edits(&[(
+        "enhancements",
+        ROCKET_BURST_MODE_KEY,
+        mode.as_config_value(),
+    )])
 }
 
 /// Persist the enhancement settings through the same read-modify-write
@@ -673,7 +804,7 @@ pub(crate) fn persist_enhancements(settings: &EnhancementSettings) -> io::Result
 /// enhancement keys from a mission session that does not own their
 /// interactive frontend state.
 pub(crate) fn persist_renderer_mode(mode: RendererMode) -> io::Result<()> {
-    write_config_edits(&[("enhancements", RENDERER_KEY, mode.as_config_value())])
+    write_config_edits(&[("video", RENDERER_KEY, mode.as_config_value())])
 }
 
 /// Persist only the live AA settings changed by BAR0's VIDEO rows. Like
@@ -684,8 +815,8 @@ pub(crate) fn persist_gpu_antialiasing_settings(
     fxaa: bool,
 ) -> io::Result<()> {
     write_config_edits(&[
-        ("enhancements", GPU_MSAA_KEY, msaa.as_config_value()),
-        ("enhancements", GPU_FXAA_KEY, bool_text(fxaa).as_str()),
+        ("video", GPU_MSAA_KEY, msaa.as_config_value()),
+        ("video", GPU_FXAA_KEY, bool_text(fxaa).as_str()),
     ])
 }
 
@@ -700,8 +831,8 @@ pub(crate) fn persist_render_distance_levels(
     let terrain = terrain_level.to_string();
     let object = object_level.to_string();
     write_config_edits(&[
-        ("enhancements", TERRAIN_DISTANCE_KEY, terrain.as_str()),
-        ("enhancements", OBJECT_DISTANCE_KEY, object.as_str()),
+        ("video", TERRAIN_DISTANCE_KEY, terrain.as_str()),
+        ("video", OBJECT_DISTANCE_KEY, object.as_str()),
     ])
 }
 
@@ -715,13 +846,13 @@ pub(crate) fn persist_show_fps(enabled: bool) -> io::Result<()> {
     write_config_edits(&[("video", SHOW_FPS_KEY, bool_text(enabled).as_str())])
 }
 
-// ---- [gamepad] device bindings and tuning --------------------------------
+// ---- [controls] device bindings and tuning -------------------------------
 //
 // The keybind editor's analog axis rows and the Options → Controls pad rows
 // share this writer. Everything menu-editable is written explicitly in one
-// pass so menu rebinding cannot silently drop rows; `device` and
-// `sdl_mappings` are deliberately absent - they are probe-workflow keys the
-// read-modify-write transform preserves untouched.
+// pass so menu rebinding cannot silently drop rows; `device` is deliberately
+// absent - it is a probe-workflow key the read-modify-write transform
+// preserves untouched.
 
 /// Shortest round-trip percent serialization: the f32 percent value prints
 /// without trailing-zero noise and parses back bit-exactly (`6.25` for the
@@ -748,18 +879,18 @@ pub(crate) fn gamepad_edits(settings: &crate::input::GamepadSettings) -> Vec<(St
     };
     let mut owned: Vec<(String, String, String)> = Vec::new();
     let mut push = |key: &str, value: String| {
-        owned.push(("gamepad".to_string(), key.to_string(), value));
+        owned.push(("controls".to_string(), key.to_string(), value));
     };
     push("deadzone_percent", percent_text(settings.deadzone));
     push("sensitivity_percent", percent_text(settings.sensitivity));
     push("pitch_sensitivity_percent", percent_text(settings.pitch_sensitivity));
     push("roll_sensitivity_percent", percent_text(settings.roll_sensitivity));
     push("yaw_sensitivity_percent", percent_text(settings.yaw_sensitivity));
-    // invert_pitch/roll/yaw are deliberately not written: absent keys fall
-    // back to the shared [axes] flags at load, and pinning them here would
-    // freeze the pad away from the unified inversion rows the menu edits.
-    // Hand-written overrides survive untouched because the transform only
-    // rewrites the keys in this list.
+    // pad_invert_pitch/roll/yaw are deliberately not written: absent keys
+    // fall back to the shared inversion flags at load, and pinning them here
+    // would freeze the pad away from the unified inversion rows the menu
+    // edits. Hand-written overrides survive untouched because the transform
+    // only rewrites the keys in this list.
     push("invert_collective", bool_text(settings.invert_collective));
     push("cyclic_pitch_axis", axis_text(settings.pitch_axis));
     push("cyclic_roll_axis", axis_text(settings.roll_axis));
@@ -774,7 +905,7 @@ pub(crate) fn gamepad_edits(settings: &crate::input::GamepadSettings) -> Vec<(St
     owned
 }
 
-/// Persist the complete menu-editable `[gamepad]` configuration through the
+/// Persist the complete menu-editable `[controls]` configuration through the
 /// shared read-modify-write transform.
 pub(crate) fn persist_gamepad_settings(settings: &crate::input::GamepadSettings) -> io::Result<()> {
     let owned = gamepad_edits(settings);
@@ -817,7 +948,7 @@ pub(crate) fn persist_mp_server(addr: &str) -> io::Result<()> {
     write_config_edits(&[("net", MP_SERVER_KEY, addr)])
 }
 
-// ---- [tuning] gameplay profiles -----------------------------------------
+// ---- [gameplay-tuning] gameplay profiles --------------------------------
 //
 // Optional per-group gameplay tuning (cg_core::sim::GameplayTuning). The
 // single-player Options menu edits these keys; multiplayer lobbies never
@@ -825,14 +956,18 @@ pub(crate) fn persist_mp_server(addr: &str) -> io::Result<()> {
 // only tuning source in a networked match, and leaving a lobby restores
 // whatever local values were here before joining.
 //
-// Key scheme under `[tuning]`: `<side>_health`, `<side>_range`,
+// Key scheme under `[gameplay-tuning]`: `<side>_health`, `<side>_range`,
 // `<side>_ammo` hold bounded percentages (health/range 25..=400 step 25,
 // ammo 0..=400 step 25; 100 = stock), and `<side>_weapons` holds a
 // comma-separated list of disabled weapon tokens (`cannon`, `rockets`,
 // `stingers`, `hellfires`, `sidewinders`, `artillery`, `ground_missiles`).
-// Missing keys/section resolve to stock.
+// Missing keys/section resolve to stock. The pre-reorganization `[tuning]`
+// section remains a read-only migration source.
 
 use cg_core::sim::{weapon_toggle, GameplayTuning, GroupTuning, TuningSide};
+
+/// Canonical Gameplay Tuning config section, matching the Options menu page.
+pub(crate) const GAMEPLAY_TUNING_SECTION: &str = "gameplay-tuning";
 
 const TUNING_FIELDS: [&str; 4] = ["health", "range", "ammo", "weapons"];
 
@@ -840,9 +975,16 @@ fn tuning_key(side: TuningSide, field: &str) -> String {
     format!("{}_{}", side.name(), field)
 }
 
-fn tuning_u16(config: &Config, side: TuningSide, field: &str, stock: u16) -> u16 {
+/// Read a tuning key from canonical `[gameplay-tuning]` first, falling back
+/// to legacy `[tuning]`.
+fn tuning_value<'a>(config: &'a Config, key: &str) -> Option<&'a str> {
     config
-        .get("tuning", &tuning_key(side, field))
+        .get(GAMEPLAY_TUNING_SECTION, key)
+        .or_else(|| config.get("tuning", key))
+}
+
+fn tuning_u16(config: &Config, side: TuningSide, field: &str, stock: u16) -> u16 {
+    tuning_value(config, &tuning_key(side, field))
         .and_then(|value| value.trim().parse::<u16>().ok())
         .unwrap_or(stock)
 }
@@ -857,7 +999,7 @@ fn tuning_group_from_config(config: Option<&Config>, side: TuningSide) -> GroupT
         ammo_percent: tuning_u16(config, side, "ammo", 100),
         disabled_weapons: 0,
     };
-    if let Some(list) = config.get("tuning", &tuning_key(side, "weapons")) {
+    if let Some(list) = tuning_value(config, &tuning_key(side, "weapons")) {
         for token in list.split(',') {
             if let Some(bit) = weapon_toggle::bit_for_name(token) {
                 group.disabled_weapons |= bit;
@@ -872,11 +1014,11 @@ fn tuning_group_from_config(config: Option<&Config>, side: TuningSide) -> GroupT
     group
 }
 
-/// Read the `[tuning]` section into a [`GameplayTuning`]. Absent or invalid
-/// fields resolve to stock per group.
+/// Read the `[gameplay-tuning]` section into a [`GameplayTuning`]. Absent
+/// or invalid fields resolve to stock per group.
 pub(crate) fn tuning_from_config(config: Option<&Config>) -> GameplayTuning {
     let enemy_count_percent = config
-        .and_then(|config| config.get("tuning", "enemy_count"))
+        .and_then(|config| tuning_value(config, "enemy_count"))
         .and_then(|value| value.trim().parse::<u16>().ok())
         .unwrap_or(100);
     let tuning = GameplayTuning {
@@ -900,7 +1042,7 @@ pub(crate) fn tuning_from_config(config: Option<&Config>) -> GameplayTuning {
 pub(crate) fn tuning_edits(tuning: &GameplayTuning) -> Vec<(String, String, String)> {
     let mut owned = Vec::new();
     owned.push((
-        "tuning".to_string(),
+        GAMEPLAY_TUNING_SECTION.to_string(),
         "enemy_count".to_string(),
         tuning.enemy_count_percent.to_string(),
     ));
@@ -918,7 +1060,11 @@ pub(crate) fn tuning_edits(tuning: &GameplayTuning) -> Vec<(String, String, Stri
                     .collect::<Vec<_>>()
                     .join(","),
             };
-            owned.push(("tuning".to_string(), tuning_key(side, field), value));
+            owned.push((
+                GAMEPLAY_TUNING_SECTION.to_string(),
+                tuning_key(side, field),
+                value,
+            ));
         }
     }
     owned
@@ -1318,6 +1464,59 @@ mod tests {
     }
 
     #[test]
+    fn rocket_burst_mode_parses_cycles_and_round_trips() {
+        // Absent key and stock value both resolve to the pass-through mode.
+        assert_eq!(
+            EnhancementSettings::stock().rocket_burst_mode,
+            RocketBurstMode::Single
+        );
+        for (text, mode) in [
+            ("1x", RocketBurstMode::Single),
+            ("2x", RocketBurstMode::Pair),
+            ("4X", RocketBurstMode::Quad),
+            ("8x", RocketBurstMode::Octet),
+            ("auto", RocketBurstMode::Auto),
+        ] {
+            let config = Config::parse(&format!("[enhancements]\nrocket_burst_mode = {text}\n"));
+            assert_eq!(
+                EnhancementSettings::from_config(Some(&config)).rocket_burst_mode,
+                mode,
+                "config value {text}"
+            );
+        }
+        // Unknown or malformed values fall back to stock rather than failing.
+        let bogus = Config::parse("[enhancements]\nrocket_burst_mode = everything\n");
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&bogus)).rocket_burst_mode,
+            RocketBurstMode::Single
+        );
+        // The cycle order is the menu/keybind order and wraps both ways.
+        assert_eq!(RocketBurstMode::Single.cycle(true), RocketBurstMode::Pair);
+        assert_eq!(RocketBurstMode::Octet.cycle(true), RocketBurstMode::Auto);
+        assert_eq!(RocketBurstMode::Auto.cycle(true), RocketBurstMode::Single);
+        assert_eq!(RocketBurstMode::Single.cycle(false), RocketBurstMode::Auto);
+        // Persistence round-trips a non-stock mode through the text transform.
+        let mut settings = EnhancementSettings::stock();
+        settings.rocket_burst_mode = RocketBurstMode::Octet;
+        let edits = enhancement_edits(&settings);
+        let edit_refs: Vec<(&str, &str, &str)> = edits
+            .iter()
+            .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
+            .collect();
+        let updated = config::update_text("", &edit_refs);
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&Config::parse(&updated))).rocket_burst_mode,
+            RocketBurstMode::Octet
+        );
+        // Burst counts match the preset labels; single/auto have none.
+        assert_eq!(RocketBurstMode::Pair.burst_count(), Some(2));
+        assert_eq!(RocketBurstMode::Quad.burst_count(), Some(4));
+        assert_eq!(RocketBurstMode::Octet.burst_count(), Some(8));
+        assert_eq!(RocketBurstMode::Single.burst_count(), None);
+        assert_eq!(RocketBurstMode::Auto.burst_count(), None);
+    }
+
+    #[test]
     fn gamepad_edits_round_trip_through_the_text_transform() {
         use crate::input::{GamepadSettings, PadAxis, PadAxisBinding};
         let mut settings = GamepadSettings::default();
@@ -1333,12 +1532,11 @@ mod tests {
             .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
             .collect();
         let updated = config::update_text(
-            "[gamepad]\n# probe comment\ndevice = Extreme 3D\nsdl_mappings = x\n[video]\nresolution = 640x480\n",
+            "[controls]\n# probe comment\ndevice = Extreme 3D\n[video]\nresolution = 640x480\n",
             &edit_refs,
         );
         // Unwritten probe-workflow keys and unrelated lines survive the pass.
         assert!(updated.contains("device = Extreme 3D"));
-        assert!(updated.contains("sdl_mappings = x"));
         assert!(updated.contains("resolution = 640x480"));
         assert!(updated.contains("collective_axis = gamepad:right_y,sdl:a3"));
         assert!(updated.contains("collective_rate = 12"));
@@ -1431,6 +1629,7 @@ mod tests {
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
             allow_aircraft_selection: true,
+            rocket_burst_mode: RocketBurstMode::Single,
         };
         let edits = enhancement_edits(&settings);
         assert!(edits

@@ -787,7 +787,7 @@ pub fn capture_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
 }
 
 /// Scan a sampled frame for the dominant axis deflection and return its
-/// canonical bare analog token — the `[gamepad]` axis-assignment spelling
+/// canonical bare analog token — the `[controls]` axis-assignment spelling
 /// without a direction suffix. Unlike the digital capture this covers the
 /// triggers, because triggers are legitimate position-style inputs for the
 /// collective lever. Noise rejection, dominant-deflection ordering, and the
@@ -1295,7 +1295,7 @@ pub fn altitude_command_parameter(value: u32) -> u32 {
 /// endpoint byte wrap.
 const ORACLE_JOYSTICK_RESPONSE_MULTIPLIER: f32 = 2.0;
 
-/// Physical gamepad axis sources selectable in the `[gamepad]` config
+/// Physical gamepad axis sources selectable in the `[controls]` config
 /// section. Stick axes report −1..1 (up/right positive); trigger axes
 /// report 0..1 at rest..full. `Raw` is a physical device axis in the
 /// probe's `aN` index order — the direct joystick/HOTAS channel that
@@ -1342,7 +1342,7 @@ impl PadAxis {
         matches!(self, PadAxis::LeftTrigger | PadAxis::RightTrigger)
     }
 
-    /// Canonical bare analog spelling of this axis, the form the `[gamepad]`
+    /// Canonical bare analog spelling of this axis, the form the `[controls]`
     /// axis-assignment keys parse: `gamepad:<element>` for standard mapped
     /// elements, `sdl:aN` for raw device axes. Unlike the digital capture
     /// token there is no direction suffix — analog assignments consume the
@@ -1559,11 +1559,11 @@ pub fn parse_pad_buttons(text: &str) -> u64 {
     mask
 }
 
-/// Build the shell-level gamepad host configuration from `[gamepad]`.
-/// `sdl_mappings` accepts SDL GameControllerDB-style lines separated by
-/// `||` because a single INI value cannot contain newlines. `device`
-/// accepts the probe's numeric id, a case-insensitive device-name
-/// substring, or a 32-digit UUID without hyphens.
+/// Build the shell-level gamepad host configuration. `device` selects the
+/// connected device by the probe's numeric id, a case-insensitive
+/// device-name substring, or a 32-digit UUID without hyphens. Its canonical
+/// home is `[controls]`; legacy `[gamepad]` remains a read-only migration
+/// source.
 pub fn gamepad_host_config(
     config: Option<&cg_core::Config>,
 ) -> cg_shell::GamepadHostConfig {
@@ -1571,21 +1571,24 @@ pub fn gamepad_host_config(
     let Some(config) = config else {
         return host;
     };
-    if let Some(value) = config.get("gamepad", "sdl_mappings") {
-        host.sdl_mappings = value
-            .split("||")
-            .map(str::trim)
-            .filter(|mapping| !mapping.is_empty())
-            .map(String::from)
-            .collect();
-    }
-    if let Some(value) = config.get("gamepad", "device") {
+    if let Some(value) = controls_value(config, "device") {
         let device = value.trim();
-        if !device.is_empty() {
+        // Empty, `auto`, and `none` all mean automatic selection of the
+        // first connected device, so a fully materialized config can show
+        // the key explicitly without pinning a device.
+        if !device.is_empty() && !matches!(device.to_ascii_lowercase().as_str(), "auto" | "none") {
             host.device = Some(device.to_string());
         }
     }
     host
+}
+
+/// Read a control-tuning key from canonical `[controls]` first, falling
+/// back to the legacy `[gamepad]` section of pre-reorganization configs.
+fn controls_value<'a>(config: &'a cg_core::Config, key: &str) -> Option<&'a str> {
+    config
+        .get("controls", key)
+        .or_else(|| config.get("gamepad", key))
 }
 
 /// Short user-facing names for a configured pad-button bitmask, ordered by
@@ -1631,7 +1634,7 @@ pub fn pad_button_hint(mask: u64) -> String {
     }
 }
 
-/// Host-independent gamepad settings, loadable from `[gamepad]` in
+/// Host-independent gamepad settings, loadable from `[controls]` in
 /// comanche.cfg. Every axis assignment, button binding, per-axis
 /// sensitivity, and per-axis inversion is data. Sensitivity multiplies
 /// post-deadzone travel before the ±0x3fc clamp: values above 1.0
@@ -1676,7 +1679,7 @@ pub struct GamepadSettings {
 }
 
 impl Default for GamepadSettings {
-    /// Everything bindable compiles unbound: a `[gamepad]` key absent from
+    /// Everything bindable compiles unbound: a `[controls]` key absent from
     /// comanche.cfg maps nothing, so no physical button or axis ever acts
     /// through a compiled default. Only the tuning parameters (deadzone,
     /// sensitivity, inversion) carry oracle-derived defaults. There is no
@@ -1705,7 +1708,7 @@ impl Default for GamepadSettings {
 
 impl GamepadSettings {
     fn axis_or(config: &cg_core::Config, key: &str, default: PadAxisBinding) -> PadAxisBinding {
-        match config.get("gamepad", key) {
+        match controls_value(config, key) {
             Some(text) => parse_pad_axis_binding(text),
             None => default,
         }
@@ -1717,7 +1720,7 @@ impl GamepadSettings {
             // Percent values parse as floats so exact ratios like the oracle
             // deadzone 6.25% round-trip losslessly; integer forms keep working.
             let percent = |key: &str, fallback: f32| -> f32 {
-                c.get("gamepad", key)
+                controls_value(c, key)
                     .and_then(|v| v.parse::<f32>().ok())
                     .map(|p| p / 100.0)
                     .unwrap_or(fallback)
@@ -1730,26 +1733,46 @@ impl GamepadSettings {
                 per_axis("pitch_sensitivity_percent", settings.sensitivity);
             settings.roll_sensitivity = per_axis("roll_sensitivity_percent", settings.sensitivity);
             settings.yaw_sensitivity = per_axis("yaw_sensitivity_percent", settings.sensitivity);
-            // Gamepad inversion defaults to the shared [axes] flags so a
+            // Gamepad inversion defaults to the shared inversion flags so a
             // single inversion setup covers both keyboard and pad unless a
-            // gamepad-specific key overrides it.
-            settings.invert_pitch = c.bool_or(
-                "gamepad",
+            // gamepad-specific key overrides it. The shared flags read
+            // canonical `[controls] invert_*` with legacy `[axes]` fallback;
+            // the pad overrides are `pad_invert_*` in `[controls]`, with
+            // legacy `[gamepad] invert_*` as their migration source.
+            let shared_inversion = |key: &str, default: bool| -> bool {
+                if let Some(value) = c.get("controls", key) {
+                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
+                } else {
+                    c.bool_or("axes", key, default)
+                }
+            };
+            let pad_override = |pad_key: &str, legacy_key: &str, fallback: bool| -> bool {
+                // Canonical `pad_invert_*` in `[controls]` wins; the legacy
+                // `[gamepad] invert_*` spelling is the migration source.
+                if let Some(value) = c.get("controls", pad_key) {
+                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
+                } else {
+                    c.bool_or("gamepad", legacy_key, fallback)
+                }
+            };
+            settings.invert_pitch = pad_override(
+                "pad_invert_pitch",
                 "invert_pitch",
-                c.bool_or("axes", "invert_pitch", settings.invert_pitch),
+                shared_inversion("invert_pitch", settings.invert_pitch),
             );
-            settings.invert_roll = c.bool_or(
-                "gamepad",
+            settings.invert_roll = pad_override(
+                "pad_invert_roll",
                 "invert_roll",
-                c.bool_or("axes", "invert_roll", settings.invert_roll),
+                shared_inversion("invert_roll", settings.invert_roll),
             );
-            settings.invert_yaw = c.bool_or(
-                "gamepad",
+            settings.invert_yaw = pad_override(
+                "pad_invert_yaw",
                 "invert_yaw",
-                c.bool_or("axes", "invert_yaw", settings.invert_yaw),
+                shared_inversion("invert_yaw", settings.invert_yaw),
             );
-            settings.invert_collective =
-                c.bool_or("gamepad", "invert_collective", settings.invert_collective);
+            settings.invert_collective = controls_value(c, "invert_collective")
+                .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
+                .unwrap_or(settings.invert_collective);
             settings.pitch_axis = Self::axis_or(c, "cyclic_pitch_axis", settings.pitch_axis);
             settings.roll_axis = Self::axis_or(c, "cyclic_roll_axis", settings.roll_axis);
             settings.yaw_axis = Self::axis_or(c, "pedals_axis", settings.yaw_axis);
@@ -1758,8 +1781,9 @@ impl GamepadSettings {
             settings.collective_endpoint_margin =
                 percent("collective_endpoint_margin_percent", settings.collective_endpoint_margin)
                     .clamp(0.0, 0.45);
-            settings.collective_rate = c
-                .int_or("gamepad", "collective_rate", settings.collective_rate)
+            settings.collective_rate = controls_value(c, "collective_rate")
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(settings.collective_rate)
                 .max(1);
             settings.menu_axis = Self::axis_or(c, "menu_axis", settings.menu_axis);
         }
@@ -1768,7 +1792,7 @@ impl GamepadSettings {
 }
 
 /// One analog axis assignment editable in the key-bindings table. `action`
-/// is the `[gamepad]` config key and the row label, so the table row reads
+/// is the `[controls]` config key and the row label, so the table row reads
 /// exactly like the file line it writes. The accessors map the row onto its
 /// `GamepadSettings` field without duplicating the table's knowledge at the
 /// call sites.
@@ -2040,7 +2064,7 @@ impl MenuPadEdges {
 /// Express menu-navigation pad edges as the same key events the default
 /// keyboard `menu_*` bindings produce. This keeps every keybind-driven menu
 /// surface on one input path while the pad bindings remain independently
-/// configurable in `[gamepad]`.
+/// configurable through the unified keybind table.
 fn push_menu_pad_key_events(events: &mut Vec<Key>, edges: MenuPadEdges, horizontal: bool) {
     if edges.up {
         events.push(Key::ArrowUp);
@@ -4056,19 +4080,19 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_host_config_parses_sdl_mappings_and_device() {
-        let config = Config::parse(
-            "[gamepad]\n\
-             device = My HOTAS\n\
-             sdl_mappings = 03000000deadbeef,My HOTAS,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,|| \
-             03000000deadbeef,My HOTAS,a:b0,b:b1,platform:Mac OS X,\n",
+    fn gamepad_host_config_parses_device_with_legacy_migration() {
+        let canonical = Config::parse("[controls]\ndevice = My HOTAS\n");
+        assert_eq!(
+            gamepad_host_config(Some(&canonical)).device.as_deref(),
+            Some("My HOTAS")
         );
-        let host = gamepad_host_config(Some(&config));
-        assert_eq!(host.device.as_deref(), Some("My HOTAS"));
-        assert_eq!(host.sdl_mappings.len(), 2);
-        assert!(host.sdl_mappings[0].contains("leftx:a0"));
-        assert!(host.sdl_mappings[1].contains("platform:Mac OS X"));
-        assert_eq!(gamepad_host_config(None).sdl_mappings, Vec::<String>::new());
+        // Legacy `[gamepad]` remains a read-only migration source.
+        let legacy = Config::parse("[gamepad]\ndevice = Extreme 3D\n");
+        assert_eq!(
+            gamepad_host_config(Some(&legacy)).device.as_deref(),
+            Some("Extreme 3D")
+        );
+        assert!(gamepad_host_config(None).device.is_none());
     }
 
     #[test]
@@ -4082,10 +4106,12 @@ mod tests {
         assert!(settings.deadzone > 0.0);
         assert!(settings.collective_rate > 0);
         // Every documented key is present so users can see and edit it.
-        // Button bindings are not `[gamepad]` keys at all in the unified
+        // Button bindings are not `[controls]` keys at all in the unified
         // table - they are `gamepad:`/`sdl:bN` tokens on the action lines.
-        // invert_pitch/roll/yaw are documented but commented out in the
-        // example so the pad keeps following the shared [axes] flags.
+        // pad_invert_pitch/roll/yaw are deliberately absent from the example:
+        // they are exotic-hardware overrides documented in
+        // docs/joystick-setup.md, and writing them would pin the pad away
+        // from the shared inversion flags.
         for key in [
             "deadzone_percent",
             "sensitivity_percent",
@@ -4102,8 +4128,8 @@ mod tests {
             "menu_axis",
         ] {
             assert!(
-                config.get("gamepad", key).is_some(),
-                "[gamepad] {key} missing"
+                config.get("controls", key).is_some(),
+                "[controls] {key} missing"
             );
         }
     }

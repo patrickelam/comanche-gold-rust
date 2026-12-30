@@ -2,6 +2,7 @@ use super::*;
 use crate::object::object_flags;
 use cg_mission::oracle_angle_degrees_signed as degrees;
 
+mod beam;
 mod collision;
 mod effects;
 mod fire;
@@ -13,6 +14,11 @@ mod rocket;
 pub use collision::{
     OrdnanceCollisionShape, BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS,
     PROJECTILE_RADIUS, ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
+};
+pub use beam::BEAM_SNAP_CONE;
+pub(in crate::sim) use beam::{
+    beam_guidance_solution, beam_magnetism_solution, BeamLauncherState, BEAM_RIDER_THRUST,
+    BEAM_SERVO_BAND, BEAM_SERVO_SLEW, BEAM_STEER_BAND, BEAM_STEER_SLEW,
 };
 pub(super) use collision::{
     effect_collision_profile, neighbor_scan_first_hit, ordnance_scan_with_type_profiles,

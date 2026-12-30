@@ -3,8 +3,8 @@
 //! Flight/armament: the Russian Apache analog. Widest gun traverse of the
 //! roster but a shallow magazine - the real Mi-28 carries only 250 rounds.
 //! Twenty stations of rocket volume - slot loads reach the 80-round cap
-//! exactly. Soviet airframes never fielded the Hellfire: the class is both
-//! capped at zero and removed from weapon selection entirely.
+//! exactly. The missile class is a beam-riding AT-9 fit rather than a
+//! fire-and-forget Hellfire analogue, capped at the sixteen-round load.
 //!
 //! Cockpit composition mixing the era game-reference layout with real
 //! Mi-28N photography: cyan/turquoise Soviet side consoles, a dark central
@@ -16,15 +16,17 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{
+    caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec,
+    CockpitSpec,
+};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "havoc";
 pub const DISPLAY_NAME: &str = "Mi-28 Havoc";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(250, 80, 0);
+    let store_caps = caps(250, 80, 16);
     VehicleProfile {
         model_asset: "HAVOC.AI",
         retractable_gear: false,
@@ -34,7 +36,7 @@ pub fn profile() -> VehicleProfile {
         efams_hardpoints: 0,
         hardpoint_count: 4,
         hull_override: Some(30),
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        beam_riding_atgm: true,
         cannon_sound: "GUN.WAV",
         // habh_bod.3do: chin-gun attachment 7, pylon pair 5/6, outers estimated.
         gun_mount_attachment: [-4696, -765986, -659190],

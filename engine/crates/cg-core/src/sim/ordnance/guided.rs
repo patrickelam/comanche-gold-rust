@@ -22,6 +22,7 @@ pub(in crate::sim) fn tick_hellfire_object(
     object_index: u32,
     collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     owner_target_links: &std::collections::HashMap<u32, i64>,
+    beam_launcher: Option<(BeamLauncherState, bool)>,
     missile_states: &mut std::collections::HashMap<u32, MissileState>,
     launcher_missile_links: &mut std::collections::HashMap<u32, u32>,
     retired_missile_states: &mut std::collections::HashMap<u32, (u32, MissileState)>,
@@ -48,114 +49,16 @@ pub(in crate::sim) fn tick_hellfire_object(
         desired_pitch: 0,
         desired_yaw: object.yaw,
         sidewinder: false,
+        beam_rider: false,
     });
-    if age & 1 == 0 {
-        // Hard ttl 1500, even ticks only.
-        if age > 1_500 {
-            object.retire_kill_self();
-        } else {
-            // Target source: HELL re-reads the LAUNCHER'S
-            // current target link every even tick (post-launch
-            // retargeting, silent resume on reacquisition);
-            // Sidewinder uses its own spawn-inherited copy.
-            let target_link = if state.sidewinder {
-                state.own_target
-            } else {
-                owner_target_links
-                    .get(&(state.owner as u32))
-                    .copied()
-                    .unwrap_or(state.own_target)
-            };
-            let target_entry = if target_link >= 0 {
-                collision_snapshot
-                    .iter()
-                    .find(|&&(row_index, ..)| row_index as i64 == target_link)
-                    .copied()
-            } else {
-                None
-            };
-            let target_valid = target_entry
-                .map(|(_, _, _, _, _, row_flags)| row_flags & 224 != 0)
-                .unwrap_or(false);
-            if target_valid {
-                let (target_index, target_x, target_z, target_alt, target_behavior, _) =
-                    target_entry.unwrap();
-                if age == 8 || age & 15 == 0 {
-                    // Guidance solution (§3.2). Position
-                    // reference simplification: the oracle's
-                    // aircraft designator-memory arrays are
-                    // approximated by the target's live
-                    // position - equivalent while the
-                    // launcher's memory tracks tightly.
-                    // PN-family horizontal law, navigation
-                    // constant 2. Oracle bytes compute
-                    // desired = 2·tb − (vb+180°) through the
-                    // missile-from-target bearing; the exact
-                    // compass orientation of the oracle's
-                    // polar helper is an open inference, so
-                    // this is the algebraically equivalent
-                    // pursuit form with the heading error
-                    // doubled - direct pursuit is a fixed
-                    // point and corrections gain ×2.
-                    let velocity_bearing = bearing32(object.vx, object.vz);
-                    let delta_x = i64::from(position_delta32(object.x, target_x));
-                    let delta_z = i64::from(position_delta32(object.z, target_z));
-                    let to_target = bearing32(
-                        i64::from(position_delta32(target_x, object.x)),
-                        i64::from(position_delta32(target_z, object.z)),
-                    );
-                    let heading_error =
-                        to_target.wrapping_sub(velocity_bearing) as i32;
-                    state.desired_yaw = (velocity_bearing as i32)
-                        .wrapping_add(heading_error.wrapping_mul(2))
-                        as u32;
-                    let target_centre_offset = ordnance_type_profiles
-                        .get(&target_index)
-                        .copied()
-                        .unwrap_or_else(|| CollisionProfile::fallback(target_behavior))
-                        .vertical_center();
-                    let altitude_delta =
-                        i64::from(position_delta32(target_alt + target_centre_offset, object.alt));
-                    let horizontal_distance = octagonal_hdist(delta_x, delta_z);
-                    let (mut elevation, slant_range) = elevation32(altitude_delta, horizontal_distance);
-                    state.guidance_range = slant_range;
-                    // Close-range steepening inside ≈26.6 wu.
-                    if slant_range < feet(20) {
-                        elevation = elevation.wrapping_sub(degrees(10));
-                    }
-                    if slant_range * 3 / 4 < state.half_range {
-                        // Terminal phase - loft bias cancelled
-                        // and horizontal velocity zeroed
-                        // exactly once.
-                        if state.loft_bias != 0 {
-                            state.loft_bias = 0;
-                            object.vx = 0;
-                            object.vz = 0;
-                        }
-                    } else {
-                        // Lofted-climb bias while cruising.
-                        elevation = elevation.wrapping_add(state.loft_bias as i32);
-                    }
-                    state.desired_pitch = elevation;
-                }
-                // Steering application every even tick -
-                // HELL band ±4.0°, saturation ≈3.5°.
-                let current_pitch = object.pitch as i32;
-                let steered_pitch = steer_angle(
-                    current_pitch,
-                    state.desired_pitch,
-                    degrees(4),
-                    degree_fraction(7, 2),
-                );
-                object.pitch = steered_pitch as u32;
-                object.yaw = steer_angle(object.yaw as i32, state.desired_yaw as i32, degrees(4), degree_fraction(7, 2)) as u32;
-            }
-            // Mid-flight object collision scan - even ticks,
-            // owner-link protection, coarse radius 0xffffc and
-            // refined HELL_H type geometry.
-            if object.has_live_flags_byte() {
-                if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
-                    ordnance_scan_with_type_profiles(
+    // Mid-flight object collision scan - owner-link protection, coarse
+    // radius 0xffffc and refined HELL_H type geometry. Stock HELL keeps the
+    // oracle's even-tick cadence; faster beam riders scan every tick so the
+    // higher speed does not tunnel through small vehicles.
+    let mut scan_midflight = |object: &mut crate::object::Object, state: &MissileState| {
+        if object.has_live_flags_byte() {
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+                ordnance_scan_with_type_profiles(
                     collision_snapshot,
                     object_index,
                     state.owner,
@@ -167,34 +70,185 @@ pub(in crate::sim) fn tick_hellfire_object(
                     false,
                     Some(ordnance_type_profiles),
                 ) {
-                    // Pending retire - the flags byte stays set through
-                    // this object's own scan-point constructor drain;
-                    // `004aa0ba` clears it at the end of the turn.
-                    object.alive = false;
-                    // `004a9503`/`004a98c3`: the five-chunk burst and the
-                    // type-9 NUKEBOOM constructor run inside this same
-                    // body at the missile's scan position.
-                    queue_missile_death_ctors(
-                        scan_point_ctors,
-                        object_index,
-                        object,
-                        crate::weapons::EffectKind::NukeBoom,
-                        true,
-                        state.owner,
+                // Pending retire - the flags byte stays set through
+                // this object's own scan-point constructor drain;
+                // `004aa0ba` clears it at the end of the turn.
+                object.alive = false;
+                // `004a9503`/`004a98c3`: the five-chunk burst and the
+                // type-9 NUKEBOOM constructor run inside this same
+                // body at the missile's scan position.
+                queue_missile_death_ctors(
+                    scan_point_ctors,
+                    object_index,
+                    object,
+                    crate::weapons::EffectKind::NukeBoom,
+                    true,
+                    state.owner,
+                );
+                projectile_hits.push((
+                    hit_index, hit_x, hit_z, hit_alt, object.hull, object.vx, object.vy, object.vz,
+                    crate::object::Behavior::Hellfire, object.x, object.z, object.alt, state.owner,
+                    object_index,
+                ));
+            }
+        }
+    };
+    if age & 1 == 0 {
+        // Hard ttl 1500, even ticks only.
+        if age > 1_500 {
+            object.retire_kill_self();
+        } else {
+            if state.beam_rider {
+                // Manual beam riding has no target source at all. After a
+                // short boost/capture phase the round pursues a point on the
+                // launcher's current beam; losing the launcher-to-missile
+                // terrain line merely freezes the last attitude because the
+                // physical beam cannot reach the round.
+                if age >= 8 {
+                    if let Some((launcher, los_clear)) = beam_launcher {
+                        if los_clear {
+                            let (desired_pitch, desired_yaw) = beam_guidance_solution(
+                                object.x,
+                                object.z,
+                                object.alt,
+                                launcher,
+                            );
+                            state.desired_pitch = desired_pitch;
+                            state.desired_yaw = desired_yaw;
+                            object.pitch = steer_angle(
+                                object.pitch as i32,
+                                state.desired_pitch,
+                                BEAM_STEER_BAND,
+                                BEAM_STEER_SLEW,
+                            ) as u32;
+                            object.yaw = steer_angle(
+                                object.yaw as i32,
+                                state.desired_yaw as i32,
+                                BEAM_STEER_BAND,
+                                BEAM_STEER_SLEW,
+                            ) as u32;
+                        }
+                    }
+                }
+            } else {
+                // Target source: HELL re-reads the LAUNCHER'S
+                // current target link every even tick (post-launch
+                // retargeting, silent resume on reacquisition);
+                // Sidewinder uses its own spawn-inherited copy.
+                let target_link = if state.sidewinder {
+                    state.own_target
+                } else {
+                    owner_target_links
+                        .get(&(state.owner as u32))
+                        .copied()
+                        .unwrap_or(state.own_target)
+                };
+                let target_entry = if target_link >= 0 {
+                    collision_snapshot
+                        .iter()
+                        .find(|&&(row_index, ..)| row_index as i64 == target_link)
+                        .copied()
+                } else {
+                    None
+                };
+                let target_valid = target_entry
+                    .map(|(_, _, _, _, _, row_flags)| row_flags & 224 != 0)
+                    .unwrap_or(false);
+                if target_valid {
+                    let (target_index, target_x, target_z, target_alt, target_behavior, _) =
+                        target_entry.unwrap();
+                    if age == 8 || age & 15 == 0 {
+                        // Guidance solution (§3.2). Position
+                        // reference simplification: the oracle's
+                        // aircraft designator-memory arrays are
+                        // approximated by the target's live
+                        // position - equivalent while the
+                        // launcher's memory tracks tightly.
+                        // PN-family horizontal law, navigation
+                        // constant 2. Oracle bytes compute
+                        // desired = 2·tb − (vb+180°) through the
+                        // missile-from-target bearing; the exact
+                        // compass orientation of the oracle's
+                        // polar helper is an open inference, so
+                        // this is the algebraically equivalent
+                        // pursuit form with the heading error
+                        // doubled - direct pursuit is a fixed
+                        // point and corrections gain ×2.
+                        let velocity_bearing = bearing32(object.vx, object.vz);
+                        let delta_x = i64::from(position_delta32(object.x, target_x));
+                        let delta_z = i64::from(position_delta32(object.z, target_z));
+                        let to_target = bearing32(
+                            i64::from(position_delta32(target_x, object.x)),
+                            i64::from(position_delta32(target_z, object.z)),
+                        );
+                        let heading_error =
+                            to_target.wrapping_sub(velocity_bearing) as i32;
+                        state.desired_yaw = (velocity_bearing as i32)
+                            .wrapping_add(heading_error.wrapping_mul(2))
+                            as u32;
+                        let target_centre_offset = ordnance_type_profiles
+                            .get(&target_index)
+                            .copied()
+                            .unwrap_or_else(|| CollisionProfile::fallback(target_behavior))
+                            .vertical_center();
+                        let altitude_delta = i64::from(position_delta32(
+                            target_alt + target_centre_offset,
+                            object.alt,
+                        ));
+                        let horizontal_distance = octagonal_hdist(delta_x, delta_z);
+                        let (mut elevation, slant_range) =
+                            elevation32(altitude_delta, horizontal_distance);
+                        state.guidance_range = slant_range;
+                        // Close-range steepening inside ≈26.6 wu.
+                        if slant_range < feet(20) {
+                            elevation = elevation.wrapping_sub(degrees(10));
+                        }
+                        if slant_range * 3 / 4 < state.half_range {
+                            // Terminal phase - loft bias cancelled
+                            // and horizontal velocity zeroed
+                            // exactly once.
+                            if state.loft_bias != 0 {
+                                state.loft_bias = 0;
+                                object.vx = 0;
+                                object.vz = 0;
+                            }
+                        } else {
+                            // Lofted-climb bias while cruising.
+                            elevation = elevation.wrapping_add(state.loft_bias as i32);
+                        }
+                        state.desired_pitch = elevation;
+                    }
+                    // Steering application every even tick -
+                    // HELL band ±4.0°, saturation ≈3.5°.
+                    let current_pitch = object.pitch as i32;
+                    let steered_pitch = steer_angle(
+                        current_pitch,
+                        state.desired_pitch,
+                        degrees(4),
+                        degree_fraction(7, 2),
                     );
-                    projectile_hits.push((
-                        hit_index, hit_x, hit_z, hit_alt, object.hull, object.vx, object.vy, object.vz,
-                        crate::object::Behavior::Hellfire, object.x, object.z, object.alt, state.owner,
-                        object_index,
-                    ));
+                    object.pitch = steered_pitch as u32;
+                    object.yaw = steer_angle(
+                        object.yaw as i32,
+                        state.desired_yaw as i32,
+                        degrees(4),
+                        degree_fraction(7, 2),
+                    ) as u32;
                 }
             }
         }
     }
+    if state.beam_rider || age & 1 == 0 {
+        scan_midflight(object, &state);
+    }
     if object.alive && object.has_live_flags_byte() {
         // Continuous-burn motor (§3.4): T = 0x7800 every
         // tick, half gravity, drag 1/16 per axis per tick.
-        let thrust = 30_720i32;
+        let thrust = if state.beam_rider {
+            BEAM_RIDER_THRUST
+        } else {
+            30_720i32
+        };
         let horizontal_accel =
             crate::flight::fmul31(thrust, crate::flight::oracle_cos(object.pitch));
         let vertical_accel =
@@ -328,6 +382,7 @@ pub(in crate::sim) fn tick_stinger_object(
         desired_pitch: 0,
         desired_yaw: object.yaw,
         sidewinder: false,
+        beam_rider: false,
     });
     if age & 3 == 0 {
         let recompute = age == 8 || age & 15 == 0;

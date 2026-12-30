@@ -11,7 +11,7 @@ use cg_asset::{parse_fnt, AssetSource, FntFont};
 use cg_core::Object;
 use cg_render::draw2d::{
     clip_line, draw_ellipse_oracle_aspect_indexed, draw_ellipse_oracle_indexed, draw_hline_indexed,
-    draw_line_indexed, draw_rect_corner_brackets_indexed, draw_rect_outline_dotted_indexed,
+    draw_line_dotted_indexed, draw_line_indexed, draw_rect_corner_brackets_indexed, draw_rect_outline_dotted_indexed,
     draw_rect_outline_indexed, draw_vline_indexed, draw_vline_thick_indexed, plot_indexed,
 };
 use cg_render::text::{draw_text, draw_text_baseline, measure_text};
@@ -41,7 +41,8 @@ pub use radar::{
 #[cfg(test)]
 pub use radar::radar_blip_colors;
 pub use systems::{
-    draw_mission_message, draw_targets_remaining_status, octant_speed_magnitude, StatusLineInput,
+    draw_mission_message, draw_rocket_burst_status, draw_targets_remaining_status,
+    octant_speed_magnitude, StatusLineInput,
 };
 pub use weapons::{
     cannon_in_envelope, draw_weapon_status_block, hellfires_in_envelope, rockets_in_envelope,

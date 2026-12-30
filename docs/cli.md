@@ -70,7 +70,7 @@ Resizing the window changes presentation scale only. It does not change simulati
 
 ## Interactive renderer
 
-`[enhancements] renderer` selects the interactive world renderer:
+`[video] renderer` selects the interactive world renderer:
 
 - `gpu` (default): hardware presentation, recommended for smooth interactive flight.
 - `cpu`: byte-decoded oracle software renderer, including its integer banking quantization. This remains the canonical reference path for replay/headless validation.

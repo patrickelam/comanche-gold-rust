@@ -4,11 +4,11 @@
 //! on the roster, but heavy and ungainly. The twin side gun fit uses the
 //! Hip's heavy cannon profile - 10-payload rounds and the deep report - with
 //! the upper barrel slaved to the lower mount's solution and alternating
-//! fire. Rocket
-//! volume is the historical Soviet loadout; ATGMs cap at the 8x AT-6 fit.
-//! Thirty-two
-//! stations of rocket volume reach the 128-round cap exactly. No Hellfires:
-//! the class is capped at zero and removed from weapon selection.
+//! fire. Rocket volume is the historical Soviet loadout; ATGMs cap at the
+//! 8x AT-6 fit.
+//! Thirty-two stations of rocket volume reach the 128-round cap exactly.
+//! The missile class is a beam-riding ATGM rather than a fire-and-forget
+//! Hellfire analogue.
 //!
 //! Cockpit composition from reference photography of the pilot's rear
 //! cockpit: dense Soviet analog instrumentation on turquoise enamel, a
@@ -22,8 +22,10 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{
+    caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, stealth_floor_feet,
+    AircraftSpec, CockpitSpec,
+};
 use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
@@ -31,7 +33,7 @@ pub const ID: &str = "hind";
 pub const DISPLAY_NAME: &str = "Mi-24 Hind";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(1200, 128, 0);
+    let store_caps = caps(1200, 128, 8);
     VehicleProfile {
         model_asset: "HIND.AI",
         retractable_gear: false,
@@ -41,7 +43,7 @@ pub fn profile() -> VehicleProfile {
         efams_hardpoints: 0,
         hardpoint_count: 4,
         hull_override: Some(39),
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        beam_riding_atgm: true,
         // The right-side gun is more limited turning back across the nose
         // (left, positive oracle azimuth) than outward to the right.
         gun_azimuth_min: -deg(15.0),

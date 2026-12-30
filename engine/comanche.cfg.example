@@ -1,321 +1,216 @@
-# comanche.cfg.example - portable install configuration template.
+# comanche.cfg.example - configuration template.
 #
-# Copy this file to `comanche.cfg` in the Comanche Gold install folder. The
-# intended portable layout is:
+# Copy this file to `comanche.cfg` in the Comanche Gold install folder:
 #
 #   comanche[.exe]
 #   comanche.cfg
 #   Cgold.pff
 #   Resource.pff
 #
-# Every setting is optional; absent keys fall back to stock retail behavior.
-# Relative paths in this file are resolved relative to the directory
-# containing the config file, not the process working directory. Absolute
-# paths are used unchanged. At startup an explicit `--config PATH` selects
-# the configuration file; otherwise the first existing `comanche.cfg` is
-# loaded from beside the executable, then from the process working directory.
-# If the explicit file does not exist yet, reads use defaults and menu
-# writes create it. Without `--config`, a missing config is written beside
-# the executable when that directory contains Cgold.pff or Resource.pff, and
-# otherwise in the process working directory.
+# This file lists every setting once, with its default value. The same
+# settings are editable in the game under the main menu's Options screen,
+# and sections below follow the Options pages: Sound & Music, Video,
+# Flight Assists, Controls, key bindings, Enhancements, Gameplay Tuning.
+# Deleting a key is safe: missing keys fall back to the defaults shown here.
 #
-# Key names are physical-key names and accept either short forms
-# (A, 5, Down, Space, Esc) or winit-style forms (KeyA, Digit5, ArrowDown).
-# Separate alternatives with commas. Modifier chords use plus signs, for
-# example Alt+E or Ctrl+F1. Generic Alt/Ctrl/Shift accept either side;
-# LeftAlt/RightAlt, LeftCtrl/RightCtrl, and LeftShift/RightShift are also
-# accepted. Use `none` or `unbound` to disable an action.
+# Relative paths are resolved from the directory containing this file.
+# At startup an explicit `--config PATH` selects the configuration file;
+# otherwise the first existing `comanche.cfg` beside the executable or in
+# the process working directory is loaded.
 #
-# Every action line accepts all input types in one comma-separated list -
-# one line per game function. Bare tokens and `keyboard:`-prefixed tokens
-# are keyboard keys or chords; the other input types need their namespace:
-#   mouse:left           mouse buttons: left, right, middle, back, forward
-#   gamepad:<element>    standard gamepad buttons - south, east, west,
-#                        north (Xbox A/B/X/Y positions), left_bumper,
-#                        right_bumper, back, start, dpad_up/down/left/right,
-#                        left_trigger, right_trigger
-#   gamepad:<stick>+/-   stick direction as a digital input: gamepad:left_y+
-#                        is active while the stick is pushed past half
-#                        travel upward (up/right positive). A bare stick
-#                        name activates on either half.
-#   sdl:bN               physical device button N in the probe's order,
-#                        bypassing gamepad translation - the direct
-#                        joystick/HOTAS channel
-#   sdl:aN+/-            physical device axis N digitized the same way -
-#                        the direct joystick/HOTAS axis-direction channel
-# For example: fire = Space,Numpad5,gamepad:right_trigger,mouse:left
-# Run `comanche gamepad-probe` to discover a joystick's bN indexes.
+# Binding lines accept one comma-separated list per game function, mixing
+# all input types:
+#   A, 5, Down, Space      keyboard keys; chords use plus signs (Alt+E).
+#                          `keyboard:` may prefix any of these.
+#   mouse:left             mouse buttons: left, right, middle, back, forward
+#   gamepad:<element>      standard gamepad buttons - south, east, west,
+#                          north (Xbox A/B/X/Y positions), left_bumper,
+#                          right_bumper, back, start, dpad_up/down/left/
+#                          right, left_trigger, right_trigger
+#   gamepad:<stick>+/-     stick direction as a digital input:
+#                          gamepad:left_y+ is active while the stick is
+#                          pushed past half travel upward. A bare stick
+#                          name activates on either half.
+#   sdl:bN                 physical joystick/HOTAS button N - the direct
+#                          channel for devices without a standard layout
+#   sdl:aN+/-              physical joystick/HOTAS axis direction
+# Use `unbound` or `none` to disable an action. Run `comanche
+# gamepad-probe` to discover a joystick's button and axis numbers. The
+# Options menu's Edit Key Bindings screen edits these same lines.
 
 [assets]
 # Directory containing the retail Cgold.pff and Resource.pff archives.
-# `.` is correct for the portable layout because it means the directory
-# containing this config file. When this key is omitted entirely, the game
-# first looks for Cgold.pff beside the executable, then in the process
-# working directory. If neither exists, startup reports the executable-side
-# portable path as the expected location.
+# `.` means the directory containing this config file, which is correct
+# for the layout above. Default: .
 dir = .
 
+[sound-music]
+# Music instrument bank (an SF2 or DLS file) for mission music. No bank is
+# distributed with the game; place any freely licensed SF2 beside the
+# executable as `soundfont.sf2` or name one here. `auto` searches the
+# executable directory and operating system for any usable bank. Sound
+# volume, menu music, and in-game music volume are not in this file - they
+# live in the save game's preferences, editable on the Options menu's
+# Sound & Music page. Default: auto
+soundfont = auto
+
 [video]
-# Internal indexed-framebuffer resolution in WIDTHxHEIGHT form. Presentation
-# scales this to the window while preserving aspect ratio; it is not the
-# window size. 1280x800 is the engine default. The command-line form
-# `--resolution WIDTHxHEIGHT` overrides this value.
+# Rendering resolution in WIDTHxHEIGHT. This is the internal frame size,
+# not the window size; the window scales it while preserving aspect ratio.
+# The `--resolution WIDTHxHEIGHT` command-line flag overrides this value.
+# Default: 1280x800
 resolution = 1280x800
-# Legacy split width/height keys are still read when `resolution` is absent,
-# but new configurations should use `resolution` instead.
-#width = 1280
-#height = 800
-# Rolling one-second presented-frame-rate readout in the upper-right corner
-# of the mission framebuffer. The `--fps`/`--show-fps` command-line flags
-# force the readout on for that invocation.
+# Show the frame-rate readout in the upper-right corner during missions.
+# Default: false
 show_fps = false
+# Terrain render-distance preset. Higher numbers draw farther and cost
+# more performance:
+#   0 = original, 1 = 1.25x, 2 = 1.5x, 3 = 2x, 4 = 3x,
+#   5 = 4x, 6 = 5x, 7 = 7.5x, 8 = 10x, 9 = 15x view range
+# Purely visual - never affects gameplay, AI, or replays. Default: 0
+terrain_distance = 0
+# Object render-distance preset, same scale as terrain_distance. Controls
+# how far away vehicles, structures, and other objects draw at full detail
+# and remain visible. Purely visual. Default: 0
+object_distance = 0
+# World renderer: gpu, cpu, or cpu-enhanced. `gpu` uses the display
+# adapter and is the default. `cpu` is the original software renderer,
+# artifacts included. `cpu-enhanced` is the software renderer with reduced
+# visual artifacts at modern resolutions. Default: gpu
+renderer = gpu
+# Multisample anti-aliasing for the gpu renderer: off, 2x, or 4x.
+# Unsupported modes fall back to the nearest mode the adapter supports.
+# Default: off
+gpu_msaa = off
+# FXAA anti-aliasing post-process for the gpu renderer. Independent of
+# gpu_msaa; does not filter cockpit, HUD, or menu overlays. Default: false
+gpu_fxaa = false
 
-[audio]
-# Optional SF2/DLS bank for mission MIDI music. No instrument bank or retail
-# game asset is distributed with the reimplementation. A freely licensed SF2
-# may be placed beside the executable as `soundfont.sf2` or referenced here.
-# A portable DLS fallback may be placed beside the executable as `gm.dls`.
-# Without this setting, discovery prefers SF2 candidates and then falls back
-# to the operating system's DLS bank when one exists. The legacy key spelling
-# `soundfont` is also accepted. Relative paths are interpreted from the
-# directory containing this file.
-#soundbank = soundfont.sf2
-# Linear music-bus gain in the inclusive range 0.0..1.0. Mission music is
-# independent of trigger/effect/rotor mixer voices.
-music_volume = 0.75
-
-[flight]
-# Retail control-unit tuning. These values are oracle defaults; change them
-# only for experimentation or accessibility tuning.
-# Collective magnitude at full input, thrust units per tick (oracle 0x1800).
-collective_full = 6144
-# Cyclic magnitude at full input (oracle 0x300).
-cyclic_full = 768
-# Attitude integration rate per control unit (oracle 0x80000).
-attitude_rate = 524288
-# Roll absolute scaling (oracle 0x200000).
-roll_scale = 2097152
-# Legacy flight tuning input. The modern caseD simulation uses decoded
-# internal constants; the compiled default is zero.
-gravity = 0
-# Easy/Advanced flight model - oracle menu variable I. Both modes run the
-# same caseD physics; they differ in input-layer processing, damping
-# response, and assist policy:
-#   easy     - stronger damping, stabilization assists forced on, and
-#              overtorque collective cap always applied
-#   advanced - gentler damping, assists strictly optional per [assist]
-# The command line overrides this: --flight-model easy|advanced
+[flight-assists]
+# Flight model: easy or advanced. Both fly the same helicopter physics;
+# they differ in how much help the controls provide:
+#   easy     - stronger stabilization; hover hold, vertical stabilizer,
+#              and the overtorque collective cap are always active
+#   advanced - gentler stabilization; the assists below are strictly
+#              optional
+# The `--flight-model easy|advanced` command-line flag overrides this.
+# Default: easy
 flight_model = easy
-
-[assist]
-# The five configurable pilot-assist bits - oracle menu variable Q. These
-# reshape control bytes before the shared physics core; they are input
-# processing, never physics switches. Values shown are the retail defaults.
-fantail_mix_cyclic = false
-limit_cyclic_range = false
-limit_collective_overtorque = false
+# Hover hold: automatically damp horizontal drift when the cyclic is
+# centered. Default: false
 hover_hold = false
+# Vertical stabilizer: collective commands hold altitude instead of
+# applying raw thrust. Default: true
 vertical_stabilizer = true
-# Legacy `[flight] hover_hold` and `[flight] vertical_stabilizer` keys are
-# still read as fallbacks for old configurations; new configurations should
-# use this `[assist]` section.
+# Overtorque limit: cap collective before the rotor overtorques. Always
+# active in the easy flight model regardless of this setting. Default: false
+limit_collective_overtorque = false
+# Fantail mixing: pedal input automatically blends into the cyclic for
+# smoother coordinated turns. Default: false
+fantail_mix_cyclic = false
+# Cyclic limit: reduce cyclic authority for smoother control. Hold the
+# cyclic_limit_override key (Right Shift by default) to temporarily
+# reverse this setting. Default: false
+limit_cyclic_range = false
 
-[axes]
-# Axis inversion is applied after semantic input is formed, before conversion
-# into oracle control bytes. Retail defaults are all false: Up is forward
-# cyclic/nose-down, Down is aft cyclic/nose-up, Right is bank right, Left is
-# bank left, A is yaw nose-left, and S is yaw nose-right.
+[controls]
+# Control-response settings, matching the Options menu's Controls page.
+# Reverse the pitch, roll, and yaw axes for all input devices.
+# Default: false for all three.
 invert_pitch = false
 invert_roll = false
 invert_yaw = false
-
-[enhancements]
-# Host enhancements. Gameplay and render-distance enhancements default to
-# stock oracle behavior; the GPU presentation backend defaults on for new
-# installations. Oracle replays and mapped-field comparisons run stock unless
-# enhancement behavior is explicitly requested for that replay.
-# enhanced_rockets: adds a bounded rocket launch-aim offset (±1.5° pitch,
-# ±0.5° yaw) refreshed every four ticks, solves that aim from the actual next
-# launch rail, and launches on the fire-control solution. The rocket I-beam
-# becomes a target-depth solution cue while locked: when it settles on the
-# target the available launch solution is aligned, while clamped or settling
-# solutions remain visibly offset. In flight the rocket weakly tracks the
-# exact object locked at launch toward its vertical centre using a cheap
-# constant-velocity lead, and applies bounded flight-path compensation so
-# inherited launcher velocity does not leave the rocket sailing above or
-# beside the target while its nose appears to track. Rocket object collision
-# is scanned every tick so fast rockets cannot phase through vehicle-width
-# targets between the oracle's four-tick endpoints. Stingers and Hellfires
-# are unchanged.
-enhanced_rockets = false
-# advanced_cannon: leads the locked target by its velocity relative to the
-# halved launcher velocity inherited by cannon rounds, in both azimuth and
-# elevation, and raises the aim point only as far as needed for the solved
-# ballistic arc to clear the terrain between shooter and target. Unguided
-# rounds are otherwise unchanged.
-advanced_cannon = false
-# Independent render-distance preset levels, 0-9:
-#   0 = stock/OFF, 1 = 1.25x, 2 = 1.5x, 3 = 2x,
-#   4 = 3x, 5 = 4x, 6 = 5x, 7 = 7.5x, 8 = 10x, 9 = 15x view range
-# terrain_distance stretches terrain mip transitions outward.
-# object_distance pushes object LOD transitions and visual culling outward.
-# Presentation only - never simulation, AI visibility, collision, RNG, or
-# replay state.
-terrain_distance = 0
-object_distance = 0
-# Legacy pre-split render-distance key. Existing user configurations still
-# read it as a migration source when either new key is absent, but new
-# configurations should use terrain_distance/object_distance instead.
-#enhanced_render_distance = 0
-# Interactive world renderer: gpu, cpu, or cpu-enhanced. GPU is the
-# preferred default for new installations. `cpu` is the byte-decoded oracle
-# reference renderer, including its integer quantization and banking
-# artifacts. `cpu-enhanced` keeps the software/indexed renderer but rounds
-# the width tangent quantum, renders banked frames through an overscanned
-# unrolled source, and applies a higher-precision oracle shear/focal
-# composite; it is smoother at modern resolutions but is not byte-exact.
-# CPU Original remains canonical for replay/headless validation regardless
-# of this interactive presentation choice.
-renderer = gpu
-# Legacy hardware-renderer boolean. Existing configurations are still read
-# when `renderer` is absent: false selects CPU Original and true selects GPU.
-#gpu_renderer = true
-# MSAA mode for the hardware world renderer: off, 2x, or 4x.
-# Unsupported sample counts fall back to the nearest mode the display
-# adapter and surface format support.
-gpu_msaa = off
-# FXAA post-processing for the hardware world image. This is independent of
-# MSAA and does not filter cockpit, HUD, or menu overlays.
-gpu_fxaa = false
-# Legacy pre-split MSAA key. Existing true values migrate to gpu_msaa = 4x
-# when the explicit key is absent.
-#gpu_anti_aliasing = false
-
-[gamepad]
-# Gamepad, joystick, and HOTAS device settings - axes and tuning only.
-# Button bindings do NOT live here: they are `gamepad:`/`sdl:bN` tokens on
-# the ordinary action lines throughout this file, one line per game
-# function, mixed freely with keyboard and mouse tokens. NOTHING is bound
-# by default, so no button or axis ever acts through a compiled-in default.
-# A standard-gamepad layout looks like:
-#   fire = Space,Numpad5,gamepad:right_trigger,gamepad:south
-#   target_cycle = Enter,CapsLock,gamepad:west
-#   menu_up = Up,gamepad:dpad_up        (and menu_down/left/right likewise)
-#   menu_accept = Enter,gamepad:south
-#   menu_back = Escape,gamepad:east
-#   mission_exit = Escape,gamepad:start
-#   view_cycle_next = gamepad:right_bumper
-#   view_cycle_previous = gamepad:left_bumper
-#   menu_tab_left = gamepad:left_bumper
-#   menu_tab_right = gamepad:right_bumper
-# Legacy `[gamepad] button_*` keys from older configs still parse - their
-# tokens fold into the matching action lines - but new configurations
-# should bind everything on the action lines directly.
-#
-# `device` selects the connected device by the probe id, a case-insensitive
-# name substring, or the 32-digit UUID without hyphens; absent selects the
-# first connected device. Restart after changing it.
-# device = none
-# `sdl_mappings` is the legacy fallback for exotic devices: SDL
-# GameControllerDB-style lines separated by `||`, translating physical
-# elements into standard gamepad elements. Direct sdl:aN/sdl:bN bindings
-# are simpler and usually make this unnecessary. The probe prints the
-# UUID/name prefix and platform token to copy. Restart after changing.
-# sdl_mappings = <uuid>,Device Name,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Linux,
-# There is no enable flag: a written binding is the enablement, and an
-# unbound pad does nothing.
-# Oracle joystick deadzone ratio: 6.25 percent. Fractional values are
-# accepted. Applies to all stick axes.
+# Reverse the collective (throttle) axis direction. Default: false
+invert_collective = false
+# Deadzone in percent of stick travel ignored around the center. Higher
+# values ignore more accidental stick noise. Applies to all stick axes.
+# Default: 6.25
 deadzone_percent = 6.25
-# Global post-deadzone response multiplier in percent. This is the fallback
-# for the per-axis sensitivities below. Output clamps at full deflection.
+# Response multiplier in percent, applied after the deadzone. This is the
+# fallback for the per-axis sensitivities below. Above 100 the stick
+# saturates before full travel; below 100 it never reaches full
+# deflection. Default: 200
 sensitivity_percent = 200
-# Per-axis response multipliers in percent. Above 100 saturates earlier;
-# below 100 never reaches full deflection. Each falls back to
-# sensitivity_percent when absent.
+# Per-axis response multipliers in percent. Each falls back to
+# sensitivity_percent when deleted. Default: 200
 pitch_sensitivity_percent = 200
 roll_sensitivity_percent = 200
 yaw_sensitivity_percent = 200
-# Device-specific axis inversion overrides, for hardware whose physical
-# travel direction disagrees with every other input. These keys are
-# commented out deliberately: when absent, the pad follows the shared
-# [axes] inversion flags, which is what the Options menu edits. Writing
-# them pins the pad away from the shared flags.
-# invert_pitch = false
-# invert_roll = false
-# invert_yaw = false
-# Physical axis assignments for the flight axes. Axis bindings accept
-# comma-separated alternatives in the same namespaces: `collective_axis =
-# gamepad:right_y,sdl:a3` uses the first source deflected past the
-# deadzone, so a resting stick never shadows a live throttle. Stick-type
-# sources are normalized -1..1 with centre rest; trigger-type sources are
-# 0..1. Keyboard input wins any flight axis whenever nonzero.
-cyclic_pitch_axis = left_y
-cyclic_roll_axis = left_x
-pedals_axis = right_x
-# Optional position-style collective lever axis. The axis position sets the
-# persistent lever directly every tick; `none` disables axis control.
-collective_axis = none
-# Endpoint saturation margin in percent of total collective-lever travel.
-# Positive values make the lever reach exact zero/full before the physical
-# axis extremes while preserving exact center at half travel. Values above
-# 45 are clamped.
+# Collective endpoint margin in percent of total lever travel. Positive
+# values make the lever reach exact zero and full before the physical axis
+# extremes while preserving exact center at half travel - useful for
+# throttles that do not quite reach their ends. Maximum 45. Default: 5
 collective_endpoint_margin_percent = 5
-# Reverse collective axis travel direction.
-invert_collective = false
-# Persistent collective lever rate in 10-bit units per tick while a
-# collective up/down input is held. 8 is approximately full range in two
-# seconds.
+# Collective slew rate while a collective up/down input is held. Higher is
+# faster; 8 sweeps the full range in about two seconds. Default: 8
 collective_rate = 8
-# Menu navigation stick - host-shell input only. The stick bound by
-# menu_axis steps up/down on its vertical travel and pans the preflight
-# map while held; `none` disables stick navigation and panning.
-menu_axis = left_y
+# Which physical joystick, gamepad, or HOTAS the sdl: bindings and axis
+# assignments below belong to, for systems with more than one device.
+# Accepts the probe's numeric id, part of the device name, or the 32-digit
+# device id printed by `comanche gamepad-probe`. `auto` uses the first
+# connected device. Restart after changing. Default: auto
+device = auto
+# Physical axis assignments for the flight axes. These are positional
+# axes, not buttons: use gamepad:left_x/left_y/right_x/right_y style stick
+# names or sdl:aN raw device axes. Comma-separated alternatives are
+# allowed - the first axis deflected past the deadzone wins, so a resting
+# stick never shadows a live throttle. Keyboard input always wins any
+# flight axis while a bound key is held. `none` disables the assignment.
+cyclic_pitch_axis = gamepad:left_y
+cyclic_roll_axis = gamepad:left_x
+pedals_axis = gamepad:right_x
+collective_axis = none
+# Stick whose vertical travel steps menu selections and pans the preflight
+# map. `none` disables stick menu navigation. Default: gamepad:left_y
+menu_axis = gamepad:left_y
+
+# ---- Key bindings -------------------------------------------------------
+# Every game function below is one line accepting the mixed input list
+# described at the top of this file. These are the retail defaults; the
+# Edit Key Bindings screen in the Options menu edits the same lines.
 
 [cyclic]
-# Cyclic controls. Numpad diagonals intentionally appear in two directions
-# because they feed both cyclic axes in the retail layout.
+# Cyclic (the main rotor tilt control). Numpad diagonals intentionally
+# appear in two directions because they feed both axes in the retail
+# layout.
 cyclic_forward = Up,Numpad8,Numpad9,Numpad7
 cyclic_aft = Down,Numpad2,Numpad3,Numpad1
 cyclic_left = Left,Numpad4,Numpad7,Numpad1
 cyclic_right = Right,Numpad6,Numpad9,Numpad3
-# Momentary Limit Cyclic Range override.
+# Hold to temporarily reverse the cyclic limit assist.
 cyclic_limit_override = RightShift
 
 [pedals]
-# Retail fantail signs: A is nose-left and S is nose-right. Numpad0 and
-# NumpadDecimal are the non-extended numpad duplicates, not the editing-
-# cluster Insert/Delete keys.
+# Fantail pedals. pedal_left yaws the nose left, pedal_right yaws it right.
 pedal_left = A,Numpad0
 pedal_right = S,NumpadDecimal
 
 [collective]
-# Persistent lever detents in the oracle's internal 10-bit units.
-collective_preset_0 = Backquote,NumLock       # internal 0x000
-collective_preset_10 = 1                      # internal 0x066
-collective_preset_20 = 2                      # internal 0x0cc
-collective_preset_30 = 3                      # internal 0x132
-collective_preset_40 = 4                      # internal 0x199
-collective_preset_50 = 5                      # internal 0x1ff
-collective_normal_detent = NumpadMultiply     # internal 0x200 exactly
-collective_preset_60 = 6                      # internal 0x265
-collective_preset_70 = 7                      # internal 0x2cc
-collective_preset_80 = 8                      # internal 0x332
-collective_preset_90 = 9                      # internal 0x398
-collective_preset_100 = 0,NumpadDivide        # internal 0x3ff
-# Momentary endpoints; down dominates when both are held.
+# Persistent collective positions: pressing one moves the collective lever
+# to that percentage of its travel and leaves it there. 0 is lowest, 100
+# is highest, and the normal detent is the centered working position.
+collective_preset_0 = Backquote,NumLock
+collective_preset_10 = 1
+collective_preset_20 = 2
+collective_preset_30 = 3
+collective_preset_40 = 4
+collective_preset_50 = 5
+collective_normal_detent = NumpadMultiply
+collective_preset_60 = 6
+collective_preset_70 = 7
+collective_preset_80 = 8
+collective_preset_90 = 9
+collective_preset_100 = 0,NumpadDivide
+# Momentary endpoints: jump the lever to minimum or maximum while held.
 collective_momentary_up = Equal,NumpadAdd
 collective_momentary_down = Minus,NumpadSubtract
-# Momentary rate adjustment of the persistent lever - a rotorcraft throttle
-# lever has no analog home on digital inputs, so these slew the lever at
-# `[gamepad] collective_rate` per tick while held. Retail has no keyboard
-# rate keys, so both ship unbound; they exist for gamepad buttons or user
-# keyboard chords.
+# Slews the lever while held, at the speed set by collective_rate in
+# [controls]. Both ship unbound; they exist for gamepad buttons, throttle
+# detents, or any keyboard keys you prefer.
 collective_up = unbound
 collective_down = unbound
 
 [flight-system]
-# Inputs for actuator/flight-system paths.
 landing_gear = G
 bay_doors = F,Backslash
 rotor_engine = Alt+E
@@ -327,9 +222,6 @@ altitude_lock_toggle = L
 altitude_lock_entry = Alt+K,Alt+L
 
 [weapons]
-# Retail defaults. Ctrl is deliberately not a default fire key: the byte
-# decode puts Ctrl in a separate control-bit path rather than the normal
-# fire-event quantum used by Space and numpad 5.
 fire = Space,Numpad5
 select_cannon = Z
 select_rockets = X
@@ -339,13 +231,14 @@ select_artillery = B
 select_wingman = N
 weapon_cycle_previous = BracketLeft
 weapon_cycle_next = BracketRight
+# Steps the rocket burst-mode input preset (see rocket_burst_mode in
+# [enhancements]). Ships unbound; bind any key or button you prefer.
+rocket_burst_cycle = unbound
 
 [targeting]
 target_cycle = Enter,CapsLock
 target_break = Backspace
-# Unmodified Tab is TM-HOLD and queues immediate target-memory rebuild.
 target_hold = Tab
-# Ctrl/Alt-modified Tab enters target-memory mode without that rebuild.
 target_memory_mode = Ctrl+Tab,Alt+Tab
 target_mode_toggle = Q
 waypoint_cycle = W
@@ -354,13 +247,14 @@ target_memory_priority = P
 object_view_cycle = U
 
 [camera]
-# Camera table row 0x00..0x0b. These are the retail F-key defaults, but each
-# mode is independently bindable so function keys are not required.
+# Camera views. The number in each name is the view ID used by view_cycle
+# below. Each view can be bound to any input; the F-key row is simply the
+# retail default.
 camera_mode_0 = F1      # Forward Cockpit
 camera_mode_1 = F2      # Full Screen Cockpit
 camera_mode_2 = F3      # Left Cockpit
 camera_mode_3 = F4      # Right Cockpit
-camera_mode_4 = F5      # Fly-by CAM
+camera_mode_4 = F5      # Fly-by Cam
 camera_mode_5 = F6      # External Chase
 camera_mode_6 = F7      # Left MFD Close-up
 camera_mode_7 = F8      # Right MFD Close-up
@@ -368,13 +262,11 @@ camera_mode_8 = F9      # Enemy View
 camera_mode_9 = F10     # Your View of Enemy
 camera_mode_10 = F11    # Team Mate View
 camera_mode_11 = F12    # External Team Mate
-# Camera table row 0x0c..0x17. Retail defaults are the Alt/Ctrl-modified
-# function row; they are ordinary configurable chords here.
 camera_mode_12 = Alt+F1,Ctrl+F1    # Spin Cam
 camera_mode_13 = Alt+F2,Ctrl+F2    # Letterbox
 camera_mode_14 = Alt+F3,Ctrl+F3    # Full Screen Left
 camera_mode_15 = Alt+F4,Ctrl+F4    # Full Screen Right
-camera_mode_16 = Alt+F5,Ctrl+F5    # Drop CAM
+camera_mode_16 = Alt+F5,Ctrl+F5    # Drop Cam
 camera_mode_17 = Alt+F6,Ctrl+F6    # External Front
 camera_mode_18 = Alt+F7,Ctrl+F7    # Rear 3/4
 camera_mode_19 = Alt+F8,Ctrl+F8    # Front 3/4
@@ -382,18 +274,16 @@ camera_mode_20 = Alt+F9,Ctrl+F9    # Enemy View
 camera_mode_21 = Alt+F10,Ctrl+F10  # Missile View
 camera_mode_22 = Alt+F11,Ctrl+F11  # Team Mate View
 camera_mode_23 = Alt+F12,Ctrl+F12  # VR Headset Tracking
-# View-cycle stepping - a non-oracle convenience input with no retail
-# equivalent, so both actions ship unbound. `view_cycle` lists the camera
-# mode bytes the stepper runs through, in order, as decimal or 0x-hex
-# numbers separated by commas. Modes outside the list are skipped; pressing
-# next/previous while an unlisted mode is active enters at the head/tail of
-# the list. `none` disables the cycle.
+# Step through the view_cycle list below. Both ship unbound; shoulder
+# buttons are a natural fit.
 view_cycle_next = unbound
 view_cycle_previous = unbound
+# Comma-separated camera view IDs the cycle steps through, in order. Use
+# the numbers from the camera_mode names above. Views outside the list are
+# skipped; `none` disables the cycle. Default: 0,1,5,17,4
 view_cycle = 0,1,5,17,4
-# Oracle Detail-menu variable Y.4. When true, cockpit modes whose camera
-# entry permits it retain the ownship plot, making rotor blades/blur visible
-# through the canopy.
+# Show your own helicopter's rotor blades and blur through the canopy in
+# cockpit views that permit it. Default: false
 see_blades_from_inside = false
 
 [freelook]
@@ -426,52 +316,64 @@ menu_left = Left
 menu_right = Right
 menu_accept = Enter
 menu_back = Escape
-# BAR0 options rows: decrement/increment keys for cyclic values.
+# Decrement/increment keys for cyclic values on options menus.
 menu_decrement = Minus,NumpadSubtract
 menu_increment = Equal,NumpadAdd
-# BAR0 category steps - a non-oracle convenience pair so shoulder buttons
-# (or any input) can step tabs alongside the left/right navigation pair.
-# Both ship unbound.
+# Step the options-menu category tabs. Both ship unbound; shoulder buttons
+# are a natural fit.
 menu_tab_left = unbound
 menu_tab_right = unbound
 mission_exit = Escape
-# Preflight map pan: false is retail behavior - the overview recenters on
-# the selected marker shortly after pan input stops. true holds the panned
-# position until the selection changes.
-map_free_pan = false
-# Oracle pause key.
 sim_pause = Pause
-# Oracle chat/cheat line key.
 chat_cheat = R
 # End-of-mission input is contextual: mission_end applies only while an
-# objectives-complete/lost banner is armed, and the digit actions apply only
-# in the debrief context. They therefore do not reserve the digit row during
-# normal flight, where the same digits remain collective detents.
+# objectives-complete/lost banner is armed, and the digit actions apply
+# only in the debrief. They therefore do not reserve the digit row during
+# normal flight, where the same digits remain collective presets.
 mission_end = E
 debrief_restart = 1
 debrief_exit = 2
 debrief_playback = 3
-# State-6 mission playback takeover: truncate the replay and resume live input.
+# Converts active mission playback into live input at the cut point.
 replay_takeover = Alt+T
-# Multiplayer manual_respawn death policy: wreck-view respawn request.
+# Respawn request in multiplayer matches with manual respawn enabled.
 mp_respawn = T
+# Preflight map panning: false recenters the overview map on the selected
+# marker shortly after pan input stops (retail behavior); true holds the
+# panned position until the selection changes. Default: false
+map_free_pan = false
 
-[net]
-# Default server address for the cg-server multiplayer join wizard. DNS
-# names and bare hosts are accepted; a missing port defaults to 7777. The
-# local config rewrite behavior intentionally remembers the last reachable
-# host, so use a neutral/non-personal value in any shared configuration.
-server = 127.0.0.1:7777
+[enhancements]
+# Optional improvements beyond the original game. Everything here defaults
+# to stock behavior. In multiplayer the lobby decides which gameplay
+# enhancements are allowed.
+# Improved rocket aiming: a bounded launch-aim offset, faster aim servos,
+# limited in-flight target tracking, and continuous collision scanning so
+# fast rockets cannot phase through targets. Default: false
+enhanced_rockets = false
+# Rocket burst mode for the fire input: 1x, 2x, 4x, 8x, or auto. The burst
+# counts fire that many rockets once per trigger pull; auto sustains fire
+# while held; 1x is the original behavior. This is input convenience only
+# and does not change weapon behavior. Default: 1x
+rocket_burst_mode = 1x
+# Cannon rounds lead a locked target and arc over intervening terrain.
+# Default: false
+enhanced_cannon = false
+# Hellfires use fire-and-forget guidance after launch. Default: false
+enhanced_hellfires = false
+# Allow flying the roster's other helicopters in singleplayer missions.
+# false restores the original always-a-Comanche campaign. Default: true
+allow_aircraft_selection = true
 
-[tuning]
-# Optional gameplay tuning profiles. Stock is 100 for every percentage.
-# health/range accept 25..=400 in steps of 25; ammo accepts 0..=400 in
-# steps of 25. enemy_count accepts 25..=400 in steps of 25 and scales
-# hostile placement density at mission construction.
-#
-# The weapons keys are comma-separated lists of disabled weapon tokens.
-# Valid tokens: cannon, rockets, stingers, hellfires, sidewinders,
-# artillery, ground_missiles. Empty means every weapon category is enabled.
+[gameplay-tuning]
+# Optional gameplay difficulty tuning, editable on the Options menu's
+# Gameplay Tuning page. Stock is 100 for every percentage. health, range,
+# and ammo accept 25 to 400 in steps of 25; ammo also accepts 0. The
+# weapons keys are comma-separated lists of DISABLED weapon types, or
+# empty for everything enabled. Valid types: cannon, rockets, stingers,
+# hellfires, sidewinders, artillery, ground_missiles.
+# enemy_count scales hostile placement density at mission start and
+# accepts 25 to 400 in steps of 25.
 enemy_count = 100
 player_health = 100
 player_range = 100
@@ -485,3 +387,10 @@ enemies_health = 100
 enemies_range = 100
 enemies_ammo = 100
 enemies_weapons =
+
+[net]
+# Default server address for the multiplayer join wizard. DNS names and
+# bare hosts are accepted; a missing port defaults to 7777. The game
+# rewrites this key with the last reachable host, so use a neutral value
+# in any shared configuration. Default: 127.0.0.1:7777
+server = 127.0.0.1:7777

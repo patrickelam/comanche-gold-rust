@@ -2,8 +2,10 @@
 //!
 //! Flight/armament: coaxial rotors - no anti-torque power loss, huge yaw
 //! authority, uniquely agile for its size. Twenty stations of rocket volume
-//! reach the 80-round cap exactly. No Hellfires: the class is capped at
-//! zero and removed from weapon selection. The real Ka-50's 30mm is
+//! reach the 80-round cap exactly. The default twelve-round Vikhr fit uses
+//! the beam-riding ATGM behavior rather than fire-and-forget Hellfire
+//! guidance; the ATGM cap is sixteen rounds.
+//! The real Ka-50's 30mm is
 //! semi-rigidly mounted on the fuselage's right side; the real traverse is
 //! asymmetric (-2.5/+9 azimuth) - the symmetric +/-5 window here is the
 //! gameplay concession, nearly fixed in azimuth but with the documented
@@ -18,15 +20,16 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout, CockpitPlan,
     CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{
+    caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec,
+};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "werewolf";
 pub const DISPLAY_NAME: &str = "Ka-50 Werewolf";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(460, 80, 0);
+    let store_caps = caps(460, 80, 16);
     VehicleProfile {
         model_asset: "WEREWOLF.AI",
         retractable_gear: false,
@@ -36,7 +39,7 @@ pub fn profile() -> VehicleProfile {
         efams_hardpoints: 0,
         hardpoint_count: 4,
         hull_override: Some(28),
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        beam_riding_atgm: true,
         cannon_sound: "GUN.WAV",
         // wwbh_bod.3do: the gun attachment sits off-center right at +205k.
         gun_mount_attachment: [205612, -201735, -635117],
@@ -68,7 +71,14 @@ pub fn profile() -> VehicleProfile {
         cannon_payload: 5,
         cannon_rof_scale: scale(1.1),
         store_caps,
-        default_ordnance_loadout: max_hellfires_then_rockets(20, store_caps),
+        // ATGMs are available up to the sixteen-round cap, but the
+        // default stays the historical twelve-round Vikhr fit with the
+        // remaining stations carrying rockets.
+        default_ordnance_loadout: Some(cg_core::OrdnanceLoadout {
+            rockets: 32,
+            stingers: 0,
+            hellfires: 12,
+        }),
         cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }

@@ -49,7 +49,7 @@ pub use savegame::{
 pub use sim::{
     ObjectSoundLoop, PlayerKillStats, PositionalSoundEvent, PositionalSoundSpec,
     ScanCandidateDiagnosis, ScanDiagnosticMode, ScanRejectReason, Sim, SimInputs, SimModifiers,
-    GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND, MISSILE_OBJECT_SOUND_LOOP,
+    BEAM_SNAP_CONE, GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND, MISSILE_OBJECT_SOUND_LOOP,
     WING_DIRECT_FIRE_SOUND,
 };
 pub use vehicle::{scale_fixed, VehicleProfile, FIXED_ONE};

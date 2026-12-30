@@ -157,14 +157,11 @@ impl GamepadState {
 }
 
 /// Host-side gamepad device configuration consumed once when the shell
-/// creates its input backend. `sdl_mappings` are SDL controller-mapping
-/// lines for joysticks and HOTAS devices that need physical-element
-/// translation before the standard gamepad abstraction can see them.
-/// `device` selects one connected device by probe id, name substring, or
-/// UUID; absent selects the first connected device.
+/// creates its input backend. `device` selects one connected device by
+/// probe id, name substring, or UUID; absent selects the first connected
+/// device.
 #[derive(Debug, Clone, Default)]
 pub struct GamepadHostConfig {
-    pub sdl_mappings: Vec<String>,
     pub device: Option<String>,
 }
 
@@ -176,12 +173,8 @@ fn gilrs_button_bit(gamepad: &gilrs::Gamepad, button: gilrs::Button, bit: u64) -
     }
 }
 
-fn create_gilrs(config: &GamepadHostConfig) -> Option<gilrs::Gilrs> {
-    let mut builder = gilrs::GilrsBuilder::new();
-    if !config.sdl_mappings.is_empty() {
-        builder = builder.add_mappings(&config.sdl_mappings.join("\n"));
-    }
-    builder.build().ok()
+fn create_gilrs(_config: &GamepadHostConfig) -> Option<gilrs::Gilrs> {
+    gilrs::GilrsBuilder::new().build().ok()
 }
 
 fn uuid_hex(uuid: [u8; 16]) -> String {

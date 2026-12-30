@@ -666,6 +666,26 @@ impl ObjectArena {
                     mix_i64(&mut hash, i64::from(value));
                 }
             }
+            // Beam-rider lanes are also conditional so stock aircraft and
+            // stock Hellfire digests remain byte-identical.
+            for (lane, value) in [
+                dynamics.beam_pitch_offset,
+                dynamics.desired_beam_pitch_offset,
+                dynamics.beam_yaw_offset,
+                dynamics.desired_beam_yaw_offset,
+                i32::from(dynamics.beam_flags),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if value != 0 {
+                    // The lane tag keeps equally-valued pitch/yaw servo states
+                    // distinguishable while remaining invisible when every
+                    // beam lane is zero.
+                    mix_i64(&mut hash, lane as i64 + 1);
+                    mix_i64(&mut hash, i64::from(value));
+                }
+            }
             for value in [
                 dynamics.rotor_angle,
                 dynamics.last_hit_bearing,

@@ -302,8 +302,9 @@ mod tests {
                 "comanche" | "buff" | "xtrm" => None,
                 "apache" | "blackhawk" => expected(0, 16),
                 "gazelle" => expected(16, 0),
-                "havoc" | "werewolf" => expected(80, 0),
-                "hind" => expected(128, 0),
+                "havoc" => expected(16, 16),
+                "werewolf" => expected(32, 12),
+                "hind" => expected(96, 8),
                 "mi8" => expected(192, 0),
                 "rooivalk" => expected(64, 0),
                 "scobra" | "tiger" => expected(16, 8),
@@ -376,19 +377,23 @@ mod tests {
         assert_eq!(hind_upper.cadence_phase_offset, 128);
         assert!(hind_upper.attachment[2] > hind.gun_mount_attachment[2]);
         assert_eq!(hind_upper.rof_scale, scale(0.6));
+        assert!(hind.beam_riding_atgm);
 
         let hip = resolve_profile("mi8").unwrap();
+        assert!(hip.beam_riding_atgm);
         assert_eq!(hip.cannon_payload, 25);
         assert_eq!(hip.pedal_gain, 3104);
         assert_eq!(hip.cannon_rof_scale, scale(0.325));
         assert_eq!(hip.cannon_sound, "TANKBOOM.WAV");
 
         let havoc = resolve_profile("havoc").unwrap();
+        assert!(havoc.beam_riding_atgm);
         assert_eq!(havoc.hull_override, Some(30));
         assert_eq!(havoc.gun_azimuth_min, -deg(100.0));
         assert_eq!(havoc.gun_azimuth_max, deg(100.0));
 
         let werewolf = resolve_profile("werewolf").unwrap();
+        assert!(werewolf.beam_riding_atgm);
         assert_eq!(werewolf.hull_override, Some(28));
         assert_eq!(werewolf.pedal_gain, 5358);
         assert_eq!(werewolf.cannon_rof_scale, scale(1.1));
@@ -397,6 +402,7 @@ mod tests {
         assert_eq!(scobra.hull_override, Some(20));
 
         let rooivalk = resolve_profile("rooivalk").unwrap();
+        assert!(rooivalk.beam_riding_atgm);
         assert_eq!(rooivalk.cannon_rof_scale, scale(1.2));
 
         let apache = resolve_profile("apache").unwrap();
@@ -404,6 +410,7 @@ mod tests {
         assert_eq!(apache.store_caps.unwrap().cannon, 1200);
 
         let gazelle = resolve_profile("gazelle").unwrap();
+        assert!(gazelle.beam_riding_atgm);
         assert_eq!(gazelle.hull_override, Some(16));
         assert!(gazelle.trainable_cannon);
         assert_eq!(gazelle.default_cannon_rounds, Some(2400));

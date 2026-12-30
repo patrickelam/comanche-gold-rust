@@ -892,6 +892,7 @@ impl Sim {
                 WeaponSlot::Stingers,
                 target_lock,
                 index as i64,
+                false,
                 snapshot,
             );
             return Some((projectile, Some(guidance)));
@@ -1094,6 +1095,7 @@ impl Sim {
                 WeaponSlot::Stingers,
                 target_lock,
                 index as i64,
+                false,
                 snapshot,
             );
             return Some((projectile, Some(guidance)));

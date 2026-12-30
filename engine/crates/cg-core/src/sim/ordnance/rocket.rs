@@ -15,22 +15,23 @@ pub(in crate::sim) const ROCKET_PITCH_BAND: i32 = degrees(1);
 pub(in crate::sim) const ROCKET_PITCH_SLEW: i32 = degree_fraction(7, 10);
 /// Enhanced-rocket (`Sim::enhanced_rockets`) launch-aim channels - a host
 /// enhancement with no oracle counterpart. Vertical launch corrections are
-/// clamped to ±1.5° while horizontal corrections stay within ±0.5°, so
-/// aircraft alignment still matters. The servo slew is ~1.3x the stock pitch
+/// clamped to ±0.96° while horizontal corrections stay within ±0.32°, so
+/// aircraft alignment still matters. Both bounds are 64% of the original
+/// enhancement's ±1.5°/±0.5° cone. The servo slew is ~1.3x the stock pitch
 /// rate so the two-axis solution settles promptly. Disabled, the vertical
 /// channel keeps the oracle ±30° bound and every oracle constant above is
 /// used unchanged.
-pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT: i32 = degree_fraction(3, 2);
-pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_YAW_LIMIT: i32 = degree_fraction(1, 2);
+pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT: i32 = degree_fraction(24, 25);
+pub(in crate::sim) const ENHANCED_ROCKET_LAUNCH_YAW_LIMIT: i32 = degree_fraction(8, 25);
 pub(in crate::sim) const ENHANCED_ROCKET_SLEW: i32 = ROCKET_PITCH_SLEW * 13 / 10;
 /// Enhanced-rocket in-flight tracking (`Sim::rocket_guidance`) - a host
 /// enhancement with no oracle counterpart. The tracker uses a bounded
-/// per-tick slew of ~0.86° on each axis (1.04x the original enhancement's
-/// ~0.83°/tick), applied every tick. Launch now consumes the small
+/// per-tick slew of 0.336° on each axis - 39% of the original enhanced
+/// ~0.86°/tick rate - applied every tick. Launch now consumes the small
 /// fire-control aim offsets, so tracking owns only the residual correction;
 /// thrust, gravity, drag, damage, and lifetime are untouched. The denser
 /// enhanced collision cadence below is separate from this tracking law.
-pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = 9_882_715 * 26 / 25;
+pub(in crate::sim) const ROCKET_GUIDANCE_SLEW: i32 = degree_fraction(42, 125);
 /// Proportional band for the tracking servo - equal to the slew so the
 /// halving correction inside the band never exceeds the saturated rate.
 pub(in crate::sim) const ROCKET_GUIDANCE_BAND: i32 = ROCKET_GUIDANCE_SLEW;

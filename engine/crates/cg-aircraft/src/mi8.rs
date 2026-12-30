@@ -3,9 +3,10 @@
 //! Flight/armament: the rocket truck. Slowest and heaviest of the roster,
 //! underpowered at gross weight, but carries the volume fit of history -
 //! six UB-32 pods were 192 S-5 rockets, and forty-eight stations reach the
-//! 192-round cap exactly. No fire-and-forget ATGM class: the real Hip's
-//! Sagger was hand-guided, so this airframe brawls with rockets and the
-//! nose gun.
+//! 192-round cap exactly. The real Hip's anti-tank weapon was the manually
+//! command-guided Sagger/Falanga, so its ATGM class uses the beam-riding
+//! behavior with a sixteen-round cap - though the default stays the
+//! rocket-pod loadout that defines the airframe.
 //!
 //! The gunship-cannon fit: a deliberately reduced-rate cadence (about two
 //! and a half acceptance windows a second) with a heavy 15-payload
@@ -28,15 +29,14 @@ use crate::cockpit::{
     gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{caps, deg, gear_underside_for_depth, scale, stealth_floor_feet, AircraftSpec, CockpitSpec};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "mi8";
 pub const DISPLAY_NAME: &str = "Mi-8MTV Hip";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(1200, 192, 0);
+    let store_caps = caps(1200, 192, 16);
     VehicleProfile {
         model_asset: "MI8.AI",
         retractable_gear: false,
@@ -50,7 +50,10 @@ pub fn profile() -> VehicleProfile {
         hull_override: Some(40),
         trainable_cannon: false,
         cannon_fixed_arc: deg(3.0),
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        // The Sagger/Falanga lineage was manually command-guided, so the
+        // Hip's ATGM class uses the beam-riding behavior. The sixteen-round
+        // cap keeps the missile fit secondary to the rocket-truck identity.
+        beam_riding_atgm: true,
         // hpbh_bod.3do: nose attachment 7, stores pylon pair 5/6, outers estimated.
         gun_mount_attachment: [-4696, -938817, -495961],
         ordnance_attachments: [
@@ -81,7 +84,14 @@ pub fn profile() -> VehicleProfile {
         cannon_sound: "TANKBOOM.WAV",
         cannon_rof_scale: scale(0.325),
         store_caps,
-        default_ordnance_loadout: max_hellfires_then_rockets(48, store_caps),
+        // ATGMs are available up to the sixteen-round cap, but the Hip's
+        // identity is the rocket truck: the default stays the historical
+        // 192-round pod loadout.
+        default_ordnance_loadout: Some(cg_core::OrdnanceLoadout {
+            rockets: 192,
+            stingers: 0,
+            hellfires: 0,
+        }),
         cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }

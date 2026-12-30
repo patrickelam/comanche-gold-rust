@@ -102,6 +102,18 @@ pub fn chase_player_weapon_servos(
         ROCKET_PITCH_BAND,
         rocket_slew,
     );
+    dynamics.beam_pitch_offset = chase_gun_servo(
+        dynamics.beam_pitch_offset,
+        dynamics.desired_beam_pitch_offset,
+        BEAM_SERVO_BAND,
+        BEAM_SERVO_SLEW,
+    );
+    dynamics.beam_yaw_offset = chase_gun_servo(
+        dynamics.beam_yaw_offset,
+        dynamics.desired_beam_yaw_offset,
+        BEAM_SERVO_BAND,
+        BEAM_SERVO_SLEW,
+    );
 }
 
 /// Type-8 bullet-impact effect constructor `004a8693`. Unlike the generic
@@ -652,9 +664,9 @@ fn solve_mount_fire_control(
     let desired_rocket_pitch =
         relative_elevation.clamp(-rocket_pitch_limit, rocket_pitch_limit);
     // Enhanced rockets consume the same relative-bearing solution
-    // the cannon azimuth channel uses. Vertical correction may reach ±1.5°
+    // the cannon azimuth channel uses. Vertical correction may reach ±0.96°
     // because close targets produce large elevation angles; horizontal
-    // correction stays within ±0.5° so aircraft alignment still matters.
+    // correction stays within ±0.32° so aircraft alignment still matters.
     // In-flight tracking owns the residual correction. With the option off
     // the yaw clamp range collapses to zero so the desired lane - and
     // therefore the launch yaw - stays bit-identical to stock.
@@ -762,6 +774,30 @@ impl Sim {
         else {
             return;
         };
+        // Beam-rider magnetism is continuous rather than fire-control-quantum
+        // state: the virtual designator follows the current live direct lock,
+        // weakly and only inside its narrow raw-boresight aperture. Target-memory
+        // mode deliberately receives no assistance because the beam must not be
+        // guided through stale information or terrain masking.
+        let beam_solution = if vehicle.beam_riding_atgm && !self.tm_memory_mode {
+            target_snapshot.and_then(|(target_x, target_z, target_alt, profile, _, _, _)| {
+                beam_magnetism_solution(
+                    player_x,
+                    player_z,
+                    player_alt,
+                    player_pitch,
+                    player_yaw,
+                    target_x,
+                    target_z,
+                    target_alt + profile.vertical_center(),
+                )
+            })
+        } else {
+            None
+        };
+        let beam_lock_available = vehicle.beam_riding_atgm
+            && !self.tm_memory_mode
+            && target_snapshot.is_some();
         // Off-quantum ticks keep the parked desired lanes; only the servo
         // chase below still runs. The oracle additionally wraps the
         // solution writes in the aa4b0 avionics gate (caseD 004ab24f):
@@ -943,6 +979,25 @@ impl Sim {
             if let Some(active_mount) = active_side_mount {
                 dynamics.active_cannon_mount = active_mount;
             }
+            let mut beam_flags = if vehicle.beam_riding_atgm {
+                crate::helicopter_dynamics::BEAM_FLAG_CAPABLE
+            } else {
+                0
+            };
+            if beam_lock_available {
+                beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_LOCK;
+            }
+            if let Some((_, _, snapped)) = beam_solution {
+                beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_ASSIST;
+                if snapped {
+                    beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_SNAP;
+                }
+            }
+            dynamics.beam_flags = beam_flags;
+            let (desired_beam_pitch, desired_beam_yaw) =
+                beam_solution.map(|(pitch, yaw, _)| (pitch, yaw)).unwrap_or((0, 0));
+            dynamics.desired_beam_pitch_offset = desired_beam_pitch;
+            dynamics.desired_beam_yaw_offset = desired_beam_yaw;
             crate::sim::chase_player_weapon_servos(dynamics, self.enhanced_rockets);
         }
     }

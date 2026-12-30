@@ -47,6 +47,7 @@ mod mfd_tads;
 mod multiplayer;
 mod pause;
 mod replay;
+pub(crate) mod rocket_burst;
 mod types;
 mod view;
 
@@ -157,6 +158,14 @@ pub(crate) struct MissionSession {
     /// Previous user-owned mapper collective byte used by the oracle's
     /// altitude-lock cancellation test (a change larger than 8).
     pub(crate) previous_mapper_collective: i32,
+    /// Rocket burst-mode input preset (`[enhancements] rocket_burst_mode`).
+    /// Host input mapping only: the mode reshapes local trigger input into
+    /// ordinary oracle fire-event counts, so it needs no sim, replay, or
+    /// lobby authority and may be cycled freely mid-flight in any session.
+    pub(crate) rocket_burst_mode: crate::config_store::RocketBurstMode,
+    /// Stateful mapper for the burst preset - one emission decision per
+    /// input quantum.
+    pub(crate) rocket_burst: rocket_burst::RocketBurstInput,
     /// Smoothed player pitch used by the forward cockpit panel slide.
     pub(crate) panel_pitch_smoothed: i32,
     /// TD-box target persistence timer (oracle DAT_004aedc4 analogue).
@@ -1665,11 +1674,52 @@ impl FrameSource for MissionSession {
         let tm_hold_plain =
             input::action_edge(input, &self.keybinds, "target_hold") && !tm_hold_modified;
 
+        // Non-oracle convenience: the burst-cycle action steps the rocket
+        // burst input preset mid-flight. This is host input mapping only -
+        // nothing here enters the sim beyond the resulting ordinary fire
+        // events - so cycling is safe in every session type, multiplayer
+        // included. The transient message is the in-flight feedback; the
+        // targeted write keeps the menu's Enhancements row in sync.
+        if input::action_edge(input, &self.keybinds, "rocket_burst_cycle") {
+            self.rocket_burst_mode = self.rocket_burst_mode.cycle(true);
+            self.rocket_burst.reset();
+            let _ = crate::config_store::persist_rocket_burst_mode(self.rocket_burst_mode);
+            self.message = Some((
+                format!("ROCKETS: {}", self.rocket_burst_mode.label()),
+                120,
+            ));
+        }
+
         // Fire mirrors the keyboard split between the held level
         // (continuous state) and the per-press count (edge events) across
         // every bound input type.
-        let fire_edges = input::action_press_count(input, &self.keybinds, FIRE);
+        let raw_fire_edges = input::action_press_count(input, &self.keybinds, FIRE);
         let fire = input::action_down(input, &self.keybinds, FIRE);
+        // The burst preset reshapes rocket fire events before recording,
+        // multiplayer packing, and single-player stepping all consume them.
+        // Selection resolution mirrors the weapon-cycle base: an explicit
+        // edge this quantum wins, then the last packed multiplayer choice,
+        // then the authoritative view or live sim state. The bay gate reads
+        // the same rail position the HUD colors its count readout with.
+        let burst_weapon = weapon_select
+            .or(self.mp_weapon_slot)
+            .or_else(|| self.mp_mission_view.as_ref().map(|view| view.selected_weapon))
+            .unwrap_or(self.sim.selected_weapon);
+        let stores_rail = self
+            .mp_mission_view
+            .as_ref()
+            .map(|view| view.stores_rail)
+            .unwrap_or(self.sim.stores_rail);
+        let bay_open = !self.sim.player_vehicle.internal_bay
+            || stores_rail >= rocket_burst::BAY_RAIL_OPEN;
+        let burst_mode = self.rocket_burst_mode;
+        let fire_edges = self.rocket_burst.fire_events(
+            burst_mode,
+            raw_fire_edges,
+            fire,
+            burst_weapon == cg_core::WeaponSlot::Rockets,
+            bay_open,
+        );
 
         // Oracle actuator keys are edge-triggered one-tick control-byte
         // pulses. Sound 8 is GEAR.KDA and sound 9 DOOR.KDA in the serialized
@@ -4176,6 +4226,7 @@ impl FrameSource for MissionSession {
                         && missile.alive
                         && missile.flags & 1 != 0
                         && missile.behavior == cg_core::object::Behavior::Hellfire
+                        && !missile_state.beam_rider
                     {
                         Some((
                             missile_state.guidance_range.wrapping_sub(1),
@@ -4264,10 +4315,16 @@ impl FrameSource for MissionSession {
                     dynamics.desired_gun_elevation,
                     dynamics.desired_gun_azimuth,
                 ),
-                cg_core::WeaponSlot::Hellfires => hud::hellfires_in_envelope(
-                    dynamics.desired_gun_elevation,
-                    dynamics.desired_gun_azimuth,
-                ),
+                cg_core::WeaponSlot::Hellfires => {
+                    if dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_CAPABLE != 0 {
+                        dynamics.beam_flags & cg_core::helicopter_dynamics::BEAM_FLAG_SNAP != 0
+                    } else {
+                        hud::hellfires_in_envelope(
+                            dynamics.desired_gun_elevation,
+                            dynamics.desired_gun_azimuth,
+                        )
+                    }
+                }
                 _ => false,
             };
             // Oracle 004b16cc §4.3/§4.4 emphasis gates key on the HUD
@@ -4650,6 +4707,9 @@ impl FrameSource for MissionSession {
                         hellfire_count_no_dim: hud_player_lane
                             .map(|lane| lane.efams)
                             .unwrap_or(mission_view.efams),
+                        beam_riding_atgm: dynamics.beam_flags
+                            & cg_core::helicopter_dynamics::BEAM_FLAG_CAPABLE
+                            != 0,
                         target_priority: hud_player_lane
                             .map(|lane| lane.tm_priority_mode)
                             .unwrap_or(mission_view.tm_priority_mode),
@@ -4694,6 +4754,19 @@ impl FrameSource for MissionSession {
                         },
                         melee_score,
                     );
+                    // Non-oracle host overlay: the rocket burst input preset
+                    // joins the status cluster whenever it diverges from the
+                    // stock 1x passthrough. The mode is local input mapping,
+                    // so the readout reflects this client's own preset in
+                    // every session type, multiplayer included.
+                    if self.rocket_burst_mode != crate::config_store::RocketBurstMode::Single {
+                        hud::draw_rocket_burst_status(
+                            &mut self.frame,
+                            font,
+                            self.hud_colors,
+                            &format!("ROCKETS: {}", self.rocket_burst_mode.label()),
+                        );
+                    }
                 }
             }
         }

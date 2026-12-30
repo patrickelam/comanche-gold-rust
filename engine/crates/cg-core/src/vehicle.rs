@@ -254,6 +254,11 @@ pub struct VehicleProfile {
     /// Incapable airframes never receive the EFAMS bypass or its
     /// detection-signature term regardless of the mission loadout.
     pub efams_capable: bool,
+    /// Whether the Hellfires weapon slot represents a manually beam-riding
+    /// ATGM rather than the stock lock-guided Hellfire. The round still uses
+    /// the Hellfire visual/damage class; guidance is continuous beam pursuit
+    /// with weak direct-lock magnetism rather than target ownership.
+    pub beam_riding_atgm: bool,
     /// Whether the cannon is trainable at all. Fixed guns clamp both
     /// fire-control servo commands to zero, so rounds leave on boresight.
     pub trainable_cannon: bool,
@@ -495,6 +500,7 @@ impl VehicleProfile {
         retractable_gear: true,
         internal_bay: true,
         efams_capable: true,
+        beam_riding_atgm: false,
         trainable_cannon: true,
         gun_azimuth_min: -degrees(60),
         gun_azimuth_max: degrees(60),

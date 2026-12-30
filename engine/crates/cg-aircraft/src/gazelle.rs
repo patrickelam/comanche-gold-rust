@@ -18,8 +18,7 @@ use crate::cockpit::{
     circle, gauge, line, outline, poly, rect, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
 use cg_core::vehicle::{CannonMountAim, CannonMountProfile};
 use cg_core::VehicleProfile;
 
@@ -27,7 +26,7 @@ pub const ID: &str = "gazelle";
 pub const DISPLAY_NAME: &str = "SA-342 Gazelle";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(2400, 24, 0);
+    let store_caps = caps(2400, 24, 4);
     VehicleProfile {
         model_asset: "GAZELLE.AI",
         retractable_gear: false,
@@ -117,10 +116,17 @@ pub fn profile() -> VehicleProfile {
             aim: CannonMountAim::Independent,
         }),
         default_cannon_rounds: Some(2400),
-        // No Hellfires for non-American airframes - rockets and Stingers only.
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        // HOT-class wire/SACLOS anti-tank missiles map onto the manual
+        // beam-riding behavior: continuous aim, no target-object memory.
+        beam_riding_atgm: true,
         store_caps,
-        default_ordnance_loadout: max_hellfires_then_rockets(4, store_caps),
+        // ATGMs are available up to the full four-station fit, but the
+        // light-attack default stays the rocket pod loadout.
+        default_ordnance_loadout: Some(cg_core::OrdnanceLoadout {
+            rockets: 16,
+            stingers: 0,
+            hellfires: 0,
+        }),
         ..VehicleProfile::COMANCHE
     }
 }

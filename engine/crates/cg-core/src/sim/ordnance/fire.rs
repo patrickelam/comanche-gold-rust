@@ -544,15 +544,18 @@ impl Sim {
                         },
                         None));
                     } else {
+                        let beam_rider = class == WeaponSlot::Hellfires
+                            && self.player_vehicle.beam_riding_atgm;
                         let (guided_object, mut missile_state) = Self::guided_spawn(
                             player,
                             spawn_position,
                             class,
                             self.current_target.map(|target| target.index as i64).unwrap_or(-1),
                             player_id.map(|id| id.index as i64).unwrap_or(-1),
+                            beam_rider,
                             collision_snapshot,
                         );
-                        if self.enhanced_hellfires && class == WeaponSlot::Hellfires {
+                        if self.enhanced_hellfires && class == WeaponSlot::Hellfires && !beam_rider {
                             // Enhanced Hellfires replace the launcher-maintained
                             // HELL guidance law with the same own-link fire-and-forget
                             // law used by the retail GPS/Sidewinder lane, while keeping
@@ -753,10 +756,25 @@ impl Sim {
             {
                 if let Some(player) = player_id.and_then(|id| self.objects.get(id)) {
                     let dynamics = &player.dynamics;
-                    let missile_pitch = dynamics
-                        .fire_gate_pitch
-                        .wrapping_add(spawning::GUIDED_SPAWN_PITCH_BIAS);
-                    let missile_yaw = dynamics.fire_gate_yaw;
+                    let beam_rider = missile_state
+                        .as_ref()
+                        .is_some_and(|state| state.beam_rider);
+                    let missile_pitch = if beam_rider {
+                        dynamics
+                            .fire_gate_pitch
+                            .wrapping_add(dynamics.beam_pitch_offset as u32)
+                    } else {
+                        dynamics
+                            .fire_gate_pitch
+                            .wrapping_add(spawning::GUIDED_SPAWN_PITCH_BIAS)
+                    };
+                    let missile_yaw = if beam_rider {
+                        dynamics
+                            .fire_gate_yaw
+                            .wrapping_add(dynamics.beam_yaw_offset as u32)
+                    } else {
+                        dynamics.fire_gate_yaw
+                    };
                     // The spawn-time impulse was rotated through the
                     // missile's constructor attitude - the biased pitch
                     // stored in projectile.pitch and the spawn yaw - by

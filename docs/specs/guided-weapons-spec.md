@@ -537,7 +537,63 @@ altitude cap           0x7ffffff (positions), nose-down floor −0x31c71c40 (≈
 
 ---
 
-## 7. Open items, honestly stated
+## 7. Clean-room beam-riding ATGM extension
+
+The beam-riding ATGM is an original gameplay extension, not oracle behavior.
+It reuses the HELL object class and impact/damage plumbing but replaces the
+target-tracking guidance source. Havoc, Hind, and Werewolf use this behavior
+for their missile class; stock Hellfire aircraft keep the oracle guidance
+above, and the enhanced-Hellfire option never applies to beam riders.
+
+### 7.1 Control and target-assist model
+
+The missile never owns or re-reads a target object. It rides a virtual beam
+defined by the launcher's live attitude plus two positional designator-servo
+lanes. With no assistance those lanes are zero, so the beam is the raw
+airframe boresight and maneuvers with the launcher.
+
+A live direct target lock supplies magnetism in two tiers, both measured as
+the target's angular error from the raw boresight against octagonal
+apertures. Inside the outer ±5.0° magnetism cone the desired designator
+offset is one quarter of the residual yaw/pitch error: the beam visibly leans
+toward the target as a pre-lock cue, but the player still owns almost all of
+the correction. Inside the inner ±3.0° snap cone the offset is the full
+residual error, so the designator sits exactly on the target for as long as
+the player keeps the boresight inside the aperture. There is no predictive
+lead, no target memory, and no assistance in target-memory mode. If the
+target leaves the outer aperture or the lock is lost, the desired offset
+returns to zero and the servos slew the beam back toward boresight.
+
+### 7.2 Missile guidance and flight profile
+
+Beam riders do not require a target lock at fire time. The launch attitude is
+the current beam attitude rather than the stock +4.0° Hellfire pitch bias,
+and the initial loft/range lanes are zeroed so no lofted cruise or terminal
+dive phase exists.
+
+Age ticks before 8 are an unguided boost/capture phase. From age 8 the
+missile recomputes its beam solution every even tick. The solution projects
+the missile displacement onto the beam, adds a fixed 400 ft look-ahead along
+that beam, and pursues the resulting point. Because the aim point lies on the
+beam rather than merely copying launcher attitude, both directional error and
+lateral displacement are corrected.
+
+Steering is deliberately limited: a 1.5° proportional band with a 0.5°
+per-solution saturation. The round uses a continuous 38,400 thrust lane,
+125% of the stock HELL motor, while retaining the HELL drag and half-gravity
+integration. Mid-flight collision scans run every tick rather than only on
+even ticks so the faster round cannot tunnel through small vehicles.
+
+Terrain line of sight is tested from the launcher designator endpoint to the
+missile body. While that line is interrupted, the guidance solution is not
+updated; the missile continues under power along its last attitude rather
+than steering through terrain. Losing the launcher object has the same
+coasting effect. The shared HELL TTL, impact, blast, and object-hit behavior
+otherwise remain unchanged.
+
+---
+
+## 8. Open items, honestly stated
 
 1. `DAT_004aa7bc` - per-object byte array gating HELL guidance when the
    missile occupies a low object slot (<10). Writer and meaning unknown.

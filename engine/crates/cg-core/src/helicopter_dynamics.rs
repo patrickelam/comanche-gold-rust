@@ -104,6 +104,18 @@ pub struct CannonServoState {
     pub desired_azimuth: i32,
 }
 
+/// Beam-rider capability bit in `HelicopterDynamics::beam_flags`.
+pub const BEAM_FLAG_CAPABLE: u8 = 1;
+/// Live direct-lock bit in `HelicopterDynamics::beam_flags`.
+pub const BEAM_FLAG_LOCK: u8 = 2;
+/// Weak target-magnetism bit in `HelicopterDynamics::beam_flags`: the live
+/// lock is inside one of the magnetism apertures and the beam is being
+/// pulled toward the target at all.
+pub const BEAM_FLAG_ASSIST: u8 = 4;
+/// Full-snap bit in `HelicopterDynamics::beam_flags`: the live lock is
+/// inside the inner snap aperture and the beam sits exactly on the target.
+pub const BEAM_FLAG_SNAP: u8 = 8;
+
 /// Per-object helicopter dynamics state - the oracle's parallel arrays
 /// as owned state.
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +229,18 @@ pub struct HelicopterDynamics {
     pub rocket_yaw_offset: i32,
     /// Commanded horizontal launch offset chased by `rocket_yaw_offset`.
     pub desired_rocket_yaw_offset: i32,
+    /// Beam-riding ATGM vertical designator servo, relative to the airframe.
+    /// Stock aircraft keep this invented lane zero.
+    pub beam_pitch_offset: i32,
+    /// Commanded vertical designator offset chased by `beam_pitch_offset`.
+    pub desired_beam_pitch_offset: i32,
+    /// Beam-riding ATGM horizontal designator servo, relative to the airframe.
+    pub beam_yaw_offset: i32,
+    /// Commanded horizontal designator offset chased by `beam_yaw_offset`.
+    pub desired_beam_yaw_offset: i32,
+    /// Beam-rider designator state bits (`BEAM_FLAG_*`): capability, live
+    /// direct lock, and active weak target magnetism.
+    pub beam_flags: u8,
     /// Ordering snapshot, not an oracle array: attitude after the §9.6
     /// attitude/forcing block. Oracle weapon dispatch runs at that point,
     /// before later force, collision, and positional integration can mutate
@@ -340,6 +364,11 @@ impl Default for HelicopterDynamics {
             desired_rocket_pitch_offset: 0,
             rocket_yaw_offset: 0,
             desired_rocket_yaw_offset: 0,
+            beam_pitch_offset: 0,
+            desired_beam_pitch_offset: 0,
+            beam_yaw_offset: 0,
+            desired_beam_yaw_offset: 0,
+            beam_flags: 0,
             fire_gate_pitch: 0,
             fire_gate_yaw: 0,
             fire_gate_roll: 0,

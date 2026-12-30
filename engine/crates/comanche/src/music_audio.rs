@@ -171,22 +171,32 @@ pub struct MusicAudioConfig {
 
 impl MusicAudioConfig {
     pub fn from_config(config: Option<&Config>, config_base_dir: &std::path::Path) -> Self {
-        // `soundbank` is the generic spelling; the original `soundfont` key
-        // remains accepted for existing configurations. Either may name an
-        // SF2 or DLS file. Relative values belong to the config file's
-        // directory.
+        // `soundfont` is the canonical spelling in `[sound-music]`. The
+        // pre-reorganization `[audio]` section and its `soundbank` spelling
+        // remain read-only migration sources. Either may name an SF2 or DLS
+        // file. Relative paths belong to the config file's directory.
         let soundbank = config
             .and_then(|c| {
-                c.get("audio", "soundbank")
+                c.get("sound-music", "soundfont")
                     .or_else(|| c.get("audio", "soundfont"))
+                    .or_else(|| c.get("audio", "soundbank"))
+            })
+            // Empty, `auto`, and `none` all mean automatic discovery, so a
+            // fully materialized config can show the key explicitly without
+            // pinning a bank path.
+            .filter(|value| {
+                let trimmed = value.trim();
+                !trimmed.is_empty()
+                    && !matches!(trimmed.to_ascii_lowercase().as_str(), "auto" | "none")
             })
             .map(|value| crate::config_store::resolve_config_relative_path(config_base_dir, value));
-        let volume = config
-            .and_then(|c| c.get("audio", "music_volume"))
-            .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(DEFAULT_MUSIC_VOLUME)
-            .clamp(0.0, 1.0);
-        MusicAudioConfig { soundbank, volume }
+        // Music volume is a save-file preference edited on the Options
+        // Sound & Music page, not a config key; this initial gain is the
+        // fallback for sessions that never received a preference block.
+        MusicAudioConfig {
+            soundbank,
+            volume: DEFAULT_MUSIC_VOLUME,
+        }
     }
 }
 
@@ -565,7 +575,7 @@ impl MidiMusicDriver {
                     .collect::<Vec<_>>()
                     .join(", ");
                 if errors.is_empty() {
-                    format!("no music sound bank found (checked {checked}; set [audio] soundbank)")
+                    format!("no music sound bank found (checked {checked}; set [sound-music] soundfont)")
                 } else {
                     format!(
                         "no usable music sound bank (checked {checked}): {}",
@@ -800,24 +810,46 @@ mod tests {
     }
 
     #[test]
-    fn audio_config_defaults_and_clamping() {
+    fn audio_config_defaults_and_migration() {
         let base = std::path::Path::new("config-dir");
         let default = MusicAudioConfig::from_config(None, base);
         assert_eq!(default.soundbank, None);
         assert_eq!(default.volume, DEFAULT_MUSIC_VOLUME);
 
-        let cfg = Config::parse("[audio]\nsoundfont = custom.sf2\nmusic_volume = 1.8\n");
+        // Canonical `[sound-music] soundfont` wins.
+        let cfg = Config::parse("[sound-music]\nsoundfont = custom.sf2\n");
         let custom = MusicAudioConfig::from_config(Some(&cfg), base);
         assert_eq!(custom.soundbank, Some(base.join("custom.sf2")));
-        assert_eq!(custom.volume, 1.0);
+        assert_eq!(custom.volume, DEFAULT_MUSIC_VOLUME);
 
-        let generic = Config::parse("[audio]\nsoundbank = custom.dls\nsoundfont = ignored.sf2\n");
-        let generic_custom = MusicAudioConfig::from_config(Some(&generic), base);
-        assert_eq!(generic_custom.soundbank, Some(base.join("custom.dls")));
+        // `auto` and empty values mean discovery, so the key can be
+        // materialized without pinning a path.
+        let auto = Config::parse("[sound-music]\nsoundfont = auto\n");
+        assert_eq!(MusicAudioConfig::from_config(Some(&auto), base).soundbank, None);
+        let empty = Config::parse("[sound-music]\nsoundfont = \n");
+        assert_eq!(MusicAudioConfig::from_config(Some(&empty), base).soundbank, None);
+
+        // Legacy `[audio]` spellings migrate: `soundfont` before `soundbank`.
+        let legacy = Config::parse("[audio]\nsoundfont = legacy.sf2\n");
+        assert_eq!(
+            MusicAudioConfig::from_config(Some(&legacy), base).soundbank,
+            Some(base.join("legacy.sf2"))
+        );
+        let bank_only = Config::parse("[audio]\nsoundbank = custom.dls\n");
+        assert_eq!(
+            MusicAudioConfig::from_config(Some(&bank_only), base).soundbank,
+            Some(base.join("custom.dls"))
+        );
+        // When both legacy spellings exist the canonical-name spelling wins.
+        let both = Config::parse("[audio]\nsoundbank = custom.dls\nsoundfont = preferred.sf2\n");
+        assert_eq!(
+            MusicAudioConfig::from_config(Some(&both), base).soundbank,
+            Some(base.join("preferred.sf2"))
+        );
 
         let absolute = std::env::temp_dir().join("comanche-test-absolute.sf2");
         let absolute_config = Config::parse(&format!(
-            "[audio]\nsoundfont = {}\n",
+            "[sound-music]\nsoundfont = {}\n",
             absolute.to_string_lossy()
         ));
         let absolute_custom = MusicAudioConfig::from_config(Some(&absolute_config), base);

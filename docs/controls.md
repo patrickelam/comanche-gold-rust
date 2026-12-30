@@ -51,7 +51,7 @@ If two actions share a key, both can match. Plain bindings are modifier-tolerant
 Retail axis directions are preserved internally. Inversion only changes player input preference; it does not change the simulation's control-byte signs.
 
 ```ini
-[axes]
+[controls]
 invert_pitch = false
 invert_roll = false
 invert_yaw = false
@@ -90,7 +90,7 @@ Collective presets are persistent lever positions. Digit keys do not nudge the l
 | `collective_normal_detent` | `NumpadMultiply` | 50% normal detent |
 | `collective_momentary_up` | `Equal,NumpadAdd` | maximum while held |
 | `collective_momentary_down` | `Minus,NumpadSubtract` | minimum while held |
-| `collective_up` / `collective_down` | unbound | slew the lever at `[gamepad] collective_rate` per tick while held — for gamepad buttons or user chords; retail has no rate keys |
+| `collective_up` / `collective_down` | unbound | slew the lever at `[controls] collective_rate` per tick while held — for gamepad buttons or user chords; retail has no rate keys |
 
 The momentary-down input wins if both momentary endpoints are held.
 
@@ -123,8 +123,17 @@ For numeric altitude entry, type up to four digits, use Backspace to edit or Esc
 | `select_wingman` | `N` | wingman/team weapon handoff |
 | `weapon_cycle_previous` | `BracketLeft` | previous available weapon |
 | `weapon_cycle_next` | `BracketRight` | next available weapon |
+| `rocket_burst_cycle` | unbound | step the rocket burst mode (non-oracle convenience) |
 
 Direct selection works only for weapons in the mission inventory. Sidewinders are reached through the weapon-cycle actions.
+
+### Rocket burst mode
+
+`[enhancements] rocket_burst_mode` — or the Enhancements options page — selects how the trigger maps to rocket fire: `1x` (stock: one rocket per press event, keyboard typematic included), `2x`/`4x`/`8x` (a burst of that many rockets per trigger pull, ripple-fired one per tick alternating rails), or `auto` (continuous fire at the maximum one-per-tick rate while the trigger is held). The `rocket_burst_cycle` action steps the mode in flight and shows the new preset on the message line. It ships unbound; avoid chord overlap with the plain weapon keys — plain bindings are modifier-tolerant, so `Ctrl+X` would also re-select rockets on every step.
+
+Burst modes fire once per physical pull: keyboard typematic repetition does not re-trigger them. With the Comanche's internal bay closed, the first round opens the doors exactly like stock fire and the rest of the burst follows as soon as the rails finish presenting. The mapping is input shaping only — recordings, multiplayer, and replays see ordinary fire events, so it works identically in every session type and needs no lobby permission.
+
+Whenever the preset diverges from `1x`, the HUD shows a `ROCKETS: 2X`-style readout in the lower-right status cluster with the BAY and GEAR advisories; the stock preset hides it, keeping the retail HUD clean.
 
 Ctrl is not part of the retail fire path used by Space and numpad 5, so it is not in the default binding. It can still be bound manually as `ControlLeft` or `ControlRight`.
 
@@ -227,9 +236,22 @@ While the wingman-order modal is open, digits 1 through 8 select orders instead 
 
 ## Gamepad
 
-Gamepad buttons are ordinary tokens on the action lines — see [Configuration file](#configuration-file). The `[gamepad]` section carries what is genuinely device-specific: axis assignments, tuning, and device selection. Keyboard input wins a flight axis whenever it is nonzero. For joysticks and HOTAS controllers see [joystick-setup.md](joystick-setup.md).
+Gamepad buttons are ordinary tokens on the action lines — see [Configuration file](#configuration-file). The `[controls]` section carries what is genuinely device-specific: axis inversion, response tuning, axis assignments, and device selection. Keyboard input wins a flight axis whenever it is nonzero. For joysticks and HOTAS controllers see [joystick-setup.md](joystick-setup.md).
 
-**Nothing is bound by default.** No gamepad token exists anywhere unless you write it, so no button or axis ever acts through a compiled-in default. The `[gamepad]` header in `engine/comanche.cfg.example` shows a suggested standard-gamepad layout as comments; copy what you want onto the action lines.
+**Nothing is bound by default.** No gamepad token exists anywhere unless you write it, so no button or axis ever acts through a compiled-in default. A standard-gamepad layout looks like this — copy what you want onto the action lines:
+
+```ini
+fire = Space,Numpad5,gamepad:right_trigger,gamepad:south
+target_cycle = Enter,CapsLock,gamepad:west
+menu_up = Up,gamepad:dpad_up
+menu_accept = Enter,gamepad:south
+menu_back = Escape,gamepad:east
+mission_exit = Escape,gamepad:start
+view_cycle_next = gamepad:right_bumper
+view_cycle_previous = gamepad:left_bumper
+menu_tab_left = gamepad:left_bumper
+menu_tab_right = gamepad:right_bumper
+```
 
 Axis assignments use the same namespaces, and comma-separated tokens are alternatives — whichever device answers first wins:
 
@@ -239,7 +261,7 @@ Axis assignments use the same namespaces, and comma-separated tokens are alterna
 An Xbox-style controller binds entirely through `gamepad:` elements. A joystick or HOTAS binds its physical elements directly through `sdl:` tokens — no SDL mapping line is needed:
 
 ```ini
-[gamepad]
+[controls]
 device = Extreme 3D
 cyclic_pitch_axis = gamepad:left_y,sdl:a1
 cyclic_roll_axis = gamepad:left_x,sdl:a0
@@ -254,7 +276,7 @@ With alternatives, the first source deflected past the deadzone wins each tick, 
 
 A configured `collective_axis` is authoritative: its position sets the persistent collective lever every tick, overriding the keyboard detents. Only the momentary endpoint inputs (the `=`/`-` keys, or whatever is bound to `collective_momentary_up`/`collective_momentary_down`) override it. Leave it unbound to fly collective from the keyboard — or bind `collective_up`/`collective_down` for rate-style lever control from digital inputs.
 
-When more than one device is connected, `[gamepad] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; absent selects the first connected device. Restart after changing it.
+When more than one device is connected, `[controls] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; `auto` selects the first connected device. Restart after changing it.
 
 ### Discovering joystick and HOTAS elements
 
@@ -273,23 +295,13 @@ device 0 button b3 pressed
 
 Move one control at a time; the event lines identify which `aN` or `bN` to bind. On Windows, `joy.cpl` (Win+R) is a system-level fallback that shows live axis positions and button states.
 
-### Legacy SDL mappings
-
-`sdl_mappings` remains as a fallback for exotic devices: SDL GameControllerDB-style lines that translate physical elements into standard gamepad elements, so the device can then be bound through `gamepad:` names. Direct `sdl:aN`/`sdl:bN` bindings are simpler and usually make this unnecessary. The probe prints the `sdl mapping start` prefix and `sdl platform token` suffix a line needs; multiple platform variants join with `||` in one value. A mapping line has this shape and is read once at startup:
-
-```text
-<uuid>,<name>,<logical-output>:<physical-element>,...,platform:<platform>,
-```
-
-Logical outputs include `a`, `b`, `x`, `y`, `leftshoulder`, `rightshoulder`, `back`, `start`, `dpup`, `dpdown`, `dpleft`, `dpright`, `leftx`, `lefty`, `rightx`, `righty`, `lefttrigger`, `righttrigger`. Append `~` to invert an axis; `+aN`/`-aN` selects the upper/lower half of a full-range axis. Two outputs claiming the same physical element conflict — the later pair wins — so map each `aN`/`bN` at most once. Stick outputs are −1..1 while `lefttrigger`/`righttrigger` outputs are 0..1, which is what a non-centering throttle wants.
-
 `engine/comanche.cfg.example` lists every axis inversion, sensitivity, endpoint, menu-navigation, and mission-flow binding. See [`joystick-setup.md`](joystick-setup.md) for a worked joystick example.
 
 ## Flight model and assists
 
-`[flight] flight_model = easy|advanced` selects the retail Easy or Advanced input-processing mode. `--flight-model` overrides the file. Both modes use the same physics integrator; they differ in damping, stabilization policy, and overtorque handling.
+`[flight-assists] flight_model = easy|advanced` selects the retail Easy or Advanced input-processing mode. `--flight-model` overrides the file. Both modes use the same physics integrator; they differ in damping, stabilization policy, and overtorque handling.
 
-The `[assist]` section contains five input-layer assists:
+The `[flight-assists]` section contains five input-layer assists:
 
 - `fantail_mix_cyclic`
 - `limit_cyclic_range`
@@ -303,10 +315,10 @@ These reshape input before physics. They are not separate physics models.
 
 The main menu's Options screen edits `comanche.cfg` directly, organized into categorized pages: Sound & Music, Video (resolution, gamma, render distances, GPU renderer), Flight Assists (flight model, hover hold, v-stab, overtorque, fantail mixing, cyclic limit), Controls (axis inversion), Enhancements, and Gameplay Tuning — all rendered in the retail menu fonts. The Edit Key Bindings hub row opens the binding table: one row per game function.
 
-The Controls page is the unified control-tuning surface: the shared axis inversion rows cover every input device, followed by the `[gamepad]` analog tuning rows — reverse collective, deadzone, global and per-axis sensitivity, collective endpoint margin, and collective rate. There is no enable toggle: a written binding is the enablement, and an unbound device does nothing. Percent rows step on fixed grids — quarter percents for deadzone and endpoint margin, five percents for sensitivities, one unit per adjust for collective rate — clamped at the same ranges the config loader applies. The `[gamepad] invert_pitch`/`invert_roll`/`invert_yaw` keys remain as config-only device overrides for exotic hardware; absent, the pad follows the shared inversion flags, and menu writes never pin them.
+The Controls page is the unified control-tuning surface: the shared axis inversion rows cover every input device, followed by the `[controls]` analog tuning rows — reverse collective, deadzone, global and per-axis sensitivity, collective endpoint margin, and collective rate. There is no enable toggle: a written binding is the enablement, and an unbound device does nothing. Percent rows step on fixed grids — quarter percents for deadzone and endpoint margin, five percents for sensitivities, one unit per adjust for collective rate — clamped at the same ranges the config loader applies. The `[controls] pad_invert_pitch`/`pad_invert_roll`/`pad_invert_yaw` keys remain as config-only device overrides for exotic hardware; absent, the pad follows the shared inversion flags, and menu writes never pin them.
 
 In the binding table, Enter arms capture: the next input of any type — keyboard key or chord, mouse button, gamepad button, joystick button, or a firm stick/throttle deflection — is appended to the row in unified token form. Axis capture digitizes at half travel, so the small sideways wobble a stick picks up never registers; among deflected axes the greatest wins, which keeps diagonal pushes on the intended axis. Backspace/Delete clears the row entirely, and R restores the retail default. Changes are written immediately.
 
-The five analog axis assignments — `cyclic_pitch_axis`, `cyclic_roll_axis`, `pedals_axis`, `collective_axis`, `menu_axis` — are the last rows of the same table, labeled by their `[gamepad]` config keys. Capturing one of these rows records the bare axis token (`gamepad:right_y`, `sdl:a3`) instead of a digitized direction, since the row binds positional travel rather than an on/off input; keyboard keys, mouse buttons, and gamepad buttons are rejected with a notice because an analog row cannot use them. Delete unbinds the axis, and R restores the compiled default — unbound, since the oracle has no gamepad.
+The five analog axis assignments — `cyclic_pitch_axis`, `cyclic_roll_axis`, `pedals_axis`, `collective_axis`, `menu_axis` — are the last rows of the same table, labeled by their `[controls]` config keys. Capturing one of these rows records the bare axis token (`gamepad:right_y`, `sdl:a3`) instead of a digitized direction, since the row binds positional travel rather than an on/off input; keyboard keys, mouse buttons, and gamepad buttons are rejected with a notice because an analog row cannot use them. Delete unbinds the axis, and R restores the compiled default — unbound, since the oracle has no gamepad.
 
 The in-mission video row writes `[video] resolution`; the new size takes effect on mission restart or the next launch.

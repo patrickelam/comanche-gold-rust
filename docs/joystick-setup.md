@@ -8,7 +8,7 @@ Platform note: the experimental Windows 7 build does not support HID joysticks o
 
 1. Plug in the joystick.
 2. Run `comanche gamepad-probe` and move one control at a time to learn its `aN`/`bN` indexes.
-3. Write `[gamepad]` bindings in `comanche.cfg` using `sdl:aN` / `sdl:bN` tokens straight from the probe.
+3. Write bindings in `comanche.cfg` using `sdl:aN` / `sdl:bN` tokens straight from the probe — axes in `[controls]`, buttons on the ordinary action lines.
 4. Restart the game.
 
 No SDL mapping string is needed — `sdl:` tokens bind physical elements directly.
@@ -46,10 +46,10 @@ Your unit may differ — the probe is the authority. Windows users can cross-che
 
 ## Step 2 — write the bindings
 
-Axes can also be assigned in the menu instead of by hand: the five axis rows (`cyclic_pitch_axis` through `menu_axis`) sit at the end of Options → Edit Key Bindings, and capturing one records whichever axis you deflect. Hand-editing remains the way to write comma-separated alternatives or exact `sdl:` indexes the probe reported. Axes live in `[gamepad]`; buttons go on the ordinary action lines next to the keyboard bindings, one line per game function:
+Axes can also be assigned in the menu instead of by hand: the five axis rows (`cyclic_pitch_axis` through `menu_axis`) sit at the end of Options → Edit Key Bindings, and capturing one records whichever axis you deflect. Hand-editing remains the way to write comma-separated alternatives or exact `sdl:` indexes the probe reported. Axes live in `[controls]`; buttons go on the ordinary action lines next to the keyboard bindings, one line per game function:
 
 ```ini
-[gamepad]
+[controls]
 device = Extreme 3D
 cyclic_pitch_axis = gamepad:left_y,sdl:a1
 cyclic_roll_axis = gamepad:left_x,sdl:a0
@@ -79,12 +79,12 @@ Every tuning key below is also editable in the menu on the Options → Controls 
 
 - Throttle direction backwards: `invert_collective = true` (the Reverse Collective row).
 - Throttle reaches the extremes early or not at all: `collective_endpoint_margin_percent = 5` saturates the outer lever travel (the Endpoint Margin row).
-- Axis direction wrong on the cyclic or pedals: flip the Reverse rows on the Options → Controls page (the shared `[axes]` section). The `[gamepad] invert_pitch` / `invert_roll` / `invert_yaw` keys remain as hand-edit overrides for hardware whose physical travel disagrees with every other input.
+- Axis direction wrong on the cyclic or pedals: flip the Reverse rows on the Options → Controls page (the shared `[controls] invert_*` keys). The `[controls] pad_invert_pitch` / `pad_invert_roll` / `pad_invert_yaw` keys remain as hand-edit overrides for hardware whose physical travel disagrees with every other input.
 - Axes too twitchy or too dull near centre: `deadzone_percent` and the sensitivity rows.
 
 ## How collective ownership works
 
-A configured `collective_axis` is authoritative: every tick its position sets the persistent collective lever, so keyboard detents (`0`–`9`) are overridden while the axis is bound. The momentary endpoint inputs still win: whatever is bound to `collective_momentary_up` / `collective_momentary_down` (the `=`/`-` keys by default). To fly collective without a proportional axis, delete the `collective_axis` key (or set it to `none`) and bind `collective_up` / `collective_down` for rate-style control — they slew the lever at `[gamepad] collective_rate` per tick while held.
+A configured `collective_axis` is authoritative: every tick its position sets the persistent collective lever, so keyboard detents (`0`–`9`) are overridden while the axis is bound. The momentary endpoint inputs still win: whatever is bound to `collective_momentary_up` / `collective_momentary_down` (the `=`/`-` keys by default). To fly collective without a proportional axis, delete the `collective_axis` key (or set it to `none`) and bind `collective_up` / `collective_down` for rate-style control — they slew the lever at `[controls] collective_rate` per tick while held.
 
 ## Troubleshooting
 

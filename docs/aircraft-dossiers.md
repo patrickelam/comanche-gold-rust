@@ -252,11 +252,12 @@ irrelevant against armor.
 
 The rocket truck. Slowest and heaviest of the roster, underpowered at
 gross weight, but the volume fit is unmatched — the 192-rocket cap is
-the historical six-pod loadout, embraced deliberately. No Hellfire class
-at all: the real Hip's anti-tank weapon was the AT-3 Sagger, manually
-steered by joystick all the way in — nothing like fire-and-forget.
-Cap zero makes the Hip a rockets-and-cannon brawler with a distinct
-playstyle rather than a worse Hind.
+the historical six-pod loadout, embraced deliberately. The real Hip's
+anti-tank weapon was the AT-3 Sagger, manually steered by joystick all
+the way in — nothing like fire-and-forget. That lineage maps onto the
+beam-riding ATGM behavior: the missile class is available up to a
+sixteen-round fit, while the default remains the rocket-pod
+loadout that defines the airframe.
 
 ## Comanche variants (buff / xtrm)
 
@@ -274,10 +275,10 @@ authored hit points. No deviation from the oracle airframe otherwise.
 | Tiger | light modern | 0.95 | 0.88 | ±90°, payload 4 | 8+44 | 18 |
 | Rooivalk | power-rich hot-and-high | 0.94 | 1.34 | 20mm, 700 rds | 16+76 | 20 |
 | Scobra | power monster, low ceiling | 1.07 | 0.81 | ±110°, 20mm | 8+76 | 15 |
-| Werewolf | coaxial agility | 1.05 | 1.20 | ±5°/−37°, payload 5 | 12+80 | 25 |
-| Gazelle | light nimble mosquito | 0.88 | 1.10 | twin independently trained 20mm | 6+24 | 12 |
+| Werewolf | coaxial agility | 1.05 | 1.20 | ±5°/−37°, payload 5 | 16+80 | 25 |
+| Gazelle | light nimble mosquito | 0.88 | 1.10 | twin independently trained 20mm | 4+24 | 12 |
 | Blackhawk | door gunner | 0.90 | 1.15 | side-selected ±20/±130° door guns, payload 1 | 16+76 | 20 |
-| Mi-8 | slow heavy rocket truck | 0.76 | 1.10 | fixed MG | 0+192 | 20 |
+| Mi-8 | slow heavy rocket truck | 0.76 | 1.10 | fixed MG | 16+192 | 20 |
 
 ## Known soft spots
 

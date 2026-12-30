@@ -48,9 +48,9 @@ use ground::{
 };
 pub use ordnance::{
     cannon_fire_cadence_window, chase_player_weapon_servos,
-    enhanced_rocket_solution_point_from_state,
-    OrdnanceCollisionShape, BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS,
-    PROJECTILE_RADIUS, ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
+    enhanced_rocket_solution_point_from_state, OrdnanceCollisionShape, BEAM_SNAP_CONE,
+    BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS, PROJECTILE_RADIUS,
+    ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
 };
 use ordnance::{chase_gun_servo, ObjectPhaseEvents, BULLET_IMPULSE, BULLET_PAYLOAD};
 #[cfg(test)]
@@ -3126,6 +3126,48 @@ impl Sim {
                         None
                     }
                 });
+            // Beam-riding missiles read only their launcher's live attitude
+            // and virtual designator lanes. The terrain probe runs from the
+            // launcher upper/designator endpoint to the missile body; when it
+            // is interrupted the round coasts rather than steering through
+            // terrain. No target object participates in this capture.
+            let beam_launcher = self
+                .missile_states
+                .get(&object_index)
+                .and_then(|state| {
+                    if !state.beam_rider || state.owner < 0 {
+                        return None;
+                    }
+                    let launcher_index = state.owner as u32;
+                    let launcher = self.objects.get_index(launcher_index)?;
+                    let missile_object = self.objects.get_index(object_index)?;
+                    if !launcher.alive || !launcher.has_live_flags_byte() {
+                        return None;
+                    }
+                    let launcher_upper = self
+                        .collision_profile_at(launcher_index, launcher)
+                        .upper_extent;
+                    let los_clear = self.line_of_sight_clear(
+                        launcher.x,
+                        launcher.alt + launcher_upper,
+                        launcher.z,
+                        missile_object.x,
+                        missile_object.alt,
+                        missile_object.z,
+                    );
+                    Some((
+                        ordnance::BeamLauncherState {
+                            x: launcher.x,
+                            z: launcher.z,
+                            alt: launcher.alt,
+                            pitch: launcher.pitch,
+                            yaw: launcher.yaw,
+                            beam_pitch_offset: launcher.dynamics.beam_pitch_offset,
+                            beam_yaw_offset: launcher.dynamics.beam_yaw_offset,
+                        },
+                        los_clear,
+                    ))
+                });
             // Enhanced-rocket launch locks resolve the (index, generation)
             // identity captured at fire time against the live arena at this
             // slot's turn - the same live-lane read the Stinger target link
@@ -3241,6 +3283,7 @@ impl Sim {
                         object_index,
                         collision_snapshot,
                         owner_target_links,
+                        beam_launcher,
                         &mut *missile_states,
                         &mut *launcher_missile_links,
                         &mut *retired_missile_states,

@@ -34,7 +34,8 @@ pub const PROTO_VERSION: u8 = 1;
 /// lane-priority fragments with the same clock-preservation requirement.
 /// Version 6 adds each player lane's independent active-waypoint cursor.
 /// Version 7 adds multi-cannon servo command/state lanes.
-pub const CODEC_VERSION: u8 = 7;
+/// Version 8 adds beam-rider designator servo/state lanes.
+pub const CODEC_VERSION: u8 = 8;
 /// `INPUT.flags` bit marking the dense exactly-once edge sequence
 /// space. Continuous records use flag zero and their own independent newest-
 /// wins sequence space. The split is required because one input quantum can
@@ -1023,6 +1024,11 @@ pub struct HelicopterDynamics {
     pub desired_rocket_pitch_offset: i32,
     pub rocket_yaw_offset: i32,
     pub desired_rocket_yaw_offset: i32,
+    pub beam_pitch_offset: i32,
+    pub desired_beam_pitch_offset: i32,
+    pub beam_yaw_offset: i32,
+    pub desired_beam_yaw_offset: i32,
+    pub beam_flags: u8,
     pub active_cannon_mount: u8,
     pub fire_gate_pitch: u32,
     pub fire_gate_yaw: u32,
@@ -1075,6 +1081,11 @@ impl From<cg_core::helicopter_dynamics::HelicopterDynamics> for HelicopterDynami
             desired_rocket_pitch_offset: value.desired_rocket_pitch_offset,
             rocket_yaw_offset: value.rocket_yaw_offset,
             desired_rocket_yaw_offset: value.desired_rocket_yaw_offset,
+            beam_pitch_offset: value.beam_pitch_offset,
+            desired_beam_pitch_offset: value.desired_beam_pitch_offset,
+            beam_yaw_offset: value.beam_yaw_offset,
+            desired_beam_yaw_offset: value.desired_beam_yaw_offset,
+            beam_flags: value.beam_flags,
             fire_gate_pitch: value.fire_gate_pitch,
             fire_gate_yaw: value.fire_gate_yaw,
             fire_gate_roll: value.fire_gate_roll,
@@ -1128,6 +1139,11 @@ impl From<HelicopterDynamics> for cg_core::helicopter_dynamics::HelicopterDynami
             desired_rocket_pitch_offset: value.desired_rocket_pitch_offset,
             rocket_yaw_offset: value.rocket_yaw_offset,
             desired_rocket_yaw_offset: value.desired_rocket_yaw_offset,
+            beam_pitch_offset: value.beam_pitch_offset,
+            desired_beam_pitch_offset: value.desired_beam_pitch_offset,
+            beam_yaw_offset: value.beam_yaw_offset,
+            desired_beam_yaw_offset: value.desired_beam_yaw_offset,
+            beam_flags: value.beam_flags,
             fire_gate_pitch: value.fire_gate_pitch,
             fire_gate_yaw: value.fire_gate_yaw,
             fire_gate_roll: value.fire_gate_roll,
@@ -1183,9 +1199,14 @@ fn write_dynamics(out: &mut Vec<u8>, value: &HelicopterDynamics) {
         value.desired_rocket_pitch_offset,
         value.rocket_yaw_offset,
         value.desired_rocket_yaw_offset,
+        value.beam_pitch_offset,
+        value.desired_beam_pitch_offset,
+        value.beam_yaw_offset,
+        value.desired_beam_yaw_offset,
     ] {
         push_i32(out, item);
     }
+    out.push(value.beam_flags);
     out.push(value.active_cannon_mount);
     push_u32(out, value.fire_gate_pitch);
     push_u32(out, value.fire_gate_yaw);
@@ -1236,6 +1257,11 @@ fn read_dynamics(reader: &mut Reader<'_>) -> WireResult<HelicopterDynamics> {
         desired_rocket_pitch_offset: reader.i32()?,
         rocket_yaw_offset: reader.i32()?,
         desired_rocket_yaw_offset: reader.i32()?,
+        beam_pitch_offset: reader.i32()?,
+        desired_beam_pitch_offset: reader.i32()?,
+        beam_yaw_offset: reader.i32()?,
+        desired_beam_yaw_offset: reader.i32()?,
+        beam_flags: reader.u8()?,
         active_cannon_mount: reader.u8()?,
         fire_gate_pitch: reader.u32()?,
         fire_gate_yaw: reader.u32()?,
@@ -1339,7 +1365,7 @@ pub struct LaneState {
     pub kill_stats: [u32; 7],
 }
 
-pub const LANE_ENTRY_LEN: usize = 490;
+pub const LANE_ENTRY_LEN: usize = 507;
 
 pub fn encode_lane_entry(lane: &LaneState, out: &mut Vec<u8>) {
     push_u64(out, lane.server_tick);

@@ -531,7 +531,7 @@ use super::*;
     fn enhanced_rockets_apply_symmetric_left_right_launch_offset() {
         // The horizontal channel mirrors the stock pitch solution: the same
         // relative-bearing azimuth that drives the cannon servo feeds a
-        // ±0.5°-clamped rocket yaw offset. Mirror-image targets must produce
+        // ±0.32°-clamped rocket yaw offset. Mirror-image targets must produce
         // equal-and-opposite settled offsets.
         let (left, left_player, _) = enhanced_rocket_fixture(-1);
         let (right, right_player, _) = enhanced_rocket_fixture(1);
@@ -559,7 +559,7 @@ use super::*;
         );
         assert!(
             left_offset.abs() <= crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_YAW_LIMIT,
-            "yaw offset {} exceeds the ±0.5° bound",
+            "yaw offset {} exceeds the ±0.32° bound",
             left_offset
         );
         // The desired lane tracks the same-sign azimuth solution the gun
@@ -575,13 +575,13 @@ use super::*;
     }
 
     #[test]
-    fn enhanced_rocket_yaw_offset_is_bounded_at_half_a_degree() {
+    fn enhanced_rocket_yaw_offset_is_bounded_at_the_launch_clamp() {
         // A target directly abeam produces a ~90° azimuth solution; the
-        // rocket yaw command must saturate at the ±0.5° launch-aim bound, not
+        // rocket yaw command must saturate at the ±0.32° launch-aim bound, not
         // follow the wider cannon azimuth clamp.
         let (mut sim, player, target_id) = enhanced_rocket_fixture(1);
         // Move the lockable target nearly abeam (~63° azimuth) so the
-        // solution exceeds the ±0.5° bound and must saturate.
+        // solution exceeds the ±0.32° bound and must saturate.
         sim.objects.get_mut(target_id).unwrap().x = 800 * 87_381;
         sim.objects.get_mut(target_id).unwrap().z = -400 * 87_381;
         {
@@ -596,7 +596,7 @@ use super::*;
         assert_eq!(
             player_dynamics.desired_rocket_yaw_offset.abs(),
             crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_YAW_LIMIT,
-            "~63° azimuth must saturate the ±0.5° desired bound"
+            "~63° azimuth must saturate the ±0.32° desired bound"
         );
         assert!(
             player_dynamics.rocket_yaw_offset.abs() > 0,
@@ -908,11 +908,10 @@ use super::*;
     fn enhanced_rocket_guidance_turn_rate_is_bounded() {
         // Per-tick attitude change never exceeds the guidance slew, in
         // either axis, even against a ~63° initial bearing error. The slew
-        // itself is pinned 20% below the prior 1.3x boost, leaving only a
-        // 4% boost over the original enhanced rate.
+        // itself is pinned at 0.336°/tick, 39% of the original enhanced rate.
         assert_eq!(
             crate::sim::ordnance::ROCKET_GUIDANCE_SLEW,
-            9_882_715 * 26 / 25,
+            cg_mission::oracle_angle_degree_fraction_signed(42, 125),
             "enhanced rocket guidance slew must carry the reduced turn rate"
         );
         let (mut sim, _player) = enhanced_guidance_sim();
@@ -947,9 +946,9 @@ use super::*;
     }
 
     #[test]
-    fn enhanced_rocket_pitch_offset_is_bounded_at_one_and_a_half_degrees() {
+    fn enhanced_rocket_pitch_offset_saturates_at_the_vertical_launch_clamp() {
         // A steep high target must saturate the vertical launch correction
-        // at its ±1.5° bound; the horizontal channel remains tighter at ±0.5°.
+        // at its ±0.96° bound; the horizontal channel remains tighter at ±0.32°.
         let units_per_foot = 87_381i64;
         let mut sim = Sim::new();
         spawn_player(&mut sim);
@@ -962,7 +961,7 @@ use super::*;
         assert_eq!(
             sim.objects.get(player).unwrap().dynamics.desired_rocket_pitch_offset,
             crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT,
-            "steep high target must saturate the ±1.5° pitch launch bound"
+            "steep high target must saturate the ±0.96° pitch launch bound"
         );
     }
 
@@ -988,11 +987,11 @@ use super::*;
             .desired_rocket_pitch_offset;
         assert!(
             desired > crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_YAW_LIMIT,
-            "moderate high target must command more than the ±0.5° horizontal bound: {desired}"
+            "moderate high target must command more than the ±0.32° horizontal bound: {desired}"
         );
         assert!(
             desired < crate::sim::ordnance::ENHANCED_ROCKET_LAUNCH_PITCH_LIMIT,
-            "moderate high target must remain inside the ±1.5° vertical bound: {desired}"
+            "moderate high target must remain inside the ±0.96° vertical bound: {desired}"
         );
     }
 
@@ -1145,7 +1144,12 @@ use super::*;
             target.vx = 2 * units_per_foot;
         }
         let rocket_index = fire_guided_rocket(&mut sim, Some(target_id));
-        for _ in 0..24 {
+        // The launch attitude starts near the pure current-position bearing,
+        // so the reduced-rate tracker needs most of a second to swing past
+        // the midpoint of the ~11° pure/lead separation: the crossover
+        // happens around tick 36 and the margin is wide by tick 48, still
+        // well before arrival at the 800-foot fixture range.
+        for _ in 0..48 {
             sim.step(&SimInputs::default());
         }
         let rocket = sim.objects.get_index(rocket_index).expect("rocket in flight");
@@ -1218,7 +1222,7 @@ use super::*;
     fn enhanced_rocket_solution_point_uses_target_depth_and_launch_envelope() {
         // Settled unsaturated fire control places the target-depth cue on
         // the locked T80's vertical centre. A far-off-axis target remains
-        // visibly displaced because the ±0.5° yaw launch clamp cannot close it.
+        // visibly displaced because the ±0.32° yaw launch clamp cannot close it.
         let units_per_foot = 87_381i64;
         let (mut sim, _player) = enhanced_guidance_sim();
         let target_id = guidance_target(&mut sim, 0, -800 * units_per_foot, 0);
@@ -3236,7 +3240,7 @@ fn hellfire_loft_tiers_match_byte_verified_thresholds() {
     };
     let tier = |distance_feet: i64| -> i64 {
         let snapshot = [(5u32, 0i64, distance_feet * 87_381, 0i64, Behavior::Vehicle, 0x40u32)];
-        let (_, state) = Sim::guided_spawn(&player, (player.x, player.z, player.alt), WeaponSlot::Hellfires, 5, 0, &snapshot);
+        let (_, state) = Sim::guided_spawn(&player, (player.x, player.z, player.alt), WeaponSlot::Hellfires, 5, 0, false, &snapshot);
         state.loft_bias
     };
     assert_eq!(tier(500), 0x1c71_c700, "long range keeps the ≈40° loft");
@@ -3253,7 +3257,7 @@ fn hellfire_spawn_pitches_up_exactly_four_degrees() {
         dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
     };
     let snapshot = [(5u32, 0i64, 500 * 87_381, 0i64, Behavior::Vehicle, 0x40u32)];
-    let (object, _) = Sim::guided_spawn(&player, (player.x, player.z, player.alt), WeaponSlot::Hellfires, 5, 0, &snapshot);
+    let (object, _) = Sim::guided_spawn(&player, (player.x, player.z, player.alt), WeaponSlot::Hellfires, 5, 0, false, &snapshot);
     // Oracle +4.0° nose-up in the positive-up object convention.
     assert_eq!(object.pitch, 0x02d8_2d80, "spawn pitch is exactly +4° up");
 }
@@ -3354,6 +3358,7 @@ fn wrap_straddling_hellfire_spawn_and_guidance_use_short_x_delta() {
         WeaponSlot::Hellfires,
         target_id.index as i64,
         launcher_id.index as i64,
+        false,
         &snapshot,
     );
     assert!(
@@ -3739,6 +3744,7 @@ fn hellfire_follows_nonplayer_launcher_retargeting() {
         WeaponSlot::Hellfires,
         target_a.index as i64,
         launcher.index as i64,
+        false,
         &snapshot,
     );
     let missile_id = sim.objects.spawn(missile);
@@ -4723,5 +4729,354 @@ fn fixed_cannon_arc_steers_bore_within_configured_degrees() {
     assert!(
         dynamics.gun_azimuth.abs() <= 1,
         "rest azimuth is boresight within the servo park unit"
+    );
+}
+
+#[test]
+fn beam_atgm_spawn_uses_designator_without_loft_or_target_link() {
+    let mut player = Object {
+        generation: 0,
+        alive: true,
+        behavior: Behavior::Helicopter,
+        unit: None,
+        x: 0,
+        z: 0,
+        alt: 100 * 87_381,
+        flags: 0x30,
+        damage: 0,
+        hull: 100,
+        age: 0,
+        vx: 0,
+        vz: 0,
+        vy: 0,
+        pitch: cg_mission::oracle_angle_degrees(7),
+        yaw: cg_mission::oracle_angle_degrees(11),
+        roll: 0,
+        rotor: 0,
+        blast_radius: 0,
+        dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
+    };
+    player.dynamics.beam_pitch_offset = -cg_mission::oracle_angle_degrees_signed(1);
+    player.dynamics.beam_yaw_offset = cg_mission::oracle_angle_degrees_signed(2);
+    let snapshot = [(5u32, 0i64, -500 * 87_381, 0i64, Behavior::Vehicle, 0x40u32)];
+
+    let (object, state) = Sim::guided_spawn(
+        &player,
+        (player.x, player.z, player.alt),
+        WeaponSlot::Hellfires,
+        5,
+        0,
+        true,
+        &snapshot,
+    );
+
+    assert_eq!(
+        object.pitch,
+        player.pitch.wrapping_add(player.dynamics.beam_pitch_offset as u32),
+        "beam launch attitude uses the virtual designator rather than the stock loft bias"
+    );
+    assert_eq!(
+        object.yaw,
+        player.yaw.wrapping_add(player.dynamics.beam_yaw_offset as u32)
+    );
+    assert_eq!(object.pitch, cg_mission::oracle_angle_degrees(6));
+    assert_eq!(object.yaw, cg_mission::oracle_angle_degrees(13));
+    assert!(state.beam_rider);
+    assert_eq!(state.own_target, -1, "beam riders never own a target object");
+    assert_eq!(state.guidance_range, 0);
+    assert_eq!(state.half_range, 0);
+    assert_eq!(state.loft_bias, 0);
+    assert_eq!(state.desired_pitch, object.pitch as i32);
+    assert_eq!(state.desired_yaw, object.yaw);
+}
+
+#[test]
+fn beam_atgm_player_launch_rejects_target_and_enhanced_hellfire_guidance() {
+    let (mut sim, target_index) = fire_harness(500, 0);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        beam_riding_atgm: true,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    // Even with the host fire-and-forget Hellfire enhancement enabled, a
+    // beam-riding airframe must keep the manual beam law in this slot.
+    sim.enhanced_hellfires = true;
+    sim.weapons.hellfires = 8;
+    let victim_id = sim
+        .objects
+        .get_index(target_index)
+        .map(|object| crate::object::ObjectId { index: target_index, generation: object.generation })
+        .unwrap();
+    sim.current_target = Some(victim_id);
+
+    sim.step(&SimInputs {
+        trigger: true,
+        trigger_events: 1,
+        weapon_select: Some(WeaponSlot::Hellfires),
+        ..SimInputs::default()
+    });
+
+    let player_index = sim.player.unwrap().index;
+    let (_, state) = sim
+        .launcher_linked_missile(player_index)
+        .expect("the beam ATGM launch links guidance state");
+    assert!(state.beam_rider);
+    assert!(!state.sidewinder, "beam riding replaces enhanced fire-and-forget guidance");
+    assert_eq!(state.own_target, -1, "the lock may assist the beam but is never captured");
+    assert_eq!(state.half_range, 0);
+    assert_eq!(state.loft_bias, 0);
+    assert_eq!(sim.weapons.hellfires, 7);
+}
+
+#[test]
+fn beam_atgm_fire_dispatch_uses_fire_gate_designator_attitude() {
+    let (mut sim, target_index) = fire_harness(1_000, 0);
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        beam_riding_atgm: true,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    sim.weapons.hellfires = 8;
+    let player_id = sim.player.unwrap();
+    let player_alt = sim.objects.get(player_id).unwrap().alt;
+    let vertical_center = CollisionProfile::fallback(Behavior::Vehicle).vertical_center();
+    {
+        // One degree left of the nose with the vertical center level with
+        // the launcher: enough yaw magnetism to move the designator without
+        // introducing a vertical correction.
+        let target = sim.objects.get_mut_index(target_index).unwrap();
+        let range = 1_000 * 87_381;
+        target.x = -((range as f64) * 1.0_f64.to_radians().tan()) as i64;
+        target.alt = player_alt - vertical_center;
+    }
+    let victim_id = sim
+        .objects
+        .get_index(target_index)
+        .map(|object| crate::object::ObjectId { index: target_index, generation: object.generation })
+        .unwrap();
+    sim.current_target = Some(victim_id);
+    sim.step(&SimInputs {
+        weapon_select: Some(WeaponSlot::Hellfires),
+        ..SimInputs::default()
+    });
+    for _ in 0..4 {
+        sim.step(&SimInputs::default());
+    }
+    assert!(
+        sim.objects.get(player_id).unwrap().dynamics.beam_yaw_offset != 0,
+        "the magnetism servo is off-boresight before launch"
+    );
+
+    sim.step(&SimInputs {
+        trigger: true,
+        trigger_events: 1,
+        ..SimInputs::default()
+    });
+
+    let missile = sim
+        .objects
+        .iter()
+        .find(|object| object.behavior == Behavior::Hellfire)
+        .expect("beam ATGM launched");
+    let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
+    assert_eq!(
+        missile.pitch,
+        dynamics
+            .fire_gate_pitch
+            .wrapping_add(dynamics.beam_pitch_offset as u32),
+        "dispatch-time construction uses fire-gate attitude plus the beam designator"
+    );
+    assert_eq!(
+        missile.yaw,
+        dynamics
+            .fire_gate_yaw
+            .wrapping_add(dynamics.beam_yaw_offset as u32)
+    );
+    assert_ne!(
+        missile.pitch,
+        dynamics
+            .fire_gate_pitch
+            .wrapping_add(cg_mission::oracle_angle_degrees(4)),
+        "the beam round must not inherit the stock Hellfire loft launch bias"
+    );
+}
+
+#[test]
+fn beam_atgm_guidance_follows_live_launcher_beam_without_a_target() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    let player_id = sim.player.unwrap();
+    {
+        let player = sim.objects.get_mut(player_id).unwrap();
+        player.alt = 100 * 87_381;
+    }
+    let player_object = sim.objects.get(player_id).unwrap().clone();
+    let (missile, missile_state) = Sim::guided_spawn(
+        &player_object,
+        (0, -100 * 87_381, 100 * 87_381),
+        WeaponSlot::Hellfires,
+        -1,
+        player_id.index as i64,
+        true,
+        &[],
+    );
+    let missile_id = sim.objects.spawn(missile);
+    sim.missile_states.insert(missile_id.index, missile_state);
+
+    let hold_launcher = |sim: &mut Sim, yaw: u32| {
+        let player = sim.objects.get_mut(player_id).unwrap();
+        player.x = 0;
+        player.z = 0;
+        player.alt = 100 * 87_381;
+        player.vx = 0;
+        player.vz = 0;
+        player.vy = 0;
+        player.pitch = 0;
+        player.yaw = yaw;
+        player.roll = 0;
+    };
+    for _ in 0..8 {
+        hold_launcher(&mut sim, 0);
+        sim.step(&SimInputs::default());
+    }
+    assert_eq!(
+        sim.missile_states.get(&missile_id.index).unwrap().desired_yaw,
+        0,
+        "a centered round on a fixed beam has no lateral command"
+    );
+
+    let swung_yaw = cg_mission::oracle_angle_degrees(10);
+    for _ in 0..6 {
+        hold_launcher(&mut sim, swung_yaw);
+        sim.step(&SimInputs::default());
+    }
+    let swung_command = sim
+        .missile_states
+        .get(&missile_id.index)
+        .unwrap()
+        .desired_yaw as i32;
+    assert!(
+        swung_command > 0,
+        "swinging the launcher beam immediately commands the round toward the new beam: {swung_command:#x}"
+    );
+
+    for _ in 0..2 {
+        hold_launcher(&mut sim, 0);
+        sim.step(&SimInputs::default());
+    }
+    let recentered_command = sim
+        .missile_states
+        .get(&missile_id.index)
+        .unwrap()
+        .desired_yaw as i32;
+    assert!(
+        recentered_command < 0,
+        "recentering the beam reverses the command instead of retaining any target memory: {recentered_command:#x}"
+    );
+}
+
+#[test]
+fn beam_magnetism_is_tiered_aperture_limited_and_live_lock_only() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    let player_id = sim.player.unwrap();
+    sim.player_vehicle = crate::vehicle::VehicleProfile {
+        beam_riding_atgm: true,
+        ..crate::vehicle::VehicleProfile::COMANCHE
+    };
+    let player_alt = 100 * 87_381;
+    sim.objects.get_mut(player_id).unwrap().alt = player_alt;
+    let range = 1_000 * 87_381;
+    let lateral_at = |degrees: f64| -((range as f64) * degrees.to_radians().tan()) as i64;
+    let vertical_center = CollisionProfile::fallback(Behavior::Vehicle).vertical_center();
+    let mut target = rocket(0, 0);
+    target.behavior = Behavior::Vehicle;
+    target.flags = 0x40;
+    target.hull = 10;
+    target.x = lateral_at(1.0);
+    target.z = -range;
+    target.alt = player_alt - vertical_center;
+    let target_id = sim.objects.spawn(target);
+    sim.current_target = Some(target_id);
+
+    sim.update_cannon_fire_control(true);
+    let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
+    let one_degree = cg_mission::oracle_angle_degrees_signed(1);
+    assert!(
+        dynamics.desired_beam_yaw_offset > 0,
+        "a live lock inside the snap aperture attracts the beam"
+    );
+    assert!(
+        dynamics.desired_beam_yaw_offset > one_degree / 2,
+        "inside the snap cone the beam snaps with the full error, not the weak fraction: {:#x}",
+        dynamics.desired_beam_yaw_offset
+    );
+    assert!(
+        dynamics.desired_beam_yaw_offset <= one_degree + 64,
+        "the snap never exceeds the residual error: {:#x}",
+        dynamics.desired_beam_yaw_offset
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_CAPABLE,
+        0
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_LOCK,
+        0
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_ASSIST,
+        0
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_SNAP,
+        0
+    );
+
+    sim.objects.get_mut(target_id).unwrap().x = lateral_at(4.0);
+    sim.update_cannon_fire_control(true);
+    let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
+    assert!(
+        dynamics.desired_beam_yaw_offset > 0,
+        "the outer magnetism zone still leans the beam in as a pre-snap cue"
+    );
+    assert!(
+        dynamics.desired_beam_yaw_offset <= one_degree + 64,
+        "the outer zone applies only a fraction of the four-degree residual error: {:#x}",
+        dynamics.desired_beam_yaw_offset
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_ASSIST,
+        0
+    );
+    assert_eq!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_SNAP,
+        0,
+        "the outer zone does not snap"
+    );
+
+    sim.objects.get_mut(target_id).unwrap().x = lateral_at(6.0);
+    sim.update_cannon_fire_control(true);
+    let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
+    assert_eq!(dynamics.desired_beam_pitch_offset, 0);
+    assert_eq!(dynamics.desired_beam_yaw_offset, 0, "outside the raw-boresight aperture there is no snap");
+    assert_eq!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_ASSIST,
+        0
+    );
+    assert_ne!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_LOCK,
+        0,
+        "the lock itself remains live outside the assistance aperture"
+    );
+
+    sim.objects.get_mut(target_id).unwrap().x = lateral_at(1.0);
+    sim.tm_memory_mode = true;
+    sim.update_cannon_fire_control(true);
+    let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
+    assert_eq!(dynamics.desired_beam_pitch_offset, 0);
+    assert_eq!(dynamics.desired_beam_yaw_offset, 0);
+    assert_eq!(
+        dynamics.beam_flags & crate::helicopter_dynamics::BEAM_FLAG_ASSIST,
+        0,
+        "target-memory mode never assists the beam through stale information"
     );
 }

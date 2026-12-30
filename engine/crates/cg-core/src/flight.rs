@@ -97,12 +97,26 @@ pub struct FlightInput {
     pub right_shift: bool,
 }
 
+// The oracle's control-unit magnitudes for this legacy case-1 prototype
+// (flight-model-spec §4/§5). These are fixed internal simulation constants,
+// not user configuration: the live caseD control path scales inputs through
+// the aircraft profiles instead and never consumes these values.
+/// Collective magnitude at full input, thrust units per tick (oracle 0x1800).
+const COLLECTIVE_FULL: i32 = 0x1800;
+/// Attitude integration rate per control unit (oracle 0x80000).
+const ATTITUDE_RATE: i32 = 1 << 19;
+/// Roll absolute scaling (oracle 0x200000).
+const ROLL_SCALE: i32 = 1 << 21;
+/// Gravity constant, thrust units per tick subtracted from vertical
+/// velocity. Zero until the oracle value is decoded (spec §10.5); the
+/// decode will pin the constant.
+const GRAVITY: i32 = 0;
+
 /// Convert semantic axes into the oracle's control-byte units. This is
-/// the ONLY place the conversion exists - the tuning document supplies
-/// the magnitudes.
-fn to_oracle_units(input: &FlightInput, tuning: &crate::config::FlightTuning) -> (i32, i32, i32, i32) {
+/// the ONLY place the conversion exists.
+fn to_oracle_units(input: &FlightInput) -> (i32, i32, i32, i32) {
     // control bytes are signed ±127-scale axes; the attitude integrator
-    // multiplies them by attitude_rate
+    // multiplies them by ATTITUDE_RATE
     // Semantic positive pitch is forward/nose-down at the input boundary.
     // Oracle object pitch is positive nose-up, so the sign changes exactly
     // once here before entering the byte-shaped control path.
@@ -111,21 +125,20 @@ fn to_oracle_units(input: &FlightInput, tuning: &crate::config::FlightTuning) ->
     // roll byte is unsigned-centred at 0x80 in the oracle - reproduce the
     // centred value then let the model subtract the centre as decoded
     let control_roll_centred = (1 << 7) + input.roll * 127 / 1024;
-    let collective = input.collective * tuning.collective_full / 1024;
+    let collective = input.collective * COLLECTIVE_FULL / 1024;
     (control_pitch, control_yaw, control_roll_centred, collective)
 }
 
 /// One tick of the case-1 flight model. `terrain_height` samples the
 /// heightfield in world position units - returns height in the same units.
-/// Semantic input in; oracle-unit conversion happens internally per tuning.
+/// Semantic input in; oracle-unit conversion happens internally.
 pub fn flight_tick(
     object: &mut Object,
     input: &FlightInput,
-    tuning: &crate::config::FlightTuning,
     table: &SinTable,
     terrain_height: impl Fn(i32, i32) -> i32,
 ) {
-    let (control_pitch, control_yaw, control_roll_centred, collective_raw) = to_oracle_units(input, tuning);
+    let (control_pitch, control_yaw, control_roll_centred, collective_raw) = to_oracle_units(input);
 
     // Rotor spool (spec §8 byte-decoded): the rotor channel advances
     // ±0x200000 per tick toward the 0x40000000 rail - full spin-up takes
@@ -143,12 +156,12 @@ pub fn flight_tick(
     // §5.2 attitude integration - direct, no angular inertia
     object.pitch = object
         .pitch
-        .wrapping_add(control_pitch.wrapping_mul(tuning.attitude_rate) as u32);
+        .wrapping_add(control_pitch.wrapping_mul(ATTITUDE_RATE) as u32);
     object.yaw = object
         .yaw
-        .wrapping_add(control_yaw.wrapping_mul(-tuning.attitude_rate) as u32);
+        .wrapping_add(control_yaw.wrapping_mul(-ATTITUDE_RATE) as u32);
     // roll absolute from the centred byte - subtract the 0x80 centre as decoded
-    object.roll = ((control_roll_centred - (1 << 7)) * tuning.roll_scale) as u32;
+    object.roll = ((control_roll_centred - (1 << 7)) * ROLL_SCALE) as u32;
     // clamp pitch and roll independently to ±45° (signed compare)
     object.pitch = clamp_attitude(object.pitch);
     object.roll = clamp_attitude(object.roll);
@@ -182,10 +195,10 @@ pub fn flight_tick(
     // §5.5 vertical thrust - plus gravity. The oracle's gravity constant
     // is being pinned by decode (spec §10.5); structural behavior: gravity
     // accelerates velocity downward every tick, in air or not - the ground
-    // clamp arrests it. Tuning-supplied, oracle default 0 until decoded.
+    // clamp arrests it. Zero until the oracle value is pinned by decode.
     let mut velocity_y = object.vy as i32;
     velocity_y = velocity_y.wrapping_add(force_y);
-    velocity_y = velocity_y.wrapping_sub(tuning.gravity);
+    velocity_y = velocity_y.wrapping_sub(GRAVITY);
 
     // §5.6 drag on all three axes, order vx vz vy - sar arithmetic shift
     velocity_x -= velocity_x >> 4;
@@ -411,8 +424,7 @@ mod tests {
             dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
         };
         let table = SinTable::new();
-        let tuning = crate::config::FlightTuning::oracle();
-        flight_tick(&mut object, &FlightInput::default(), &tuning, &table, |_, _| 0);
+        flight_tick(&mut object, &FlightInput::default(), &table, |_, _| 0);
         assert_eq!(object.x, crate::object::object_position_add(i64::from(i32::MAX) - 0x10, 0xf0));
         assert!(object.x < 0, "positive-boundary crossing wraps into the high signed dword half");
         assert_eq!(object.x, crate::object::object_position32(object.x));
@@ -444,8 +456,7 @@ mod tests {
             dynamics: crate::helicopter_dynamics::HelicopterDynamics::default(),
         };
         let table = SinTable::new();
-        let tuning = crate::config::FlightTuning::oracle();
-        flight_tick(&mut object, &FlightInput::default(), &tuning, &table, |_, _| 0);
+        flight_tick(&mut object, &FlightInput::default(), &table, |_, _| 0);
         assert_eq!(object.alt, 0, "clamped to terrain");
         assert_eq!(object.vy, 0);
         assert!(!object.airborne(), "not airborne on ground");

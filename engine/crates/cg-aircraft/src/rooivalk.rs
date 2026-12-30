@@ -1,8 +1,9 @@
 //! Denel Rooivalk.
 //!
 //! Flight/armament: power-rich at typical mission weight, best hot-and-high
-//! hover performance of the class. Full Mokopa/rocket stores capacity. No
-//! Hellfires for non-American airframes - rockets and Stingers only.
+//! hover performance of the class. Full Mokopa/rocket stores capacity: the
+//! Mokopa-class ATGM fit uses the beam-riding behavior and can fill every
+//! station, with rockets remaining the default.
 //!
 //! Cockpit composition from reference photography: a wide continuous
 //! glareshield hood spanning the panel, two dominant landscape MFDs with
@@ -15,15 +16,14 @@ use crate::cockpit::{
     circle, line, outline, poly, rect, ring, thick_line, CockpitElement, CockpitLayout,
     CockpitPlan, CockpitTheme, DesignRect, Paint, PanelExtension,
 };
-use crate::{caps, deg, gear_underside_for_depth, max_hellfires_then_rockets, scale, AircraftSpec, CockpitSpec};
-use cg_core::sim::weapon_toggle;
+use crate::{caps, deg, gear_underside_for_depth, scale, AircraftSpec, CockpitSpec};
 use cg_core::VehicleProfile;
 
 pub const ID: &str = "rooivalk";
 pub const DISPLAY_NAME: &str = "Denel Rooivalk";
 
 pub fn profile() -> VehicleProfile {
-    let store_caps = caps(700, 76, 0);
+    let store_caps = caps(700, 76, 16);
     VehicleProfile {
         model_asset: "ROOIVALK.AI",
         retractable_gear: false,
@@ -61,9 +61,17 @@ pub fn profile() -> VehicleProfile {
         gun_elevation_min: -deg(40.0),
         gun_elevation_max: deg(20.0),
         cannon_rof_scale: scale(1.2),
-        disabled_weapons: weapon_toggle::HELLFIRES,
+        // Mokopa-class anti-tank missiles map onto the manual beam-riding
+        // behavior: continuous aim, no target-object memory.
+        beam_riding_atgm: true,
         store_caps,
-        default_ordnance_loadout: max_hellfires_then_rockets(16, store_caps),
+        // ATGMs are available up to the full sixteen-station fit, but the
+        // default stays the rocket-heavy attack loadout.
+        default_ordnance_loadout: Some(cg_core::OrdnanceLoadout {
+            rockets: 64,
+            stingers: 0,
+            hellfires: 0,
+        }),
         cannon_fire_control_refresh_period: 1,
         ..VehicleProfile::COMANCHE
     }

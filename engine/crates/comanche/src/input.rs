@@ -737,99 +737,115 @@ pub fn canonical_axis_digital_token(axis: PadAxis, positive: bool) -> Option<Str
     Some(body)
 }
 
-/// Scan a sampled frame for the dominant axis deflection and return its
-/// canonical digital token. Noise rejection is the digitize threshold
-/// itself: the shell only raises direction bits past half travel, so the
-/// small unintended wobble a stick pick up sideways never digitizes.
-/// Among the active directions the greatest raw deflection wins, so a
-/// slightly diagonal push still selects the intended axis. Logical stick
-/// axes are preferred over raw device axes when both digitize - the raw
-/// channel duplicates the same physical stick on a standard gamepad, and
-/// the logical token is the portable spelling.
-pub fn capture_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
-    if !state.connected {
+/// Fraction of the travel available in the moved direction required before
+/// capture accepts an axis gesture. The endpoint itself is not required:
+/// real sticks and triggers often stop just short of their electrical or
+/// mechanical extremes.
+const AXIS_CAPTURE_TRAVEL_RATIO: f32 = 0.85;
+
+/// Movement-completion ratio of one axis relative to the position it had
+/// when capture opened. The denominator is the travel remaining in the
+/// direction of movement, so a centered stick and a trigger resting at an
+/// endpoint both require nearly their full intentional throw.
+fn axis_capture_movement(
+    state: &cg_shell::GamepadState,
+    baseline: &cg_shell::GamepadState,
+    axis: PadAxis,
+) -> Option<(PadAxis, bool, f32)> {
+    let start = axis.value(baseline).clamp(-1.0, 1.0);
+    let value = axis.value(state).clamp(-1.0, 1.0);
+    let delta = value - start;
+    if delta == 0.0 {
         return None;
     }
-    let logical = [
-        (PadAxis::LeftX, state.left_stick[0], 0u32),
-        (PadAxis::LeftY, state.left_stick[1], 2),
-        (PadAxis::RightX, state.right_stick[0], 4),
-        (PadAxis::RightY, state.right_stick[1], 6),
-    ];
-    let mut best: Option<(PadAxis, f32, bool)> = None;
-    for (axis, value, shift) in logical {
-        let active_positive = state.axis_digital & (1 << shift) != 0;
-        let active_negative = state.axis_digital & (1 << (shift + 1)) != 0;
-        if !(active_positive || active_negative) {
-            continue;
-        }
-        if best.is_none_or(|(_, magnitude, _)| value.abs() > magnitude) {
-            best = Some((axis, value.abs(), active_positive));
-        }
+    let positive = delta > 0.0;
+    let available = if positive { 1.0 - start } else { start + 1.0 };
+    if available <= f32::EPSILON {
+        return None;
     }
-    if let Some((axis, _, positive)) = best {
-        return canonical_axis_digital_token(axis, positive);
-    }
-    let mut best_raw: Option<(u8, f32, bool)> = None;
-    for index in 0..cg_shell::RAW_AXIS_COUNT {
-        let value = state.raw_axes[index];
-        let active_positive = state.raw_axis_digital & (1 << (2 * index)) != 0;
-        let active_negative = state.raw_axis_digital & (1 << (2 * index + 1)) != 0;
-        if !(active_positive || active_negative) {
-            continue;
-        }
-        if best_raw.is_none_or(|(_, magnitude, _)| value.abs() > magnitude) {
-            best_raw = Some((index as u8, value.abs(), active_positive));
-        }
-    }
-    let (index, _, positive) = best_raw?;
-    canonical_axis_digital_token(PadAxis::Raw(index), positive)
+    let completion = delta.abs() / available;
+    (completion >= AXIS_CAPTURE_TRAVEL_RATIO).then_some((axis, positive, completion))
 }
 
-/// Scan a sampled frame for the dominant axis deflection and return its
-/// canonical bare analog token — the `[controls]` axis-assignment spelling
-/// without a direction suffix. Unlike the digital capture this covers the
-/// triggers, because triggers are legitimate position-style inputs for the
-/// collective lever. Noise rejection, dominant-deflection ordering, and the
-/// logical-over-raw preference match the digital capture exactly.
-pub fn capture_analog_axis_token(state: &cg_shell::GamepadState) -> Option<String> {
+/// Dominant sufficiently large axis movement in `axes`, ordered by movement
+/// completion rather than absolute normalized deflection.
+fn dominant_axis_capture(
+    state: &cg_shell::GamepadState,
+    baseline: &cg_shell::GamepadState,
+    axes: &[PadAxis],
+) -> Option<(PadAxis, bool)> {
+    let mut best: Option<(PadAxis, bool, f32)> = None;
+    for axis in axes.iter().copied() {
+        let Some((axis, positive, completion)) = axis_capture_movement(state, baseline, axis)
+        else {
+            continue;
+        };
+        if best.is_none_or(|(_, _, best_completion)| completion > best_completion) {
+            best = Some((axis, positive, completion));
+        }
+    }
+    best.map(|(axis, positive, _)| (axis, positive))
+}
+
+/// Scan a sampled frame for the dominant deliberate axis movement and
+/// return its canonical digital token. Capture is movement-relative: the
+/// baseline is the position sampled when capture opened, and an axis must
+/// complete nearly the full travel available in the direction moved. This
+/// keeps resting noise - and unipolar trigger axes whose unsigned hardware
+/// range normalizes to -1 at rest - from capturing themselves. Logical
+/// stick axes are preferred over raw device axes when both complete a
+/// gesture because the raw channel duplicates the same physical stick on a
+/// standard gamepad and the logical token is the portable spelling.
+pub fn capture_axis_token(
+    state: &cg_shell::GamepadState,
+    baseline: &cg_shell::GamepadState,
+) -> Option<String> {
     if !state.connected {
         return None;
     }
     let logical = [
-        (PadAxis::LeftX, state.left_stick[0], 0u32),
-        (PadAxis::LeftY, state.left_stick[1], 2),
-        (PadAxis::RightX, state.right_stick[0], 4),
-        (PadAxis::RightY, state.right_stick[1], 6),
-        (PadAxis::LeftTrigger, state.left_trigger, 8),
-        (PadAxis::RightTrigger, state.right_trigger, 10),
+        PadAxis::LeftX,
+        PadAxis::LeftY,
+        PadAxis::RightX,
+        PadAxis::RightY,
     ];
-    let mut best: Option<(PadAxis, f32)> = None;
-    for (axis, value, shift) in logical {
-        let active = state.axis_digital & (0b11 << shift) != 0;
-        if !active {
-            continue;
-        }
-        if best.is_none_or(|(_, magnitude)| value.abs() > magnitude) {
-            best = Some((axis, value.abs()));
-        }
+    if let Some((axis, positive)) = dominant_axis_capture(state, baseline, &logical) {
+        return canonical_axis_digital_token(axis, positive);
     }
-    if let Some((axis, _)) = best {
+    let raw: [PadAxis; cg_shell::RAW_AXIS_COUNT] =
+        std::array::from_fn(|index| PadAxis::Raw(index as u8));
+    let (axis, positive) = dominant_axis_capture(state, baseline, &raw)?;
+    canonical_axis_digital_token(axis, positive)
+}
+
+/// Scan a sampled frame for the dominant deliberate axis movement and
+/// return its canonical bare analog token — the `[gamepad]` axis-assignment
+/// spelling without a direction suffix. Unlike the digital capture this
+/// covers the triggers, because triggers are legitimate position-style
+/// inputs for the collective lever. Movement ordering and the
+/// logical-over-raw preference match the digital capture exactly.
+pub fn capture_analog_axis_token(
+    state: &cg_shell::GamepadState,
+    baseline: &cg_shell::GamepadState,
+) -> Option<String> {
+    if !state.connected {
+        return None;
+    }
+    let logical = [
+        PadAxis::LeftX,
+        PadAxis::LeftY,
+        PadAxis::RightX,
+        PadAxis::RightY,
+        PadAxis::LeftTrigger,
+        PadAxis::RightTrigger,
+    ];
+    if let Some((axis, _)) = dominant_axis_capture(state, baseline, &logical) {
         return axis.canonical_token();
     }
-    let mut best_raw: Option<(u8, f32)> = None;
-    for index in 0..cg_shell::RAW_AXIS_COUNT {
-        let value = state.raw_axes[index];
-        let active = state.raw_axis_digital & (0b11 << (2 * index)) != 0;
-        if !active {
-            continue;
-        }
-        if best_raw.is_none_or(|(_, magnitude)| value.abs() > magnitude) {
-            best_raw = Some((index as u8, value.abs()));
-        }
-    }
-    let (index, _) = best_raw?;
-    PadAxis::Raw(index).canonical_token()
+    let raw: [PadAxis; cg_shell::RAW_AXIS_COUNT] =
+        std::array::from_fn(|index| PadAxis::Raw(index as u8));
+    let (axis, _) = dominant_axis_capture(state, baseline, &raw)?;
+    axis.canonical_token()
 }
 
 /// Legacy `[gamepad] button_*` keys and the shared action they migrate
@@ -1185,9 +1201,13 @@ pub fn oracle_weapon_cycle_candidate(
     direction: i32,
     availability: &WeaponStores,
 ) -> Option<WeaponSlot> {
+    // Search widths scale with the slot ring: the oracle's 7-slot ring
+    // scanned 7 forward / 6 backward, so the 8-slot ring (the clean-room
+    // coax class appended) scans 8 forward / 7 backward to preserve the
+    // same full-wrap semantics.
     if direction > 0 {
         let mut candidate = current;
-        for _ in 0..7 {
+        for _ in 0..8 {
             candidate = candidate.cycle(1);
             if weapon_available(availability, candidate) {
                 return Some(candidate);
@@ -1195,7 +1215,7 @@ pub fn oracle_weapon_cycle_candidate(
         }
     } else if direction < 0 {
         let mut candidate = current;
-        for _ in 0..6 {
+        for _ in 0..7 {
             candidate = candidate.cycle(-1);
             if weapon_available(availability, candidate) {
                 return Some(candidate);
@@ -2412,6 +2432,72 @@ impl FlightInputIntegrator {
     }
 }
 
+/// Sample the ground-vehicle driving controls (player-ground-vehicles spec
+/// §2.1/§3). Unlike the helicopter cyclic integrator there is no oracle
+/// keyboard behavior to reproduce - the oracle never had player-driven
+/// vehicles - so these are direct arcade readings in oracle internal-axis
+/// magnitude units (±1020): a held direction is full deflection, opposed
+/// directions cancel, and keyboard wins over the gamepad exactly like the
+/// flight-axis merge. Left stick drives throttle/steering and right-stick X
+/// slews the turret; turret pitch and the brake/recenter levels are
+/// keyboard-only in this pass.
+pub fn ground_control_input(
+    input: &InputState,
+    keybinds: &Keybinds,
+    gamepad_settings: &GamepadSettings,
+) -> cg_core::GroundControlInput {
+    let direction = |positive: &str, negative: &str| -> i32 {
+        let positive_down = action_down(input, keybinds, positive);
+        let negative_down = action_down(input, keybinds, negative);
+        match (positive_down, negative_down) {
+            (true, false) => ORACLE_INTERNAL_LIMIT,
+            (false, true) => -ORACLE_INTERNAL_LIMIT,
+            _ => 0,
+        }
+    };
+    let mut throttle = direction(cg_core::VEHICLE_FORWARD, cg_core::VEHICLE_REVERSE);
+    let mut steering = direction(cg_core::VEHICLE_STEER_RIGHT, cg_core::VEHICLE_STEER_LEFT);
+    let mut turret_yaw = direction(cg_core::TURRET_RIGHT, cg_core::TURRET_LEFT);
+    // The barrel pitch lane binds both the dedicated turret keys and the
+    // helicopter collective actions: the collective has no meaning on a
+    // ground platform, so its physical controls (keys or lever axis) are
+    // the natural elevation input by default.
+    let mut turret_pitch = direction(cg_core::TURRET_UP, cg_core::TURRET_DOWN);
+    let collective_pitch = direction("collective_up", "collective_down");
+    if turret_pitch == 0 {
+        turret_pitch = collective_pitch;
+    }
+    if input.gamepad.connected {
+        let axes = gamepad_axes(&input.gamepad, gamepad_settings);
+        // gilrs stick-up is positive pitch travel (see gamepad_axes) and
+        // positive throttle is forward motion, so the lanes share sign.
+        throttle = merge_axis(throttle, axes.pitch);
+        steering = merge_axis(steering, axes.roll);
+        // The tail-yaw axis is positive in the helicopter nose-right
+        // convention; hull-relative turret yaw counts the opposite way,
+        // so an unflipped merge turns the turret against the stick.
+        turret_yaw = merge_axis(turret_yaw, -axes.yaw);
+        // Position-style collective lever: deflection from the half-lever
+        // centre is the elevation rate. A self-centering stick assigned as
+        // the collective therefore slews the barrel naturally; a true
+        // lever parks at centre for zero rate.
+        if turret_pitch == 0 {
+            if let Some(lever) = gamepad_collective_lever(&input.gamepad, gamepad_settings) {
+                let deflection = lever - 512;
+                turret_pitch = (deflection * 2).clamp(-ORACLE_INTERNAL_LIMIT, ORACLE_INTERNAL_LIMIT);
+            }
+        }
+    }
+    cg_core::GroundControlInput {
+        throttle,
+        steering,
+        turret_yaw,
+        turret_pitch,
+        brake: action_down(input, keybinds, cg_core::VEHICLE_BRAKE),
+        recenter_turret: action_down(input, keybinds, cg_core::TURRET_RECENTER),
+    }
+}
+
 /// The standard-gamepad tuning layout the example config documents:
 /// stick axes on the left stick and right-stick X. Bindings compile
 /// unbound, so behavioral tests wire the layout explicitly.
@@ -3000,6 +3086,7 @@ mod tests {
             artillery: 0,
             wingmen: 0,
             sidewinders: 0,
+            coax: 0,
         };
         assert_eq!(
             oracle_weapon_cycle_candidate(WeaponSlot::Cannon, 1, &stores),
@@ -3042,6 +3129,7 @@ mod tests {
             artillery: 0,
             wingmen: 0,
             sidewinders: 0,
+            coax: 0,
         };
         let mut base = WeaponSlot::Cannon;
         let mut chain = vec![base];
@@ -3195,36 +3283,66 @@ mod tests {
     }
 
     #[test]
-    fn capture_axis_token_rejects_noise_and_picks_dominant() {
-        // Sub-threshold wobble never digitizes, so capture stays empty.
+    fn capture_axis_token_requires_deliberate_movement_and_picks_dominant() {
+        let baseline = cg_shell::GamepadState::default();
+        // Small absolute positions are not gestures without movement from
+        // the capture-entry baseline.
         let quiet = cg_shell::GamepadState {
             connected: true,
             left_stick: [0.2, -0.15],
             ..Default::default()
         };
-        assert_eq!(capture_axis_token(&quiet), None);
-        // A firm push digitizes the shell direction bits; among active
-        // directions the greatest deflection wins the diagonal.
-        let mut push = cg_shell::GamepadState {
+        assert_eq!(capture_axis_token(&quiet, &baseline), None);
+        // A near-full push captures; among moving directions the greatest
+        // completion ratio wins the diagonal.
+        let push = cg_shell::GamepadState {
             connected: true,
             left_stick: [0.55, -0.9],
             ..Default::default()
         };
-        push.axis_digital = cg_shell::logical_axis_digital(&push);
-        assert_eq!(capture_axis_token(&push), Some("gamepad:left_y-".to_string()));
+        assert_eq!(
+            capture_axis_token(&push, &baseline),
+            Some("gamepad:left_y-".to_string())
+        );
         // Raw-only devices fall to the raw channel with the same rule.
         let mut raw = cg_shell::GamepadState {
             connected: true,
             ..Default::default()
         };
-        raw.raw_axes[3] = 0.8;
-        raw.raw_axis_digital = cg_shell::raw_axis_digital_levels(&raw.raw_axes);
-        assert_eq!(capture_axis_token(&raw), Some("sdl:a3+".to_string()));
-        // Logical wins when both channels digitize - the portable token.
+        raw.raw_axes[3] = 0.9;
+        assert_eq!(capture_axis_token(&raw, &baseline), Some("sdl:a3+".to_string()));
+        // Logical wins when both channels complete a gesture - the portable
+        // token.
         let mut both = raw;
-        both.left_stick = [0.0, 0.7];
-        both.axis_digital = cg_shell::logical_axis_digital(&both);
-        assert_eq!(capture_axis_token(&both), Some("gamepad:left_y+".to_string()));
+        both.left_stick = [0.0, 0.9];
+        assert_eq!(
+            capture_axis_token(&both, &baseline),
+            Some("gamepad:left_y+".to_string())
+        );
+    }
+
+    #[test]
+    fn capture_axis_token_resting_raw_trigger_is_not_a_gesture() {
+        // macOS Xbox triggers expose an unsigned 0..1023 hardware range.
+        // Normalized across that range, rest is -1; merely sitting there
+        // must not capture the negative half when the rebind dialog opens.
+        let mut baseline = cg_shell::GamepadState::default();
+        baseline.raw_axes[4] = -1.0;
+        let mut resting = cg_shell::GamepadState {
+            connected: true,
+            ..Default::default()
+        };
+        resting.raw_axes[4] = -1.0;
+        assert_eq!(capture_axis_token(&resting, &baseline), None);
+        let mut partial = resting;
+        partial.raw_axes[4] = 0.6;
+        assert_eq!(capture_axis_token(&partial, &baseline), None);
+        let mut pulled = resting;
+        pulled.raw_axes[4] = 0.8;
+        assert_eq!(
+            capture_axis_token(&pulled, &baseline),
+            Some("sdl:a4+".to_string())
+        );
     }
 
     #[test]
@@ -3261,26 +3379,25 @@ mod tests {
 
     #[test]
     fn capture_analog_axis_token_bare_spelling_and_trigger_coverage() {
+        let baseline = cg_shell::GamepadState::default();
         // Sticks capture without a direction suffix.
-        let mut stick = cg_shell::GamepadState {
+        let stick = cg_shell::GamepadState {
             connected: true,
             left_stick: [0.0, -0.9],
             ..Default::default()
         };
-        stick.axis_digital = cg_shell::logical_axis_digital(&stick);
         assert_eq!(
-            capture_analog_axis_token(&stick),
+            capture_analog_axis_token(&stick, &baseline),
             Some("gamepad:left_y".to_string())
         );
         // Triggers are legitimate analog inputs for the collective lever.
-        let mut trigger = cg_shell::GamepadState {
+        let trigger = cg_shell::GamepadState {
             connected: true,
-            right_trigger: 0.8,
+            right_trigger: 0.9,
             ..Default::default()
         };
-        trigger.axis_digital = cg_shell::logical_axis_digital(&trigger);
         assert_eq!(
-            capture_analog_axis_token(&trigger),
+            capture_analog_axis_token(&trigger, &baseline),
             Some("gamepad:right_trigger".to_string())
         );
         // Raw-only devices fall to the bare sdl spelling; sub-threshold
@@ -3290,14 +3407,34 @@ mod tests {
             left_stick: [0.2, 0.0],
             ..Default::default()
         };
-        assert_eq!(capture_analog_axis_token(&quiet), None);
+        assert_eq!(capture_analog_axis_token(&quiet, &baseline), None);
         let mut raw = cg_shell::GamepadState {
             connected: true,
             ..Default::default()
         };
-        raw.raw_axes[3] = -0.8;
-        raw.raw_axis_digital = cg_shell::raw_axis_digital_levels(&raw.raw_axes);
-        assert_eq!(capture_analog_axis_token(&raw), Some("sdl:a3".to_string()));
+        raw.raw_axes[3] = -0.9;
+        assert_eq!(
+            capture_analog_axis_token(&raw, &baseline),
+            Some("sdl:a3".to_string())
+        );
+    }
+
+    #[test]
+    fn capture_analog_axis_token_resting_raw_trigger_is_not_a_gesture() {
+        let mut baseline = cg_shell::GamepadState::default();
+        baseline.raw_axes[4] = -1.0;
+        let mut resting = cg_shell::GamepadState {
+            connected: true,
+            ..Default::default()
+        };
+        resting.raw_axes[4] = -1.0;
+        assert_eq!(capture_analog_axis_token(&resting, &baseline), None);
+        let mut pulled = resting;
+        pulled.raw_axes[4] = 0.8;
+        assert_eq!(
+            capture_analog_axis_token(&pulled, &baseline),
+            Some("sdl:a4".to_string())
+        );
     }
 
     #[test]
@@ -4132,5 +4269,43 @@ mod tests {
                 "[controls] {key} missing"
             );
         }
+    }
+
+    #[test]
+    fn ground_control_stick_up_is_positive_throttle() {
+        // gilrs stick-up is positive Y, and the sim's throttle lane is
+        // positive-forward; the merge must not flip the sign.
+        let settings = stock_gamepad_settings();
+        let keybinds = Keybinds::defaults();
+        let input = InputState {
+            pressed: Vec::new(),
+            events: Vec::new(),
+            quit: false,
+            gamepad: cg_shell::GamepadState {
+                connected: true,
+                left_stick: [0.0, 1.0],
+                ..Default::default()
+            },
+            mouse_buttons: 0,
+            mouse_button_events: 0,
+        };
+        let control = ground_control_input(&input, &keybinds, &settings);
+        assert_eq!(
+            control.throttle, ORACLE_INTERNAL_LIMIT,
+            "stick fully up must command full forward throttle"
+        );
+        let input = InputState {
+            gamepad: cg_shell::GamepadState {
+                connected: true,
+                left_stick: [0.0, -1.0],
+                ..Default::default()
+            },
+            ..input
+        };
+        let control = ground_control_input(&input, &keybinds, &settings);
+        assert_eq!(
+            control.throttle, -ORACLE_INTERNAL_LIMIT,
+            "stick fully down must command full reverse throttle"
+        );
     }
 }

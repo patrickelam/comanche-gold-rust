@@ -7,9 +7,7 @@ use crate::frontend_visuals::{self, Rect};
 use crate::mission_end::{MissionEndCommand, MissionEndKind};
 use crate::mission_objects::{render_distance_level_label, RENDER_DISTANCE_LEVEL_COUNT};
 use crate::mission_session::{gamma_scaled_palette, MissionHostRequest, MissionSession};
-use crate::mission_setup::{
-    build_mission_session_sized_with_loadout, install_mission_audio, load_inf, load_preflight,
-};
+use crate::mission_setup::{install_mission_audio, load_inf, load_preflight};
 use crate::preflight_screens::{
     build_menu_palette, MapArt, MenuChrome, PreflightFlow, PreflightOutcome,
 };
@@ -858,10 +856,18 @@ struct GameApp {
     /// before launch, so this copy is presentation state rather than a second
     /// source of truth.
     flight_tuning: FlightTuning,
+    /// `[vehicle] invert_reverse_steering` config preference, re-applied
+    /// to the ground roster profiles whenever the registry rebuilds.
+    ground_invert_reverse_steering: bool,
     configured_resolution: (usize, usize),
     keybind_selected: usize,
     keybind_capture: Option<usize>,
     keybind_capture_wait_release: bool,
+    /// Gamepad positions sampled when capture opened. Axis capture accepts
+    /// movement away from this baseline rather than raw absolute positions,
+    /// so an unsigned trigger axis resting at normalized -1 cannot capture
+    /// itself before the user pulls it.
+    keybind_capture_axis_baseline: cg_shell::GamepadState,
     /// Modifier key currently being considered as a bare-modifier capture.
     /// It becomes the binding only if every key is released without a
     /// non-modifier key completing a chord first.
@@ -912,6 +918,14 @@ struct GameApp {
     /// editor: completion publishes stores to the server and returns to the
     /// lobby instead of building/launching a local mission.
     preflight_mp_loadout: bool,
+    /// Aircraft-row index the preflight loadout state was last platform-
+    /// seeded for. The per-frame housekeeping compares the flow selection
+    /// against this lane: a changed index installs the newly selected
+    /// platform's default fit (a ground vehicle's roster hardpoint loadout,
+    /// or the mission-header targets back on an aircraft row). Reset at
+    /// every preflight entry so the fresh loadout state re-seeds even when
+    /// the persisted selection restores the same row.
+    preflight_loadout_index: Option<usize>,
     /// Flyable-aircraft registry: the baked cg-aircraft roster adapted
     /// into owned menu rows, rebuilt every time preflight is entered.
     helicopters: Vec<crate::helicopters::HelicopterDefinition>,
@@ -1227,7 +1241,7 @@ fn loadout_summary(stores: Option<cg_mission::LoadoutStores>) -> String {
     }
 }
 
-/// Lobby display label for the aircraft a roster entry flies. The server
+/// Lobby display label for the platform a roster entry drives. The server
 /// normalizes the Comanche to an absent field, so absence resolves through
 /// the same shared-roster fallback as a present selection id.
 fn aircraft_summary(aircraft: Option<&str>) -> &'static str {
@@ -1537,6 +1551,17 @@ impl GameApp {
         let scripted = mnu
             .as_ref()
             .is_some_and(|tables| tables.record("NAME").is_some());
+        // Ground-vehicle driving preferences: per-player overrides on the
+        // roster defaults, read once at startup and re-applied whenever
+        // the registry rebuilds for a preflight walk-through.
+        let ground_invert_reverse_steering = config
+            .as_ref()
+            .map_or(true, |config| config.bool_or("vehicle", "invert_reverse_steering", true));
+        let mut helicopters = crate::helicopters::load_helicopter_registry();
+        crate::helicopters::apply_ground_preferences(
+            &mut helicopters,
+            ground_invert_reverse_steering,
+        );
         let screen = if scripted {
             MenuScreen::Script("NAME".to_string())
         } else {
@@ -1560,10 +1585,12 @@ impl GameApp {
                 .as_ref()
                 .is_some_and(|config| config.bool_or("menu", "map_free_pan", false)),
             flight_tuning,
+            ground_invert_reverse_steering,
             configured_resolution,
             keybind_selected: 0,
             keybind_capture: None,
             keybind_capture_wait_release: false,
+            keybind_capture_axis_baseline: cg_shell::GamepadState::default(),
             keybind_capture_modifier: None,
             visuals_name,
             visuals_main,
@@ -1576,7 +1603,8 @@ impl GameApp {
             preflight: None,
             preflight_flow: None,
             preflight_mp_loadout: false,
-            helicopters: crate::helicopters::load_helicopter_registry(),
+            preflight_loadout_index: None,
+            helicopters,
             // Session-scoped selection: every preflight walk-through starts
             // at the Comanche and the pilot picks the airframe in the
             // loadout flow. Nothing of the choice persists to comanche.cfg.

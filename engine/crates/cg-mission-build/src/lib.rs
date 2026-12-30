@@ -99,6 +99,15 @@ pub struct MissionBuildOptions {
     /// reproducing the uniform-airframe construction exactly; short
     /// slices fall back to `vehicle` past their end.
     pub slot_vehicles: Vec<cg_core::VehicleProfile>,
+    /// Full player platform selection. Legacy callers still populate
+    /// `vehicle`/`slot_vehicles`; construction treats those as aircraft
+    /// platforms when this newer lane carries its Comanche default.
+    /// Ground selections must populate this lane explicitly.
+    pub platform: cg_core::PlayerPlatform,
+    /// Per-slot platform selections in roster order. Empty entries fall
+    /// back first to `slot_vehicles` and then to `platform`, preserving
+    /// the legacy aircraft-only construction exactly.
+    pub slot_platforms: Vec<cg_core::PlayerPlatform>,
 }
 
 impl Default for MissionBuildOptions {
@@ -118,8 +127,35 @@ impl Default for MissionBuildOptions {
             collisions_enabled: true,
             vehicle: cg_core::VehicleProfile::COMANCHE,
             slot_vehicles: Vec::new(),
+            platform: cg_core::PlayerPlatform::COMANCHE,
+            slot_platforms: Vec::new(),
         }
     }
+}
+
+/// Resolve the workspace platform across the legacy aircraft-only and
+/// current platform-aware construction surfaces. A non-default `vehicle`
+/// means an older aircraft-selection caller; a non-default `platform` is
+/// the newer explicit selection and wins ties.
+fn workspace_platform(options: &MissionBuildOptions) -> cg_core::PlayerPlatform {
+    if options.platform != cg_core::PlayerPlatform::COMANCHE
+        || options.vehicle == cg_core::VehicleProfile::COMANCHE
+    {
+        options.platform
+    } else {
+        cg_core::PlayerPlatform::Aircraft(options.vehicle)
+    }
+}
+
+/// Resolve one multiplayer slot's platform with legacy aircraft fallback.
+fn slot_platform(options: &MissionBuildOptions, slot: usize) -> cg_core::PlayerPlatform {
+    if let Some(platform) = options.slot_platforms.get(slot).copied() {
+        return platform;
+    }
+    if let Some(vehicle) = options.slot_vehicles.get(slot).copied() {
+        return cg_core::PlayerPlatform::Aircraft(vehicle);
+    }
+    workspace_platform(options)
 }
 
 /// The constructed mission world: the deterministic sim plus everything a
@@ -202,6 +238,70 @@ fn lane_starting_ordnance(
     })
 }
 
+fn empty_stores() -> cg_core::WeaponStores {
+    cg_core::WeaponStores {
+        cannon: 0,
+        rockets: 0,
+        stingers: 0,
+        hellfires: 0,
+        artillery: 0,
+        wingmen: 0,
+        sidewinders: 0,
+        coax: 0,
+    }
+}
+
+/// Resolve a ground vehicle's weapon table into runtime and capacity
+/// stores. The table is the source of truth for every lane except when the
+/// vehicle carries a preflight hardpoint fit: then the Rockets/Stingers
+/// lanes are loadout-driven and the preflight byte counts overwrite the
+/// roster capacities for the allowed families. Lobby ammunition scaling
+/// and player finite-ammo tuning compose exactly like the roster lanes.
+fn ground_stores(
+    ground: cg_core::GroundVehicleProfile,
+    ammo_multiplier: f64,
+    player_tuning: cg_core::sim::GroupTuning,
+    preflight_stores: Option<cg_mission::LoadoutStores>,
+) -> (cg_core::WeaponStores, cg_core::WeaponStores, cg_core::WeaponSlot) {
+    let mut runtime = empty_stores();
+    let mut capacity = empty_stores();
+    for weapon in ground.weapons {
+        let scaled = (weapon.capacity as f64 * ammo_multiplier).round().max(0.0) as i64;
+        let tuned = player_tuning.scale_ammo_store(scaled, weapon.slot != cg_core::WeaponSlot::Cannon);
+        *capacity.ammunition_mut(weapon.slot) = tuned;
+        // The oracle's byte-wide expendable truncation would gut machine-gun
+        // scale loads (a 2000-round coax silences after 208 rounds), and no
+        // byte fidelity is at stake: ground vehicles are a player-only proof
+        // path with no legacy lane consumer. Runtime keeps the full count.
+        *runtime.ammunition_mut(weapon.slot) = tuned;
+    }
+    if let (Some(loadout), Some(stores)) = (ground.loadout, preflight_stores) {
+        // The screen's count lanes are already round counts (the oracle
+        // quanta of 4 rockets / 2 stingers per slot are baked into the
+        // increment step). Only families the vehicle allows may override:
+        // a disallowed family can never increment on screen, so a nonzero
+        // byte here means a tampered or stale flow and stays roster-fixed.
+        for (slot, allowed, count) in [
+            (cg_core::WeaponSlot::Rockets, loadout.rockets_allowed, stores.rockets),
+            (cg_core::WeaponSlot::Stingers, loadout.stingers_allowed, stores.stingers),
+            (cg_core::WeaponSlot::Hellfires, loadout.hellfires_allowed, stores.hellfires),
+        ] {
+            if allowed {
+                let scaled = (f64::from(count) * ammo_multiplier).round().max(0.0) as i64;
+                let tuned = player_tuning.scale_ammo_store(scaled, true);
+                *capacity.ammunition_mut(slot) = tuned;
+                *runtime.ammunition_mut(slot) = tuned;
+            }
+        }
+    }
+    let selected = ground
+        .weapons
+        .first()
+        .map(|weapon| weapon.slot)
+        .unwrap_or(cg_core::WeaponSlot::Artillery);
+    (runtime, capacity, selected)
+}
+
 /// Build the deterministic mission `Sim` and its spawn metadata from an
 /// asset source plus explicit options. This is the single construction
 /// implementation shared by the interactive client and the dedicated
@@ -229,9 +329,13 @@ pub fn build_mission(
     sim.enhanced_rockets = options.enhanced_rockets;
     sim.enhanced_cannon = options.enhanced_cannon;
     sim.enhanced_hellfires = options.enhanced_hellfires;
-    // The player vehicle profile must be installed before player spawn:
-    // the spawn path reads it for the hull override.
-    sim.player_vehicle = options.vehicle;
+    // The player platform must be installed before player spawn: the
+    // spawn path reads it for hull, behavior, collision, and contact
+    // placement. The legacy airframe lane remains the aircraft-only
+    // compatibility view consumed by unchanged helicopter systems.
+    let local_platform = workspace_platform(options);
+    sim.player_platform = local_platform;
+    sim.player_vehicle = local_platform.aircraft_or_comanche();
     sim.tuning = options.gameplay_tuning.clone().unwrap_or_default();
 
     if let Some(mission) = mission.as_ref() {
@@ -266,7 +370,11 @@ pub fn build_mission(
         // capable of carrying the external rails; the mission baseline for
         // NPC (wingman) logic is unaffected since wingmen fly the stock
         // airframe.
-        sim.efams = show_efams && options.vehicle.efams_capable;
+        sim.efams = show_efams
+            && local_platform
+                .aircraft()
+                .map(|aircraft| aircraft.efams_capable)
+                .unwrap_or(false);
         sim.mission_efams = show_efams;
         // Mission-header copilot byte DAT_00436222 - zero enables the
         // copilot voice reports; nonzero suppresses them.
@@ -284,6 +392,10 @@ pub fn build_mission(
         // The mission table keeps full dword counts for selection and FARP
         // caps. Player control command 2 copies only cannon as a dword; all
         // expendable non-cannon runtime cells are one byte truncations.
+        // Mission headers predate the clean-room coax class: helicopter
+        // loadouts never carry it, so both lanes seed zero. Ground platforms
+        // overwrite every lane from the roster weapon table in
+        // `ground_stores` below.
         sim.weapon_capacity = cg_core::WeaponStores {
             cannon: ammo_scale(mission.header.cannon_rounds as i64),
             rockets: ammo_scale(rockets as i64),
@@ -292,6 +404,7 @@ pub fn build_mission(
             artillery: ammo_scale(mission.header.artillery as i64),
             wingmen: mission.header.wingmen as i64,
             sidewinders: ammo_scale(mission.header.sidewinders as i64),
+            coax: 0,
         };
         sim.weapons = cg_core::WeaponStores {
             cannon: ammo_scale(mission.header.cannon_rounds as i64),
@@ -301,6 +414,7 @@ pub fn build_mission(
             artillery: ammo_scale(mission.header.artillery as i64) as u8 as i64,
             wingmen: mission.header.wingmen as i64,
             sidewinders: ammo_scale(mission.header.sidewinders as i64) as u8 as i64,
+            coax: 0,
         };
         // The remaining lobby modifiers live inside the sim: damage scales
         // and `invulnerable_players` scale hull pulses at the damage bodies,
@@ -328,22 +442,22 @@ pub fn build_mission(
         // Airframe store caps clamp after every other scaling factor so the
         // aircraft limit is the final word on both the runtime cells and the
         // FARP rearm capacities.
-        if let Some(caps) = options.vehicle.store_caps {
+        if let Some(caps) = local_platform.aircraft().and_then(|aircraft| aircraft.store_caps) {
             sim.weapon_capacity.apply_store_caps(&caps);
             sim.weapons.apply_store_caps(&caps);
         }
         // The mission header's cannon count is authored for the oracle
         // Comanche. An airframe default replaces that source count, then
         // receives exactly the same multiplier/tuning/cap pipeline.
-        let base_cannon_rounds = options
-            .vehicle
+        let local_aircraft = local_platform.aircraft_or_comanche();
+        let base_cannon_rounds = local_aircraft
             .default_cannon_rounds
             .unwrap_or(i64::from(mission.header.cannon_rounds));
         let cannon_rounds = airframe_cannon_rounds(
             base_cannon_rounds,
             options.ammo_multiplier,
             player_tuning,
-            options.vehicle,
+            local_aircraft,
         );
         sim.weapon_capacity.cannon = cannon_rounds;
         sim.weapons.cannon = cannon_rounds;
@@ -355,7 +469,7 @@ pub fn build_mission(
         // order past it.
         sim.selected_weapon = sim
             .weapon_capacity
-            .oracle_initial_selection_for_vehicle(options.vehicle.disabled_weapons);
+            .oracle_initial_selection_for_vehicle(local_aircraft.disabled_weapons);
         // Script waypoint coordinates are whole-cell torus values,
         // converted exactly as the oracle parser does: <<19 into
         // object-position units (position-units-spec). Trigger distance
@@ -382,10 +496,25 @@ pub fn build_mission(
             .collect();
     }
 
+    if let Some(ground) = local_platform.ground() {
+        let (weapons, capacity, selected) = ground_stores(
+            ground,
+            options.ammo_multiplier,
+            sim.tuning.player,
+            options.preflight_stores,
+        );
+        sim.weapons = weapons;
+        sim.weapon_capacity = capacity;
+        sim.selected_weapon = selected;
+    }
+
     // Mission placements load before the player: STARTPOS records are
     // editor placeholders consumed by the later player spawn, matching the
     // oracle's two-stage placement flow.
     let spawns = spawn::spawn_mission_objects(assets, stem, mission.as_ref(), &mut sim, &terrain);
+    let slot_platforms: Vec<cg_core::PlayerPlatform> = (0..options.player_count)
+        .map(|slot| slot_platform(options, slot))
+        .collect();
     let players = player::spawn_player_objects(
         assets,
         mission.as_ref(),
@@ -396,37 +525,50 @@ pub fn build_mission(
         options.local_slot,
         options.install_player_lanes,
         scale,
-        &options.slot_vehicles,
+        &slot_platforms,
     );
 
     // Multiplayer lanes begin as copies of the workspace loadout. Mixed
-    // aircraft selection makes that insufficient: every lane re-resolves its
-    // own airframe's cannon default (or the mission baseline for airframes
-    // without one), and unlocked non-preflight construction normalizes the
-    // rocket/Stinger/Hellfire lanes the same way. This also undoes leakage
-    // from the local airframe's workspace default into other roster lanes.
-    if let Some(mission) = mission.as_ref() {
-        let use_aircraft_starting_ordnance = options.preflight_stores.is_none()
-            && mission.header.fixed_loadout_suppression as u8 == 0;
-        for slot in 0..sim.player_slots.len() {
-            let vehicle = sim.player_slots[slot].vehicle;
-            let base_rounds = vehicle
-                .default_cannon_rounds
-                .unwrap_or(i64::from(mission.header.cannon_rounds));
-            let rounds = airframe_cannon_rounds(
-                base_rounds,
-                options.ammo_multiplier,
-                sim.tuning.player,
-                vehicle,
-            );
-            sim.set_player_slot_cannon_rounds(slot, rounds);
-            if use_aircraft_starting_ordnance {
-                sim.set_player_slot_ordnance_counts(
-                    slot,
-                    lane_starting_ordnance(&mission.header, vehicle),
-                    sim.mission_efams,
-                    options.ammo_multiplier,
-                );
+    // platform selection makes that insufficient: every lane re-resolves
+    // its own aircraft cannon default or ground weapon table through the
+    // deterministic construction chain. Unlocked non-preflight aircraft
+    // construction normalizes the rocket/Stinger/Hellfire lanes the same
+    // way, which also undoes leakage from the local airframe's workspace
+    // default into other roster lanes.
+    for slot in 0..sim.player_slots.len() {
+        match sim.player_slots[slot].platform {
+            cg_core::PlayerPlatform::Aircraft(vehicle) => {
+                if let Some(mission) = mission.as_ref() {
+                    let base_rounds = vehicle
+                        .default_cannon_rounds
+                        .unwrap_or(i64::from(mission.header.cannon_rounds));
+                    let rounds = airframe_cannon_rounds(
+                        base_rounds,
+                        options.ammo_multiplier,
+                        sim.tuning.player,
+                        vehicle,
+                    );
+                    sim.set_player_slot_cannon_rounds(slot, rounds);
+                    let use_aircraft_starting_ordnance = options.preflight_stores.is_none()
+                        && mission.header.fixed_loadout_suppression as u8 == 0;
+                    if use_aircraft_starting_ordnance {
+                        sim.set_player_slot_ordnance_counts(
+                            slot,
+                            lane_starting_ordnance(&mission.header, vehicle),
+                            sim.mission_efams,
+                            options.ammo_multiplier,
+                        );
+                    }
+                }
+            }
+            cg_core::PlayerPlatform::Ground(ground) => {
+                // Multiplayer ground lanes keep the roster weapon table:
+                // the lobby loadout editor is the oracle's helicopter fit,
+                // and per-lane ground preflight is not part of the START
+                // contract, so no peer's bytes may diverge here.
+                let (weapons, capacity, selected) =
+                    ground_stores(ground, options.ammo_multiplier, sim.tuning.player, None);
+                sim.set_player_slot_weapon_stores(slot, weapons, capacity, selected);
             }
         }
     }
@@ -536,6 +678,7 @@ mod tests {
                 artillery: i64::MAX,
                 wingmen: i64::MAX,
                 sidewinders: i64::MAX,
+                coax: i64::MAX,
             }),
             ..cg_core::VehicleProfile::COMANCHE
         }
@@ -615,5 +758,119 @@ mod tests {
             "the oracle character-byte lane still reads the truncating western cell"
         );
         assert_eq!(terrain_character_world(&terrain, 1 << 19, 0), 0xf0);
+    }
+
+    const TEST_GROUND_WEAPONS: &[cg_core::GroundWeaponProfile] = &[
+        cg_core::GroundWeaponProfile {
+            slot: cg_core::WeaponSlot::Cannon,
+            discharge: cg_core::GroundDischargeKind::Gun1,
+            cadence_ticks: 5,
+            capacity: 300,
+            mounts: &[],
+            muzzle_velocity: 873_810,
+        },
+        cg_core::GroundWeaponProfile {
+            slot: cg_core::WeaponSlot::Rockets,
+            discharge: cg_core::GroundDischargeKind::Gun3,
+            cadence_ticks: 8,
+            capacity: 8,
+            mounts: &[],
+            muzzle_velocity: 873_810,
+        },
+        cg_core::GroundWeaponProfile {
+            slot: cg_core::WeaponSlot::Stingers,
+            discharge: cg_core::GroundDischargeKind::Gun3Guided,
+            cadence_ticks: 56,
+            capacity: 4,
+            mounts: &[],
+            muzzle_velocity: 873_810,
+        },
+    ];
+
+    fn test_ground_profile(loadout: Option<cg_core::GroundLoadoutProfile>) -> cg_core::GroundVehicleProfile {
+        cg_core::GroundVehicleProfile {
+            model_asset: "TEST.AI",
+            dead_model_asset: "DEADTEST.AI",
+            move_verb: "WGUN",
+            chassis: cg_core::GroundChassisKind::Wheeled,
+            hull_override: None,
+            drive: cg_core::GroundDriveProfile {
+                max_forward_speed: 100,
+                max_reverse_speed: 30,
+                acceleration: 1,
+                brake_deceleration: 1,
+                coast_deceleration: 1,
+                steering_rate: 1,
+                steering_angle_limit: 1,
+                pivot_steering: false,
+                invert_reverse_steering: true,
+            },
+            turret: None,
+            weapons: TEST_GROUND_WEAPONS,
+            collision_damage_scale: cg_core::FIXED_ONE,
+            camera_height: 0,
+            camera_forward: 0,
+            camera_eye_lift: None,
+            chase_distance: 0,
+            max_zoom_x100: 400,
+            loadout,
+        }
+    }
+
+    fn stores_bytes(rockets: u8, stingers: u8) -> cg_mission::LoadoutStores {
+        cg_mission::LoadoutStores {
+            rockets,
+            stingers,
+            hellfires: 0,
+            show_efams: false,
+        }
+    }
+
+    #[test]
+    fn ground_loadout_preflight_bytes_override_allowed_lanes() {
+        let profile = test_ground_profile(Some(cg_core::GroundLoadoutProfile {
+            hardpoints: 4,
+            rockets_allowed: true,
+            stingers_allowed: true,
+            hellfires_allowed: false,
+        }));
+        let tuning = cg_core::sim::GroupTuning::stock();
+        // No preflight: the roster table is the whole fit.
+        let (runtime, _, _) = ground_stores(profile, 1.0, tuning, None);
+        assert_eq!(runtime.rockets, 8);
+        assert_eq!(runtime.stingers, 4);
+        // Player fit - all four hardpoints rocket pods: the byte counts
+        // replace the roster capacities exactly.
+        let (runtime, capacity, _) = ground_stores(profile, 1.0, tuning, Some(stores_bytes(16, 0)));
+        assert_eq!(runtime.rockets, 16);
+        assert_eq!(runtime.stingers, 0);
+        assert_eq!(capacity.rockets, 16, "rearm capacity follows the fit");
+        // Cannon lanes are never loadout business.
+        assert_eq!(runtime.cannon, 300);
+    }
+
+    #[test]
+    fn ground_loadout_disallowed_family_bytes_stay_roster_fixed() {
+        let profile = test_ground_profile(Some(cg_core::GroundLoadoutProfile {
+            hardpoints: 8,
+            rockets_allowed: false,
+            stingers_allowed: true,
+            hellfires_allowed: false,
+        }));
+        let tuning = cg_core::sim::GroupTuning::stock();
+        // A tampered rocket byte cannot arm a stinger-only carrier; the
+        // stinger lane still follows the fit.
+        let (runtime, _, _) = ground_stores(profile, 1.0, tuning, Some(stores_bytes(16, 12)));
+        assert_eq!(runtime.rockets, 8, "disallowed family keeps the roster count");
+        assert_eq!(runtime.stingers, 12);
+    }
+
+    #[test]
+    fn ground_without_loadout_ignores_preflight_bytes() {
+        let profile = test_ground_profile(None);
+        let tuning = cg_core::sim::GroupTuning::stock();
+        let (runtime, _, _) = ground_stores(profile, 1.0, tuning, Some(stores_bytes(16, 16)));
+        assert_eq!(runtime.rockets, 8);
+        assert_eq!(runtime.stingers, 4);
     }
 }

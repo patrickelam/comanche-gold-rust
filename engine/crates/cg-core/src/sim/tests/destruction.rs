@@ -812,6 +812,7 @@ fn artillery_barrage_on_collapsing_base_does_not_loop_explosions() {
                 collision: debris4_collision,
                 body_attachments: Vec::new(),
                 turret_attachments: Vec::new(),
+                gun_attachments: Vec::new(),
             },
         );
         let object = sim.objects.get_mut(typed_id).unwrap();

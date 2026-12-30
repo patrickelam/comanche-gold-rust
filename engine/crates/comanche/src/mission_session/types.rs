@@ -162,6 +162,10 @@ pub(crate) struct MissionConfig {
     /// Player aircraft behavioral profile frozen at construction. Mirrors
     /// the sim's construction input for host-side prediction.
     pub(crate) vehicle: cg_core::VehicleProfile,
+    /// Full player platform selection frozen at construction. Ground
+    /// platforms switch input production, prediction, and presentation
+    /// away from every helicopter-specific consumer of `vehicle`.
+    pub(crate) platform: cg_core::PlayerPlatform,
     /// Theater selector for the player aircraft's byte-authored hardpoint
     /// attachment table.
     pub(crate) player_theater: cg_mission::Theater,
@@ -186,6 +190,7 @@ impl MissionConfig {
             weapon_capacity: sim.weapon_capacity,
             player_slot_count: sim.player_slots.len(),
             vehicle: sim.player_vehicle,
+            platform: sim.player_platform,
             player_theater: sim.player_theater,
         }
     }

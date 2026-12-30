@@ -816,3 +816,1620 @@ fn loco_head_captures_route_waypoint_and_advances_chain() {
             "LCAC displacement {lcac} is twice NANU {nanu} within 5%"
         );
     }
+
+// ---- Player-driven ground vehicle scan turn (player-ground-vehicles spec).
+
+fn test_drive_profile(chassis: crate::vehicle::GroundChassisKind) -> crate::vehicle::GroundVehicleProfile {
+    let degrees = cg_mission::oracle_angle_degrees;
+    let max_forward_speed = crate::vehicle::ground_speed_mph(30);
+    crate::vehicle::GroundVehicleProfile {
+        model_asset: "TEST.AI",
+        dead_model_asset: "DEADTEST.AI",
+        move_verb: match chassis {
+            crate::vehicle::GroundChassisKind::Wheeled => "WGUN",
+            crate::vehicle::GroundChassisKind::Tracked => "TNK2",
+        },
+        chassis,
+        hull_override: Some(30),
+        drive: crate::vehicle::GroundDriveProfile {
+            max_forward_speed,
+            max_reverse_speed: crate::vehicle::ground_speed_mph(10),
+            acceleration: (max_forward_speed / 60).max(1),
+            brake_deceleration: (max_forward_speed / 20).max(1),
+            coast_deceleration: (max_forward_speed / 240).max(1),
+            steering_rate: degrees(1) as i32,
+            steering_angle_limit: if chassis == crate::vehicle::GroundChassisKind::Wheeled {
+                degrees(30) as i32
+            } else {
+                // Tracked: the limit lane is the maximum yaw rate per tick.
+                (degrees(1) / 2) as i32
+            },
+            pivot_steering: chassis == crate::vehicle::GroundChassisKind::Tracked,
+            invert_reverse_steering: true,
+        },
+        turret: Some(crate::vehicle::GroundTurretProfile {
+            yaw_min: None,
+            yaw_max: None,
+            pitch_min: -(degrees(10) as i32),
+            pitch_max: degrees(20) as i32,
+            pitch_min_side: None,
+            gun_rest_elevation: 0,
+            yaw_trim_rate: degrees(1) as i32,
+            pitch_trim_rate: (degrees(1) / 2) as i32,
+            lock_on_rate: degrees(2) as i32,
+            center_rate: degrees(2) as i32,
+        }),
+        weapons: &[crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Cannon,
+            discharge: crate::vehicle::GroundDischargeKind::Gun1,
+            cadence_ticks: 4,
+            capacity: 100,
+            mounts: &[],
+            // The oracle 600 ft/s impulse as a plain literal: this array
+            // relies on rvalue static promotion, which a const-fn call
+            // would defeat. `muzzle_velocity_fps(600)` evaluates to the
+            // same 873810.
+            muzzle_velocity: 873_810,
+        }],
+        collision_damage_scale: crate::vehicle::FIXED_ONE,
+        camera_height: 0,
+        camera_forward: 0,
+        camera_eye_lift: None,
+        chase_distance: 0,
+        max_zoom_x100: 173,
+        loadout: None,
+    }
+}
+
+fn spawn_player_ground(
+    sim: &mut Sim,
+    chassis: crate::vehicle::GroundChassisKind,
+) -> (ObjectId, crate::vehicle::GroundVehicleProfile) {
+    let profile = test_drive_profile(chassis);
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let id = sim.objects.spawn_player(object);
+    sim.player = Some(id);
+    sim.configure_ground_vehicle(id, profile.move_verb, 0, 0);
+    (id, profile)
+}
+
+fn drive_inputs(throttle: i32, steering: i32) -> SimInputs {
+    SimInputs {
+        ground: crate::vehicle::GroundControlInput {
+            throttle,
+            steering,
+            ..crate::vehicle::GroundControlInput::default()
+        },
+        ..SimInputs::default()
+    }
+}
+
+#[test]
+fn player_wheeled_drives_forward_and_reverse() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, profile) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+
+    // Full throttle forward: yaw zero faces negative world z.
+    for _ in 0..240 {
+        sim.step(&drive_inputs(1020, 0));
+    }
+    let object = sim.objects.get(player_id).unwrap();
+    assert!(object.z < -1_000_000, "wheeled vehicle advanced forward, z={}", object.z);
+    assert_eq!(object.x, 0, "straight throttle produces no lateral drift");
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert_eq!(
+        ai_state.actual_speed, profile.drive.max_forward_speed,
+        "speed servo reaches the forward rail at sustained full throttle"
+    );
+
+    // Reverse: signed throttle backs the vehicle up (true reverse).
+    let z_before = object.z;
+    for _ in 0..240 {
+        sim.step(&drive_inputs(-1020, 0));
+    }
+    let object = sim.objects.get(player_id).unwrap();
+    assert!(object.z > z_before + 500_000, "reverse recovers ground, z={} vs {z_before}", object.z);
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert_eq!(ai_state.actual_speed, -profile.drive.max_reverse_speed);
+}
+
+#[test]
+fn player_wheeled_brake_stops_and_steering_turns() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    for _ in 0..240 {
+        sim.step(&drive_inputs(1020, 0));
+    }
+    // Held brake bleeds speed far faster than coasting.
+    for _ in 0..30 {
+        sim.step(&SimInputs {
+            ground: crate::vehicle::GroundControlInput {
+                brake: true,
+                ..crate::vehicle::GroundControlInput::default()
+            },
+            ..SimInputs::default()
+        });
+    }
+    assert_eq!(
+        sim.ground_ai_state(player_id).unwrap().actual_speed,
+        0,
+        "brake brings the vehicle to a full stop"
+    );
+
+    // Steering while moving forward bends the heading away from straight.
+    for _ in 0..120 {
+        sim.step(&drive_inputs(1020, 1020));
+    }
+    let object = sim.objects.get(player_id).unwrap();
+    assert_ne!(object.yaw, 0, "steering input turns the hull, yaw={:#x}", object.yaw);
+    assert_ne!(object.x, 0, "the arc produces lateral displacement");
+}
+
+#[test]
+fn player_tracked_pivots_in_place() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    let start_x = sim.objects.get(player_id).unwrap().x;
+    let start_z = sim.objects.get(player_id).unwrap().z;
+    // Zero throttle with steering: the pivot-steering tracked chassis
+    // spins without translating.
+    for _ in 0..60 {
+        sim.step(&drive_inputs(0, 1020));
+    }
+    let object = sim.objects.get(player_id).unwrap();
+    assert_ne!(object.yaw, 0, "tracked pivot steering yaws at zero speed");
+    assert_eq!((object.x, object.z), (start_x, start_z), "pivot does not translate");
+}
+
+#[test]
+fn player_tracked_reverse_inverts_steering_demand() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    // Back up with right steering held: the yaw-rate demand inverts
+    // relative to the same input going forward.
+    for _ in 0..120 {
+        sim.step(&drive_inputs(-1020, 1020));
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert!(ai_state.actual_speed < 0, "vehicle is reversing");
+    assert!(
+        ai_state.actual_turn < 0,
+        "reverse inverts the positive steering input negative, turn={}",
+        ai_state.actual_turn
+    );
+    // Rolling forward again restores the direct mapping.
+    for _ in 0..240 {
+        sim.step(&drive_inputs(1020, 1020));
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert!(ai_state.actual_speed > 0, "vehicle is rolling forward");
+    assert!(ai_state.actual_turn > 0, "forward steering is uninverted");
+}
+
+#[test]
+fn player_tracked_light_reverse_never_inverts_the_pivot() {
+    // Inversion-hysteresis regression: a stationary pivot with the stick
+    // a hair off center creeps the hull backward at walking speed, and
+    // that creep must not flip the steering sign. Light reverse input
+    // (~10% stick, settling near -1mph) never reaches the 2.5mph engage
+    // threshold, so the pivot keeps the forward meaning throughout.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    for _ in 0..300 {
+        sim.step(&drive_inputs(-100, 1020));
+        let ai_state = sim.ground_ai_state(player_id).unwrap();
+        assert!(
+            ai_state.actual_turn > 0,
+            "light reverse creep never inverts the pivot, speed={} turn={}",
+            ai_state.actual_speed,
+            ai_state.actual_turn
+        );
+    }
+    // Genuine backing still inverts: push the throttle fully back and the
+    // demand flips once the vehicle is really moving.
+    for _ in 0..120 {
+        sim.step(&drive_inputs(-1020, 1020));
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert!(
+        ai_state.actual_turn < 0,
+        "full reverse still inverts once genuinely backing, turn={}",
+        ai_state.actual_turn
+    );
+    // And the release arrives before the full stop: coasting back down
+    // with the stick centered restores the forward meaning at -1mph.
+    for _ in 0..600 {
+        sim.step(&drive_inputs(0, 1020));
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert!(
+        ai_state.actual_turn > 0,
+        "the inversion releases on the coast back to a stop, speed={} turn={}",
+        ai_state.actual_speed,
+        ai_state.actual_turn
+    );
+}
+
+#[test]
+fn player_turret_manual_slew_and_recenter() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    // Manual yaw input slews the absolute turret command.
+    for _ in 0..20 {
+        sim.step(&SimInputs {
+            ground: crate::vehicle::GroundControlInput {
+                turret_yaw: 1020,
+                ..crate::vehicle::GroundControlInput::default()
+            },
+            ..SimInputs::default()
+        });
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    assert_ne!(ai_state.desired_turret_yaw, 0, "manual input slews the desired turret yaw");
+    assert_ne!(ai_state.actual_turret_yaw, 0, "the servo chases the command");
+    // Recenter walks the command back toward the hull centerline.
+    for _ in 0..200 {
+        sim.step(&SimInputs {
+            ground: crate::vehicle::GroundControlInput {
+                recenter_turret: true,
+                ..crate::vehicle::GroundControlInput::default()
+            },
+            ..SimInputs::default()
+        });
+    }
+    let ai_state = sim.ground_ai_state(player_id).unwrap();
+    let residual = ai_state.desired_turret_yaw as i32;
+    assert!(
+        residual.unsigned_abs() < (cg_mission::oracle_angle_degrees(3)),
+        "recenter returns the command near zero, got {residual:#x}"
+    );
+}
+
+#[test]
+fn player_ground_fire_consumes_ammo_and_spawns_discharge() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    sim.weapons.cannon = 10;
+    sim.weapon_capacity.cannon = 10;
+    sim.selected_weapon = WeaponSlot::Cannon;
+    for _ in 0..8 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+    }
+    assert!(
+        sim.objects.iter().any(|object| object.behavior == Behavior::Bullet),
+        "trigger fire spawns the ground discharge projectile"
+    );
+    assert!(
+        sim.weapons.cannon < 10,
+        "each accepted shot consumes one round, cannon={}",
+        sim.weapons.cannon
+    );
+    assert!(
+        sim.ordnance_owners.values().any(|&owner| owner == player_id.index),
+        "the discharge carries the player ownership link"
+    );
+}
+
+#[test]
+fn player_ground_cannon_release_does_not_drain_banked_quanta_as_a_burst() {
+    // Keyboard auto-repeat delivers multiple press events per tick while
+    // the trigger is held, banking nibble quanta. The oracle cannon-family
+    // split clears ALL banked quanta per accepted shot, so releasing the
+    // trigger must stop the stream within one cadence instead of draining
+    // the bank as a phantom burst (the 17-round playtest defect).
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (_player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    sim.weapons.cannon = 300;
+    sim.weapon_capacity.cannon = 300;
+    sim.selected_weapon = WeaponSlot::Cannon;
+    // Heavy auto-repeat: three press events per tick for half a second.
+    for _ in 0..30 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 3,
+            ..SimInputs::default()
+        });
+    }
+    let rounds_at_release = sim.weapons.cannon;
+    assert!(
+        300 - rounds_at_release < 30,
+        "cannon fires at most once per cadence window regardless of banked quanta, consumed={}",
+        300 - rounds_at_release,
+    );
+    // Release: the stream dies immediately, no phantom burst.
+    for _ in 0..64 {
+        sim.step(&SimInputs::default());
+    }
+    let drained_after_release = rounds_at_release - sim.weapons.cannon;
+    assert!(
+        drained_after_release <= 1,
+        "at most one in-flight cadence acceptance after release, drained={drained_after_release}",
+    );
+}
+
+#[test]
+fn player_ground_uses_packed_frame_input_when_present() {
+    // The multiplayer/replay path: packed oracle bytes decode ahead of the
+    // semantic channel, so lockstep peers all consume identical input.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    let mut frame = crate::replay::OracleControlFrame::new([0; 8]);
+    frame.set_ground_control_input(crate::vehicle::GroundControlInput {
+        throttle: 1016,
+        ..crate::vehicle::GroundControlInput::default()
+    });
+    // Semantic input says reverse; the packed frame must win.
+    for _ in 0..240 {
+        sim.step(&SimInputs {
+            oracle_control: Some(frame),
+            ground: crate::vehicle::GroundControlInput {
+                throttle: -1020,
+                ..crate::vehicle::GroundControlInput::default()
+            },
+            ..SimInputs::default()
+        });
+    }
+    assert!(
+        sim.objects.get(player_id).unwrap().z < -500_000,
+        "the packed forward throttle drives the vehicle forward"
+    );
+}
+
+#[test]
+fn player_ground_collision_blocks_and_stops_the_vehicle() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    // Collidable victim vehicle parked ahead on the driving line.
+    let mut blocker = ground_vehicle(0, 0x02);
+    blocker.z = -3_000_000;
+    blocker.hull = 500;
+    let blocker_id = sim.objects.spawn(blocker);
+    // Drive straight at it far longer than the approach requires.
+    for _ in 0..600 {
+        sim.step(&drive_inputs(1020, 0));
+    }
+    let player = sim.objects.get(player_id).unwrap();
+    let victim = sim.objects.get(blocker_id).unwrap();
+    assert!(
+        player.z > victim.z,
+        "positional separation never lets the player pass through: player z={} victim z={}",
+        player.z,
+        victim.z,
+    );
+    // Continued contact bleeds the speed lane toward zero even at full
+    // throttle - the vehicle pushes against the blocker instead of
+    // driving through it.
+    assert!(
+        sim.ground_ai_state(player_id).unwrap().actual_speed.abs() < 200,
+        "contact bleeds the speed lane, speed={}",
+        sim.ground_ai_state(player_id).unwrap().actual_speed,
+    );
+}
+
+#[test]
+fn player_ground_collision_with_tall_building_never_teleports() {
+    // Real mission structures register 3DO collision geometry whose coarse
+    // radius is height-inflated far beyond the horizontal cylinder. When
+    // the separation math measured penetration against the coarse radii,
+    // first horizontal contact read as an instant multi-foot deep overlap
+    // and the resolution teleported the vehicle - the collision "bounce"
+    // playtesters reported. This test registers exactly that tall-building
+    // profile and pins per-tick displacement to driving scale.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    let mut blocker = ground_vehicle(0, 0x02);
+    blocker.z = -8_000_000;
+    blocker.x = 300_000;
+    blocker.hull = 5000;
+    blocker.behavior = Behavior::Structure;
+    let blocker_id = sim.objects.spawn(blocker);
+    let foot = 87_381i64;
+    let collision = crate::sim::CollisionProfile {
+        // Tall narrow tower: coarse radius is dominated by height while
+        // the horizontal cylinder is the actual footprint.
+        coarse_radius: 60 * foot,
+        horizontal_radius: 10 * foot,
+        lower_extent: -2 * foot,
+        upper_extent: 50 * foot,
+        half_length: 10 * foot,
+        half_width: 10 * foot,
+    };
+    let mut registration = test_registration(MoveFamily::Other, None);
+    registration.collision = collision;
+    registration.upper_extent = collision.upper_extent;
+    sim.register_object_type(blocker_id, registration);
+    let mut max_jump = 0i64;
+    let mut last = sim.objects.get(player_id).map(|o| (o.x, o.z)).unwrap();
+    for _tick in 0..600 {
+        sim.step(&drive_inputs(1020, 0));
+        let pos = sim.objects.get(player_id).map(|o| (o.x, o.z)).unwrap();
+        let jump = (pos.0 - last.0).abs() + (pos.1 - last.1).abs();
+        if jump > max_jump {
+            max_jump = jump;
+        }
+        last = pos;
+    }
+    // The 30mph test profile travels about 64k units per tick; separation
+    // adds at most the same-order correction. Anything near a foot-scale
+    // multiple of the coarse-radius mismatch (50ft here, ~4.3M units) is
+    // the teleport defect.
+    assert!(
+        max_jump < 250_000,
+        "per-tick displacement stays at driving scale through the contact, max={max_jump}",
+    );
+    let player = sim.objects.get(player_id).unwrap();
+    let victim = sim.objects.get(blocker_id).unwrap();
+    assert!(
+        player.z > victim.z,
+        "the player never passes through the building: player z={} victim z={}",
+        player.z,
+        victim.z,
+    );
+}
+
+#[test]
+fn player_ground_driving_alongside_long_hull_does_not_false_collide() {
+    // The oracle cylinder inflates every hull to a circle of its longest
+    // half-extent: driving parallel alongside a tank, within a half-length
+    // of its flank but clear of its actual width, must not register
+    // contact. This is the oriented-rectangle refinement of the player
+    // ground collision resolver.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, profile) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    // Give the player realistic narrow box facts instead of the fallback
+    // square: the subject enters the test through its narrow half-extent.
+    let foot = 87_381i64;
+    let mut player_registration = test_registration(MoveFamily::GroundVehicle, None);
+    player_registration.collision = crate::sim::CollisionProfile {
+        coarse_radius: 10 * foot,
+        horizontal_radius: 10 * foot,
+        lower_extent: -foot,
+        upper_extent: 8 * foot,
+        half_length: 10 * foot,
+        half_width: 4 * foot,
+    };
+    sim.register_object_type(player_id, player_registration);
+    // Long hull parked on a parallel line, same heading (yaw zero): its
+    // half-length reaches well past the player's driving line while its
+    // half-width stays clear.
+    let mut blocker = ground_vehicle(0, 0x02);
+    blocker.z = -3_000_000;
+    blocker.x = 1_400_000; // ~16ft lateral separation
+    blocker.hull = 5000;
+    blocker.behavior = Behavior::Vehicle;
+    let blocker_id = sim.objects.spawn(blocker);
+    let mut victim_registration = test_registration(MoveFamily::GroundVehicle, None);
+    victim_registration.collision = crate::sim::CollisionProfile {
+        // T-80 proportions: the circular radius is the gun-forward
+        // half-length; the flank is far narrower.
+        coarse_radius: 16 * foot,
+        horizontal_radius: 16 * foot,
+        lower_extent: -foot,
+        upper_extent: 8 * foot,
+        half_length: 16 * foot,
+        half_width: 6 * foot,
+    };
+    sim.register_object_type(blocker_id, victim_registration);
+    // Drive the full length of the victim: box clearance is 16ft - (6+4)ft
+    // = 6ft clear, while the circular test would overlap by feet.
+    for _ in 0..400 {
+        sim.step(&drive_inputs(1020, 0));
+    }
+    let player = sim.objects.get(player_id).unwrap();
+    assert_eq!(
+        player.x, 0,
+        "no lateral separation displacement while driving clear of the flank, x={}",
+        player.x
+    );
+    assert!(
+        player.z < -8_000_000,
+        "the drive is uninterrupted past the victim, z={}",
+        player.z
+    );
+    assert_eq!(
+        sim.ground_ai_state(player_id).unwrap().actual_speed,
+        profile.drive.max_forward_speed,
+        "no contact speed bleed on the clear pass"
+    );
+}
+
+#[test]
+fn player_ground_collision_damage_pulse_hits_both_hulls() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Wheeled);
+    // Deep overlap on spawn: the victim sits inside the player's coarse
+    // radius, so the first scan tick penetrates past half the victim
+    // radius and the cadence gate (tick+1)&3==0 decides the pulse.
+    let mut blocker = ground_vehicle(0, 0x02);
+    blocker.z = -1000;
+    blocker.hull = 500;
+    let blocker_id = sim.objects.spawn(blocker);
+    let player_hull = sim.objects.get(player_id).unwrap().hull;
+    // Align the master tick so the first scan is a damage cadence tick.
+    sim.tick = 3;
+    sim.step(&drive_inputs(0, 0));
+    assert!(
+        sim.objects.get(player_id).unwrap().hull < player_hull,
+        "the deep-contact pulse damages the player hull"
+    );
+    assert!(
+        sim.objects.get(blocker_id).unwrap().hull < 500,
+        "the same pulse damages the victim hull"
+    );
+    // The first separation resolves most of the overlap.
+    let player = sim.objects.get(player_id).unwrap();
+    let victim = sim.objects.get(blocker_id).unwrap();
+    let separation = (player.z - victim.z).abs() + (player.x - victim.x).abs();
+    assert!(separation > 500, "positional separation displaces the player out of the victim");
+}
+
+#[test]
+fn player_ground_turret_follows_the_locked_target() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    // Targetable enemy vehicle straight ahead (oracle forward at yaw zero
+    // is negative world z).
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = -1_000_000;
+    victim.hull = 500;
+    let victim_id = sim.objects.spawn(victim);
+    register_target_visibility(&mut sim, victim_id, 0x200_000);
+    // Acquisition itself is the platform-neutral oracle scan (the
+    // helicopter suite covers it); install the lock directly so this test
+    // isolates the follow solution.
+    sim.current_target = Some(victim_id);
+    // Straight ahead: the hull-relative baseline solution sits near zero.
+    for _ in 0..4 {
+        sim.step(&SimInputs::default());
+    }
+    let centered = sim.ground_ai_state(player_id).unwrap().desired_turret_yaw as i32;
+    assert!(
+        centered.unsigned_abs() < cg_mission::oracle_angle_degrees(5),
+        "locked target dead ahead centers the desired turret yaw, got {centered:#x}"
+    );
+    // Yaw the hull right by an eighth-turn. The follow solution must swing
+    // the hull-relative desired yaw back the other way so the turret keeps
+    // pointing at the target.
+    sim.objects.get_mut(player_id).unwrap().yaw = cg_mission::oracle_angle_degrees(45);
+    sim.step(&SimInputs::default());
+    let swung = sim.ground_ai_state(player_id).unwrap().desired_turret_yaw as i32;
+    assert!(
+        swung < -(cg_mission::oracle_angle_degrees(30) as i32),
+        "hull rotation swings the follow solution opposite, got {swung:#x}"
+    );
+}
+
+#[test]
+fn player_ground_slow_cadence_weapon_fires_immediately_then_spaces() {
+    // Cadence is a spacing measure from the last accepted discharge, not
+    // an absolute phase window: the first trigger press must fire on the
+    // spot even for a 48-tick ATGM cadence, and held fire must not
+    // re-open until the spacing elapses.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Stingers,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3Guided,
+            cadence_ticks: 48,
+            capacity: 8,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    sim.weapons.stingers = 8;
+    sim.weapon_capacity.stingers = 8;
+    sim.selected_weapon = WeaponSlot::Stingers;
+    // Misalign the master tick so an absolute-phase gate at cadence 48
+    // would hold the first shot dozens of ticks out.
+    sim.tick = 7;
+    sim.step(&SimInputs {
+        trigger: true,
+        trigger_events: 1,
+        ..SimInputs::default()
+    });
+    assert_eq!(
+        sim.weapons.stingers, 7,
+        "the first press fires immediately regardless of phase"
+    );
+    // Held trigger: no second discharge inside the 48-tick spacing.
+    for _ in 0..30 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+    }
+    assert_eq!(
+        sim.weapons.stingers, 7,
+        "held fire respects the cadence spacing, stingers={}",
+        sim.weapons.stingers
+    );
+    for _ in 0..30 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+    }
+    assert_eq!(
+        sim.weapons.stingers, 6,
+        "the spacing re-opens after the roster cadence"
+    );
+}
+
+#[test]
+fn player_ground_trigger_presses_during_reload_are_not_queued() {
+    // Discrete trigger presses while the cadence is closed must be
+    // dropped, not banked: a press inside the reload window that queues
+    // up and fires silently when the spacing opens reads as a phantom
+    // second shot the driver never asked for.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Stingers,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3Guided,
+            cadence_ticks: 48,
+            capacity: 8,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    sim.weapons.stingers = 8;
+    sim.weapon_capacity.stingers = 8;
+    sim.selected_weapon = WeaponSlot::Stingers;
+    // First press: fires immediately.
+    sim.step(&SimInputs { trigger: true, trigger_events: 1, ..SimInputs::default() });
+    assert_eq!(sim.weapons.stingers, 7);
+    // Press and release inside the reload window.
+    sim.step(&SimInputs { trigger: true, trigger_events: 1, ..SimInputs::default() });
+    sim.step(&SimInputs::default());
+    // Well past the cadence with no further input: the reloaded weapon
+    // must NOT discharge the queued press.
+    for _ in 0..60 {
+        sim.step(&SimInputs::default());
+    }
+    assert_eq!(
+        sim.weapons.stingers, 7,
+        "a press during reload is dropped, never queued, stingers={}",
+        sim.weapons.stingers
+    );
+}
+
+#[test]
+fn player_ground_composite_loadout_fires_cannon_and_guided_missile() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    // Composite table mirroring the BMP-2 roster: autocannon on the Cannon
+    // lane plus a GUN3 guided-missile entry on the Stingers lane.
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Cannon,
+            discharge: crate::vehicle::GroundDischargeKind::Gun1,
+            cadence_ticks: 4,
+            capacity: 100,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Stingers,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3Guided,
+            cadence_ticks: 4,
+            capacity: 4,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    // Targetable victim for the missile lock.
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = -1_000_000;
+    victim.hull = 500;
+    let victim_id = sim.objects.spawn(victim);
+    register_target_visibility(&mut sim, victim_id, 0x200_000);
+    sim.current_target = Some(victim_id);
+
+    // Cannon lane: trigger fire spawns the direct-fire tracer.
+    sim.weapons.cannon = 10;
+    sim.weapon_capacity.cannon = 10;
+    sim.selected_weapon = WeaponSlot::Cannon;
+    for _ in 0..8 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+    }
+    assert!(
+        sim.objects.iter().any(|object| object.behavior == Behavior::Bullet),
+        "the cannon entry fires the GUN1 tracer family"
+    );
+    assert!(sim.weapons.cannon < 10, "cannon fire consumes cannon rounds");
+
+    // Missile lane: selecting Stingers switches the discharge to the
+    // guided-missile branch riding the player target lock.
+    sim.weapons.stingers = 2;
+    sim.weapon_capacity.stingers = 2;
+    sim.selected_weapon = WeaponSlot::Stingers;
+    let mut guidance_installed = false;
+    for _ in 0..8 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+        // Inspect at the spawn tick itself: the test vehicle has no
+        // mount-table registration, so the missile starts at terrain level
+        // and can finish its flight within the burst window - a dead
+        // missile retires its guidance state into the retired table.
+        if sim.objects.iter().any(|object| object.behavior == Behavior::Stinger) {
+            guidance_installed =
+                !sim.missile_states.is_empty() || !sim.retired_missile_states.is_empty();
+            break;
+        }
+    }
+    assert!(
+        sim.objects.iter().any(|object| object.behavior == Behavior::Stinger),
+        "the missile entry fires the GUN3 guided branch"
+    );
+    assert!(
+        sim.weapons.stingers < 2,
+        "missile fire consumes the Stingers lane, stingers={}",
+        sim.weapons.stingers
+    );
+    assert!(
+        guidance_installed,
+        "the guided constructor installs missile guidance state"
+    );
+}
+
+#[test]
+fn player_ground_enhanced_rockets_capture_the_live_lock() {
+    // Enhanced-rockets regression: the ground fire path must register the
+    // projectile in the rocket-guidance table exactly like the helicopter
+    // acceptance lane. Without the registration the round flies ballistic
+    // regardless of the enhancement toggle and the player lock.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([crate::vehicle::GroundWeaponProfile {
+        slot: WeaponSlot::Rockets,
+        discharge: crate::vehicle::GroundDischargeKind::Gun3,
+        cadence_ticks: 4,
+        capacity: 8,
+        mounts: &[],
+        muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+    }]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    super::register_turret_vehicle_type(&mut sim, player_id);
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = -1_000_000;
+    victim.hull = 500;
+    let victim_id = sim.objects.spawn(victim);
+    register_target_visibility(&mut sim, victim_id, 0x200_000);
+    sim.current_target = Some(victim_id);
+    sim.enhanced_rockets = true;
+    sim.weapons.rockets = 8;
+    sim.weapon_capacity.rockets = 8;
+    sim.selected_weapon = WeaponSlot::Rockets;
+
+    let mut saw_rocket = false;
+    let mut guidance_seen = false;
+    for _ in 0..12 {
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            ..SimInputs::default()
+        });
+        // Inspect at the spawn tick itself: a dead rocket retires its
+        // guidance entry, so the lock capture is only observable while the
+        // round lives.
+        if sim
+            .objects
+            .iter()
+            .any(|object| object.behavior == Behavior::Projectile)
+        {
+            saw_rocket = true;
+            guidance_seen = sim.rocket_guidance.values().any(|target| *target == victim_id);
+            if guidance_seen {
+                break;
+            }
+        }
+    }
+    assert!(saw_rocket, "the rockets entry fires the unguided GUN3 branch");
+    assert!(
+        guidance_seen,
+        "enhanced rockets capture the firing lane's live lock for ground vehicles"
+    );
+    assert!(sim.weapons.rockets < 8, "rocket fire consumes the Rockets lane");
+}
+
+#[test]
+fn player_ground_weapon_cycle_visits_only_table_entries() {
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Cannon,
+            discharge: crate::vehicle::GroundDischargeKind::Gun1,
+            cadence_ticks: 4,
+            capacity: 100,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Stingers,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3Guided,
+            cadence_ticks: 4,
+            capacity: 4,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    sim.selected_weapon = WeaponSlot::Cannon;
+    // Forward cycle skips Rockets (no table entry) and lands on Stingers.
+    sim.step(&SimInputs { weapon_cycle: 1, ..SimInputs::default() });
+    assert_eq!(sim.selected_weapon, WeaponSlot::Stingers);
+    // Another forward cycle wraps back to Cannon - the only two entries.
+    sim.step(&SimInputs { weapon_cycle: 1, ..SimInputs::default() });
+    assert_eq!(sim.selected_weapon, WeaponSlot::Cannon);
+    // Direct selection of a slot with no table entry is rejected.
+    sim.step(&SimInputs { weapon_select: Some(WeaponSlot::Rockets), ..SimInputs::default() });
+    assert_eq!(sim.selected_weapon, WeaponSlot::Cannon);
+}
+
+#[test]
+fn player_ground_locked_cannon_arc_strikes_the_victim() {
+    // Ballistic lock-on regression: the aim solution must reference the
+    // true muzzle altitude from the mount-transform chain, not the
+    // collision profile's upper extent. Referencing the hull top cancels
+    // most of the drop compensation at cannon range and the arc falls
+    // into the dirt well short of the victim.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    // Realistic mount tables and collision heights on the shooter.
+    super::register_turret_vehicle_type(&mut sim, player_id);
+    // Victim 600 feet ahead with realistic vertical extents: lower -2ft,
+    // upper +6ft, so the aim centre sits 2ft above the origin.
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = -i64::from(cg_mission::position_units_for_feet(600));
+    victim.hull = 5000;
+    let victim_id = sim.objects.spawn(victim);
+    let ft = i64::from(cg_mission::position_units_for_feet(1));
+    {
+        let collision = crate::sim::CollisionProfile {
+            coarse_radius: 10 * ft,
+            horizontal_radius: 10 * ft,
+            lower_extent: -2 * ft,
+            upper_extent: 6 * ft,
+            half_length: 10 * ft,
+            half_width: 5 * ft,
+        };
+        sim.register_object_type(victim_id, crate::sim::ObjectTypeRegistration {
+            type_index: 30,
+            family: cg_mission::MoveFamily::GroundVehicle,
+            flags: 0x42,
+            hit_points: 50,
+            object_class: 0,
+            dead: None,
+            upper_extent: collision.upper_extent,
+            collision,
+            body_attachments: Vec::new(),
+            turret_attachments: Vec::new(),
+            gun_attachments: Vec::new(),
+        });
+    }
+    sim.current_target = Some(victim_id);
+    sim.selected_weapon = WeaponSlot::Cannon;
+    sim.weapons.cannon = 500;
+    // Converge the turret, then fire one shot and trace the round.
+    for _ in 0..200 {
+        sim.step(&SimInputs::default());
+    }
+    sim.step(&SimInputs { trigger: true, trigger_events: 1, ..SimInputs::default() });
+    let bullet_id = sim
+        .objects
+        .iter_indexed()
+        .find(|(_, object)| object.behavior == crate::object::Behavior::Bullet)
+        .map(|(index, object)| crate::object::ObjectId { index, generation: object.generation })
+        .expect("a tracer spawns on the first accepted shot");
+    // The arc must carry the round up off the muzzle line: the victim's
+    // centre is below the muzzle here, so any apex above the spawn
+    // altitude can only come from the ballistic compensation.
+    let spawn_alt = sim.objects.get(bullet_id).unwrap().alt;
+    let mut apex_alt = spawn_alt;
+    for _ in 0..200 {
+        sim.step(&SimInputs::default());
+        let Some(round) = sim.objects.get(bullet_id) else {
+            break;
+        };
+        apex_alt = apex_alt.max(round.alt);
+    }
+    assert!(
+        apex_alt > spawn_alt,
+        "the compensated arc rises above the muzzle line before dropping on the victim"
+    );
+    let victim_hull = sim.objects.get(victim_id).map(|object| object.hull).unwrap_or(0);
+    assert!(
+        victim_hull < 5000,
+        "the locked cannon arc carries the round into the victim, hull={victim_hull}"
+    );
+}
+
+#[test]
+fn player_ground_locked_rockets_aim_flat_at_the_target() {
+    // Rocket lock-on regression: rockets cover the distance under thrust,
+    // so the aim solution must not carry the cannon's ballistic lob. On
+    // level ground against a same-height victim the barrel should settle
+    // within a degree of the geometric line to the target centre.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Cannon,
+            discharge: crate::vehicle::GroundDischargeKind::Gun1,
+            cadence_ticks: 4,
+            capacity: 100,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Rockets,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3,
+            cadence_ticks: 4,
+            capacity: 40,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    super::register_turret_vehicle_type(&mut sim, player_id);
+    // Victim 600 feet ahead at the same altitude, centre 2ft above origin.
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = -i64::from(cg_mission::position_units_for_feet(600));
+    victim.hull = 5000;
+    let victim_id = sim.objects.spawn(victim);
+    let ft = i64::from(cg_mission::position_units_for_feet(1));
+    {
+        let collision = crate::sim::CollisionProfile {
+            coarse_radius: 10 * ft,
+            horizontal_radius: 10 * ft,
+            lower_extent: -2 * ft,
+            upper_extent: 6 * ft,
+            half_length: 10 * ft,
+            half_width: 5 * ft,
+        };
+        sim.register_object_type(victim_id, crate::sim::ObjectTypeRegistration {
+            type_index: 30,
+            family: cg_mission::MoveFamily::GroundVehicle,
+            flags: 0x42,
+            hit_points: 50,
+            object_class: 0,
+            dead: None,
+            upper_extent: collision.upper_extent,
+            collision,
+            body_attachments: Vec::new(),
+            turret_attachments: Vec::new(),
+            gun_attachments: Vec::new(),
+        });
+    }
+    sim.current_target = Some(victim_id);
+    sim.selected_weapon = WeaponSlot::Rockets;
+    sim.weapons.rockets = 40;
+    for _ in 0..400 {
+        sim.step(&SimInputs::default());
+    }
+    let state = sim.ground_ai_state(player_id).unwrap();
+    let settle_pitch = state.actual_turret_pitch as i32;
+    let limit = cg_mission::oracle_angle_degrees(2) as i32;
+    eprintln!(
+        "settled joint pitch = {settle_pitch:#x} ({:.2} deg), desired = {:#x}",
+        cg_mission::oracle_angle_degrees_signed(settle_pitch as u32),
+        state.desired_turret_pitch,
+    );
+    assert!(
+        settle_pitch.unsigned_abs() < limit as u32,
+        "rocket lock-on settles within 2 degrees of the direct line, got {settle_pitch:#x}"
+    );
+}
+
+#[test]
+fn player_ground_encode_decode_roundtrip() {
+    let input = crate::vehicle::GroundControlInput {
+        throttle: 1016,
+        steering: -1016,
+        turret_yaw: 512,
+        turret_pitch: -256,
+        brake: true,
+        recenter_turret: true,
+    };
+    let mut frame = crate::replay::OracleControlFrame::new([0; 8]);
+    frame.set_ground_control_input(input);
+    let decoded = frame.ground_control_input();
+    assert_eq!(decoded.throttle, input.throttle - input.throttle % 8);
+    assert_eq!(decoded.steering, input.steering);
+    assert_eq!(decoded.turret_yaw, input.turret_yaw);
+    assert_eq!(decoded.turret_pitch, input.turret_pitch);
+    assert!(decoded.brake && decoded.recenter_turret);
+    // A special-command frame carries no axes.
+    let mut command_frame = crate::replay::OracleControlFrame::new([0xff; 8]);
+    command_frame.bytes[5] = 1;
+    assert_eq!(
+        command_frame.ground_control_input(),
+        crate::vehicle::GroundControlInput::default(),
+        "command packets decode to neutral ground input"
+    );
+}
+
+#[test]
+fn turret_depression_limit_relaxes_over_the_flanks() {
+    let degrees = cg_mission::oracle_angle_degrees;
+    // Centerline -5deg, flank -15deg: forward must clamp near the shallow
+    // limit, abeam near the deep one, and the pure unit interpolation must
+    // be monotone in between.
+    let turret = crate::vehicle::GroundTurretProfile {
+        yaw_min: None,
+        yaw_max: None,
+        pitch_min: -(degrees(5) as i32),
+        pitch_max: degrees(20) as i32,
+        pitch_min_side: Some(-(degrees(15) as i32)),
+        gun_rest_elevation: 0,
+        yaw_trim_rate: degrees(1) as i32,
+        pitch_trim_rate: (degrees(1) / 2) as i32,
+        lock_on_rate: degrees(2) as i32,
+        center_rate: degrees(2) as i32,
+    };
+    // CORDIC sine carries sub-unit rounding residue, so exact equality is
+    // never required - the rails are pinned within a handful of 2^-32-turn
+    // units.
+    assert!((turret.effective_pitch_min(0) + degrees(5) as i32).unsigned_abs() < 64);
+    assert!((turret.effective_pitch_min(degrees(180) as i32) + degrees(5) as i32).unsigned_abs() < 64);
+    let abeam = turret.effective_pitch_min(degrees(90) as i32);
+    assert!(
+        (abeam - (-(degrees(15) as i32))).unsigned_abs() < degrees(1),
+        "abeam depression reaches the flank limit within rounding, got {abeam:#x}"
+    );
+    let forty_five = turret.effective_pitch_min(degrees(45) as i32);
+    assert!(
+        forty_five < -(degrees(5) as i32) && forty_five > -(degrees(15) as i32),
+        "half-azimuth interpolates strictly between the rails, got {forty_five:#x}"
+    );
+
+    // Sim-level pin: manual pitch-down input clamps at the shallow rail
+    // while the barrel points forward, then sinks deeper once the turret
+    // is slewed abeam.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    let mut turret_profile = profile.turret.unwrap();
+    turret_profile.pitch_min = -(degrees(5) as i32);
+    turret_profile.pitch_min_side = Some(-(degrees(15) as i32));
+    profile.turret = Some(turret_profile);
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    let slew = |turret_yaw: i32, turret_pitch: i32| SimInputs {
+        ground: crate::vehicle::GroundControlInput {
+            turret_yaw,
+            turret_pitch,
+            ..crate::vehicle::GroundControlInput::default()
+        },
+        ..SimInputs::default()
+    };
+    for _ in 0..400 {
+        sim.step(&slew(0, -1020));
+    }
+    let forward_pitch = sim.ground_ai_state(player_id).unwrap().desired_turret_pitch;
+    assert!(
+        (forward_pitch + degrees(5) as i32).unsigned_abs() < degrees(1),
+        "forward depression clamps at the centerline rail, got {forward_pitch:#x}"
+    );
+    for _ in 0..1200 {
+        sim.step(&slew(1020, -1020));
+    }
+    let state = sim.ground_ai_state(player_id).unwrap();
+    assert!(
+        state.desired_turret_pitch < -(degrees(10) as i32),
+        "slewed abeam the barrel depresses well past the centerline rail, got {:#x}",
+        state.desired_turret_pitch
+    );
+}
+
+/// Spawn one player ground vehicle whose type registration carries zeroed
+/// hull/turret attachments plus the given gun-part attachment table, armed
+/// with the given weapon profile. Returns the player id.
+fn spawn_muzzled_player(
+    sim: &mut Sim,
+    gun_attachments: Vec<[i32; 3]>,
+    weapons: &'static [crate::vehicle::GroundWeaponProfile],
+    pitch_max_degrees: u32,
+) -> ObjectId {
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    let mut turret_profile = profile.turret.unwrap();
+    turret_profile.pitch_max = cg_mission::oracle_angle_degrees(pitch_max_degrees) as i32;
+    profile.turret = Some(turret_profile);
+    profile.weapons = weapons;
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    object.x = 0;
+    object.z = 0;
+    object.yaw = 0;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    let collision = crate::sim::CollisionProfile::fallback(Behavior::Vehicle);
+    sim.register_object_type(player_id, crate::sim::ObjectTypeRegistration {
+        type_index: 40,
+        family: cg_mission::MoveFamily::GroundVehicle,
+        flags: 0x42,
+        hit_points: 50,
+        object_class: 0,
+        dead: None,
+        upper_extent: collision.upper_extent,
+        collision,
+        body_attachments: vec![[0, 0, 0]],
+        turret_attachments: vec![[0, 0, 0]],
+        gun_attachments,
+    });
+    sim.weapons.cannon = 500;
+    sim.weapon_capacity.cannon = 500;
+    sim.selected_weapon = WeaponSlot::Cannon;
+    player_id
+}
+
+/// Fire single cannon shots across `steps` ticks, collecting every newly
+/// appeared bullet's position keyed by the tick it first showed up.
+/// Fire single cannon presses across `steps` ticks, capturing one bullet
+/// position per accepted shot (keyed on ammunition consumption, immune to
+/// tracer lifespan and arena-slot reuse).
+fn collect_bullet_positions(sim: &mut Sim, steps: usize) -> Vec<(i64, i64, i64)> {
+    let mut seen: Vec<(i64, i64, i64)> = Vec::new();
+    let mut previous_ammo = sim.weapons.cannon;
+    for step in 0..steps {
+        // Single press, fully released in between: no held-trigger term.
+        sim.step(&SimInputs {
+            trigger: step % 3 == 0,
+            trigger_events: if step % 3 == 0 { 1 } else { 0 },
+            ..SimInputs::default()
+        });
+        if sim.weapons.cannon < previous_ammo {
+            previous_ammo = sim.weapons.cannon;
+            if let Some(youngest) = sim
+                .objects
+                .iter()
+                .filter(|object| object.behavior == Behavior::Bullet)
+                .min_by_key(|object| object.age)
+            {
+                seen.push((youngest.x, youngest.z, youngest.alt));
+            }
+        }
+    }
+    seen
+}
+
+#[test]
+fn player_ground_muzzle_chains_through_gun_barrel_tip() {
+    // The player muzzle continues past the turret pivot through the gun
+    // part: with the gun model's attachment 0 ten feet forward of the
+    // pivot and a level barrel, the round leaves ten feet ahead of the
+    // object origin (yaw zero faces negative world z); elevated vertical,
+    // it leaves ten feet ABOVE. This is the barrel-tip chaining the M109
+    // and the high-elevation AA mounts need - the oracle NPC chain stops
+    // at the pivot and visibly detaches fire from the elevated barrel.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    const LEVEL_WEAPONS: &[crate::vehicle::GroundWeaponProfile] = &[crate::vehicle::GroundWeaponProfile {
+        slot: WeaponSlot::Cannon,
+        discharge: crate::vehicle::GroundDischargeKind::Gun1,
+        cadence_ticks: 1,
+        capacity: 100,
+        mounts: &[],
+        muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+    }];
+    // Gun attachment 0: 10ft barrel-forward in the 16.16-foot convention.
+    let player_id = spawn_muzzled_player(&mut sim, vec![[0, -10 * 65536, 0]], LEVEL_WEAPONS, 12);
+    let first = collect_bullet_positions(&mut sim, 3);
+    assert_eq!(first.len(), 1, "one press fires one round");
+    let (_, dz, _) = first[0];
+    // The spawn is ten feet forward of the origin modulo at most one tick
+    // of integration travel inside the construction step.
+    assert!(
+        dz <= -9 * 87_381 && dz >= -21 * 87_381,
+        "level barrel: the round spawns about ten feet forward of the pivot, dz={dz}"
+    );
+
+    // Elevate the barrel fully vertical and fire again: the muzzle climbs
+    // to ten feet above the pivot and the forward reach collapses.
+    let slew_up = SimInputs {
+        ground: crate::vehicle::GroundControlInput {
+            turret_pitch: 1020,
+            ..crate::vehicle::GroundControlInput::default()
+        },
+        ..SimInputs::default()
+    };
+    // Re-profile for the vertical reach, then slew until the servo
+    // converges at the rail.
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    let mut turret_profile = profile.turret.unwrap();
+    turret_profile.pitch_max = cg_mission::oracle_angle_degrees(90) as i32;
+    profile.turret = Some(turret_profile);
+    profile.weapons = LEVEL_WEAPONS;
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    for _ in 0..600 {
+        sim.step(&slew_up);
+    }
+    let elevated = sim.ground_ai_state(player_id).unwrap().actual_turret_pitch;
+    assert!(
+        elevated > cg_mission::oracle_angle_degrees(80) as i32,
+        "the servo converged near vertical, got {elevated:#x}"
+    );
+    let mut vertical_shot = None;
+    let previous_ammo = sim.weapons.cannon;
+    for step in 0..6 {
+        sim.step(&SimInputs {
+            trigger: step == 0,
+            trigger_events: if step == 0 { 1 } else { 0 },
+            ..SimInputs::default()
+        });
+        if sim.weapons.cannon < previous_ammo {
+            if let Some(youngest) = sim
+                .objects
+                .iter()
+                .filter(|object| object.behavior == Behavior::Bullet)
+                .min_by_key(|object| object.age)
+            {
+                vertical_shot = Some((youngest.x, youngest.z, youngest.alt));
+            }
+            break;
+        }
+    }
+    let (dx, dz, dalt) = vertical_shot.expect("the vertical shot spawned");
+    assert!(
+        dalt > 8 * 87_381,
+        "vertical barrel: the round spawns high above the pivot, alt={dalt}"
+    );
+    // The capture happens after up to a tick of integration travel; the
+    // player-facing visual-match bias tilts even a vertical launch, so the
+    // horizontal tolerance carries one tick of biased drift on top of the
+    // collapsed reach.
+    assert!(
+        dz.abs() < 6 * 87_381 && dx.abs() < 6 * 87_381,
+        "vertical barrel: the forward reach collapses, dx={dx} dz={dz}"
+    );
+}
+
+#[test]
+fn player_ground_multi_barrel_mounts_alternate_per_shot() {
+    // Roster mount tables walk one entry per accepted shot: a twin-mount
+    // weapon alternates its rounds one foot either side of the centerline,
+    // which is how the 2S6M's side-by-side cannons and the ZSU's quad
+    // cradle distribute fire across the visual barrels.
+    const TWIN_WEAPONS: &[crate::vehicle::GroundWeaponProfile] = &[crate::vehicle::GroundWeaponProfile {
+        slot: WeaponSlot::Cannon,
+        discharge: crate::vehicle::GroundDischargeKind::Gun1,
+        cadence_ticks: 1,
+        capacity: 100,
+        mounts: &[
+            [-65536, -655360, 0],  // left barrel:  x -1ft, fwd 10ft
+            [65536, -655360, 0],   // right barrel: x +1ft
+        ],
+        muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+    }];
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    // The roster table overrides the model attachments entirely; the gun
+    // part carries none here.
+    spawn_muzzled_player(&mut sim, Vec::new(), TWIN_WEAPONS, 12);
+    let shots = collect_bullet_positions(&mut sim, 9);
+    assert!(shots.len() >= 2, "two presses fire two rounds, got {}", shots.len());
+    let (x0, _, _) = shots[0];
+    let (x1, _, _) = shots[1];
+    let separation = (x1 - x0).abs();
+    assert!(
+        (separation - 2 * 87_381).abs() < 87_381 / 4,
+        "consecutive rounds alternate one foot either side: separation {separation} units"
+    );
+    if shots.len() >= 3 {
+        let (x2, _, _) = shots[2];
+        assert_eq!(
+            (x2 - x0).abs() < 87_381 / 4,
+            true,
+            "the third round returns to the first barrel, x0={x0} x2={x2}"
+        );
+    }
+}
+
+#[test]
+fn player_ground_bolt_trajectory_matches_turret_elevation() {
+    // The barrel direction is the servoed gun joint plus the mesh-authored
+    // rest elevation carried on the turret profile: rounds launch along the
+    // physical barrel, so the visual barrels and the ballistics can never
+    // diverge no matter how the mesh is cranked at rest.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    const WEAPONS: &[crate::vehicle::GroundWeaponProfile] = &[crate::vehicle::GroundWeaponProfile {
+        slot: WeaponSlot::Cannon,
+        discharge: crate::vehicle::GroundDischargeKind::Gun1,
+        cadence_ticks: 1,
+        capacity: 100,
+        mounts: &[],
+        muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+    }];
+    let player_id = spawn_muzzled_player(&mut sim, vec![[0, -10 * 65536, 0]], WEAPONS, 60);
+    // Crank the rest angle like the ZSU's mesh: 25 degrees up at zero joint.
+    let rest = cg_mission::oracle_angle_degrees(25) as i32;
+    if let crate::vehicle::PlayerPlatform::Ground(mut profile) = sim.player_platform {
+        let mut turret = profile.turret.unwrap();
+        turret.gun_rest_elevation = rest;
+        // The joint rail must leave room for the barrel to stay inside the
+        // joint pitch limit: barrels at 60 degrees means joint at 35.
+        turret.pitch_max = cg_mission::oracle_angle_degrees(60) as i32;
+        profile.turret = Some(turret);
+        sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    }
+    let slew_up = SimInputs {
+        ground: crate::vehicle::GroundControlInput {
+            turret_pitch: 1020,
+            ..crate::vehicle::GroundControlInput::default()
+        },
+        ..SimInputs::default()
+    };
+    for _ in 0..400 {
+        sim.step(&slew_up);
+    }
+    let servo = sim.ground_ai_state(player_id).unwrap().actual_turret_pitch;
+    // The authored rails are physical barrel angles: the joint tops out at
+    // the 60-degree barrel rail minus the 25-degree mesh rest, i.e. 35.
+    let servo_deg = servo as f64 / f64::from(cg_mission::ANGLE_UNITS_PER_DEGREE);
+    assert!(
+        (servo_deg - 35.0).abs() < 3.0,
+        "the joint converges to the barrel rail minus the mesh rest, got {servo_deg:.2}"
+    );
+    for _ in 0..4 {
+        sim.step(&SimInputs {
+            trigger: true,
+            ..SimInputs::default()
+        });
+    }
+    let youngest = sim
+        .objects
+        .iter()
+        .filter(|object| object.behavior == Behavior::Bullet)
+        .min_by_key(|object| object.age)
+        .expect("held fire spawns rounds");
+    let horizontal = ((youngest.vx * youngest.vx + youngest.vz * youngest.vz) as f64).sqrt();
+    let launch_deg = (youngest.vy as f64 / horizontal).atan().to_degrees();
+    // Launch angle is joint servo plus the mesh rest elevation - 60
+    // degrees here, the physical barrel rail the servo was clamped against.
+    let barrel_deg = servo_deg + 25.0;
+    assert!(
+        (launch_deg - barrel_deg).abs() < 1.5,
+        "launch angle tracks joint servo plus mesh rest elevation: servo={servo_deg:.2} launch={launch_deg:.2} expected={barrel_deg:.2}"
+    );
+}
+
+#[test]
+fn player_ground_hellfire_discharge_spawns_laser_guided_missile() {
+    // The M3 Bradley's heavy anti-armor reserve: a Hellfire discharge on
+    // the Hellfires ammo lane must spawn the laser-guided Behavior::Hellfire
+    // missile (100-damage payload), not the fire-and-forget Stinger family,
+    // and the round must ride the launcher-maintained target link.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let mut profile = test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = Box::leak(Box::new([
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Hellfires,
+            discharge: crate::vehicle::GroundDischargeKind::Hellfire,
+            cadence_ticks: 72,
+            capacity: 2,
+            mounts: &[],
+            muzzle_velocity: crate::vehicle::muzzle_velocity_fps(600),
+        },
+    ]));
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    let mut object = ground_vehicle(15, 0x43);
+    object.hull = 30;
+    let player_id = sim.objects.spawn_player(object);
+    sim.player = Some(player_id);
+    sim.configure_ground_vehicle(player_id, profile.move_verb, 0, 0);
+    sim.weapons.hellfires = 2;
+    sim.weapon_capacity.hellfires = 2;
+    sim.selected_weapon = WeaponSlot::Hellfires;
+    sim.step(&SimInputs {
+        trigger: true,
+        trigger_events: 1,
+        ..SimInputs::default()
+    });
+    assert_eq!(
+        sim.weapons.hellfires, 1,
+        "the hellfire press consumes exactly one round, hellfires={}",
+        sim.weapons.hellfires
+    );
+    let missile = sim
+        .objects
+        .iter()
+        .find(|object| object.behavior == Behavior::Hellfire)
+        .expect("the discharge spawns a Behavior::Hellfire missile");
+    assert_eq!(
+        missile.hull, 100,
+        "the hellfire round carries the 100-damage heavy payload"
+    );
+    assert!(
+        sim.objects
+            .iter()
+            .all(|object| object.behavior != Behavior::Stinger),
+        "no fire-and-forget stinger is spawned in its place"
+    );
+}
+
+#[test]
+fn player_ground_target_scan_centres_on_the_turret_direction() {
+    // Scan-cone regression: the player target scan on a ground vehicle
+    // must centre its aperture on the composed turret direction, not the
+    // hull nose. A target dead astern is outside the cone while the
+    // turret is centred, and inside it once the turret traverses aft.
+    let mut sim = Sim::new();
+    sim.flight = Some(flat_flight_services());
+    let (player_id, _) = spawn_player_ground(&mut sim, crate::vehicle::GroundChassisKind::Tracked);
+    let half_turn = 1u32 << 31;
+    {
+        let key = object_key(player_id.index, player_id.generation);
+        let mut ai_state = sim.ground_ai.get(&key).copied().expect("player ground AI registered");
+        ai_state.actual_turret_yaw = 0;
+        sim.ground_ai.insert(key, ai_state);
+    }
+    // Victim dead astern: positive z is behind the yaw-0 hull nose.
+    let mut victim = ground_vehicle(0, 0x42);
+    victim.z = 5_000_000;
+    victim.hull = 500;
+    let victim_id = sim.objects.spawn(victim);
+    let centred = sim.diagnose_player_scan_candidate(
+        victim_id.index,
+        crate::sim::ScanDiagnosticMode::Circular,
+    );
+    assert!(
+        !centred.accepted,
+        "a dead-astern target is outside the cone while the turret is centred"
+    );
+    {
+        let key = object_key(player_id.index, player_id.generation);
+        let mut ai_state = sim.ground_ai.get(&key).copied().expect("player ground AI registered");
+        ai_state.actual_turret_yaw = half_turn;
+        sim.ground_ai.insert(key, ai_state);
+    }
+    let traversed = sim.diagnose_player_scan_candidate(
+        victim_id.index,
+        crate::sim::ScanDiagnosticMode::Circular,
+    );
+    assert!(
+        traversed.accepted,
+        "traversing the turret aft brings the astern target into the scan cone"
+    );
+}
+
+#[test]
+fn hull_frame_aim_extraction_round_trips_on_rolled_attitudes() {
+    // Lock-on geometry regression: the fire-control solution rotates the
+    // world target direction into the hull frame through the transpose
+    // rotation and extracts bearing/elevation there. The extraction must
+    // invert the hull-attitude composition: re-composing the extracted
+    // turret/gun angles through the transform stack must reproduce the
+    // original world direction on any hull attitude, or the lock-on aim
+    // walks off the target whenever the chassis sits on a slope.
+    use cg_mission::{inverse_rotate_vector, rotate_transform_stack, RotationTrig, TransformEntry};
+    let turn = 4_294_967_296i64;
+    for (pitch_deg, roll_deg, yaw_deg) in [
+        (0i64, 0i64, 0i64),
+        (0, 45, 0),
+        (20, -30, 130),
+        (-15, 60, 295),
+        (30, 0, 75),
+    ] {
+        let hull = TransformEntry {
+            pitch: (pitch_deg * turn / 360) as u32,
+            roll: (roll_deg * turn / 360) as u32,
+            yaw: (yaw_deg * turn / 360) as u32,
+        };
+        // World-space target direction: ahead-left and slightly up, the
+        // same shape the fire-control delta vector takes.
+        let world = [-400_000i32, 900_000, 120_000];
+        let hull_frame = inverse_rotate_vector(world, RotationTrig::for_entry(hull));
+        let turret_yaw = super::super::bearing32(i64::from(hull_frame[0]), i64::from(hull_frame[1]));
+        let horiz = super::super::octagonal_hdist(i64::from(hull_frame[0]), i64::from(hull_frame[1]));
+        let (gun_pitch, _) = super::super::elevation32(i64::from(hull_frame[2]), horiz);
+        let recomposed = rotate_transform_stack(
+            0,
+            -0x2000_0000,
+            0,
+            &[
+                hull,
+                TransformEntry { pitch: 0, roll: 0, yaw: turret_yaw },
+                TransformEntry { pitch: gun_pitch as u32, roll: 0, yaw: 0 },
+            ],
+            3,
+        );
+        // Compare directions, not magnitudes: normalize both and demand
+        // agreement within fixed-point extraction truncation (the
+        // octagonal horizontal magnitude costs a few percent of elevation
+        // fidelity at steep angles, hence the generous tolerance).
+        let norm = |v: [i32; 3]| -> [f64; 3] {
+            let len = ((v[0] as f64).powi(2) + (v[1] as f64).powi(2) + (v[2] as f64).powi(2)).sqrt();
+            [v[0] as f64 / len, v[1] as f64 / len, v[2] as f64 / len]
+        };
+        let want = norm(world);
+        let got = norm([recomposed.0, recomposed.1, recomposed.2]);
+        for axis in 0..3 {
+            assert!(
+                (want[axis] - got[axis]).abs() < 0.02,
+                "hull ({pitch_deg},{roll_deg},{yaw_deg}) axis {axis}: want {:.4} got {:.4}",
+                want[axis],
+                got[axis]
+            );
+        }
+    }
+}

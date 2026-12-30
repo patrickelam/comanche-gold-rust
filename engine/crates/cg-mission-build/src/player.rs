@@ -6,7 +6,7 @@
 
 use cg_asset::vfs::AssetSource;
 use cg_core::object::Behavior;
-use cg_core::sim::{CollisionProfile, ObjectTypeRegistration};
+use cg_core::sim::{CollisionProfile, DeadTypeRegistration, ObjectTypeRegistration};
 use cg_core::{Object, ObjectId, Sim};
 use cg_render::Terrain;
 use std::collections::HashMap;
@@ -51,14 +51,56 @@ struct SpawnFacts {
     collision: Option<CollisionProfile>,
     objtype: Option<Rc<cg_mission::ObjectType>>,
     gear_contact_offset: i64,
+    behavior: Behavior,
+    family: cg_mission::MoveFamily,
+    object_class: i32,
+    body_attachments: Vec<[i32; 3]>,
+    turret_attachments: Vec<[i32; 3]>,
+    gun_attachments: Vec<[i32; 3]>,
+    move_verb: Option<&'static str>,
+    dead: Option<DeadTypeRegistration>,
 }
 
-/// Resolve one airframe profile's spawn facts.
+/// Parse a player ground vehicle's explicit dead template. Unlike the
+/// helicopter fleet, player ground vehicles use the authentic vehicle
+/// retemplate path, so the dead `.AI` is part of the roster contract rather
+/// than an adjacent mission type-list lookup.
+fn explicit_dead_registration(
+    assets: &mut dyn AssetSource,
+    dead_asset: &str,
+    theater: cg_mission::Theater,
+) -> Option<DeadTypeRegistration> {
+    let ai_bytes = assets.extract(dead_asset).ok()??;
+    let objtype = cg_mission::parse_ai(&String::from_utf8_lossy(&ai_bytes), theater).ok()?;
+    let family = cg_mission::move_family(&objtype.move_verb);
+    let collision = objtype
+        .parts
+        .first()
+        .and_then(|part| assets.extract(part).ok().flatten())
+        .and_then(|part_bytes| cg_asset::three_do::parse(&part_bytes).ok())
+        .map(|model| type_collision_profile(&model))
+        .unwrap_or_else(|| {
+            CollisionProfile::fallback(match family {
+                cg_mission::MoveFamily::Fall => Behavior::FixedWing,
+                cg_mission::MoveFamily::Toss => Behavior::Debris,
+                _ => Behavior::Structure,
+            })
+        });
+    Some(DeadTypeRegistration {
+        type_index: u32::MAX,
+        family,
+        flags: cg_mission::object_type_flags(&objtype),
+        hit_points: i64::from(objtype.hit_points),
+        collision,
+    })
+}
+
+/// Resolve one platform's spawn facts.
 fn profile_spawn_facts(
     assets: &mut dyn AssetSource,
     mission: Option<&cg_mission::Mission>,
     theater: cg_mission::Theater,
-    profile: &cg_core::VehicleProfile,
+    platform: cg_core::PlayerPlatform,
 ) -> SpawnFacts {
     // Mission type-list slot 0 is the player type record (`playxtrm`,
     // `playbuff`, `player`, ...): its .AI hit-points line is the oracle
@@ -66,7 +108,7 @@ fn profile_spawn_facts(
     // model, not the simulated type stats. A non-Comanche vehicle profile
     // overrides the hull with its own airframe value; the Comanche profile
     // carries `None` because the oracle varies hull by mission.
-    let hit_points = profile.hull_override.unwrap_or_else(|| {
+    let hit_points = platform.hull_override().unwrap_or_else(|| {
         mission
             .and_then(|mission| mission.ai_files.first())
             .and_then(|name| assets.extract(&format!("{name}.AI")).ok().flatten())
@@ -87,7 +129,7 @@ fn profile_spawn_facts(
     // part-count gate applies only to the COMA verb, generic assemblies
     // need their parts present for collision (part 0 drives the profile).
     let objtype = assets
-        .extract(profile.model_asset)
+        .extract(platform.model_asset())
         .ok()
         .flatten()
         .and_then(|ai_bytes| {
@@ -130,15 +172,64 @@ fn profile_spawn_facts(
     // Deployed-gear contact offset: full-rail strut term plus the
     // airframe's fuselage underside constant - identical to the oracle
     // 0xe57fc for the Comanche's stock geometry, deeper for tall-gear
-    // airframes so their wheels touch the pad instead of the belly.
-    let full_strut = cg_mission::unsigned_high_product(5 << 28, 491_517);
-    let gear_contact_offset = i64::from(full_strut) + i64::from(profile.gear_underside);
+    // airframes so their wheels touch the pad instead of the belly. Ground
+    // vehicles have no gear rail: their object origin seats directly on the
+    // terrain-contact plane like mission-placed vehicles.
+    let gear_contact_offset = match platform {
+        cg_core::PlayerPlatform::Aircraft(aircraft) => {
+            let full_strut = cg_mission::unsigned_high_product(5 << 28, 491_517);
+            i64::from(full_strut) + i64::from(aircraft.gear_underside)
+        }
+        cg_core::PlayerPlatform::Ground(_) => 0,
+    };
+    let dead = match platform {
+        cg_core::PlayerPlatform::Aircraft(aircraft) => mission.and_then(|mission| {
+            let dead_index = if aircraft.model_asset.to_ascii_uppercase().starts_with("PLAY") {
+                16
+            } else {
+                14
+            };
+            fixed_fall_dead_registration(assets, mission, dead_index)
+        }),
+        cg_core::PlayerPlatform::Ground(ground) => {
+            explicit_dead_registration(assets, ground.dead_model_asset, theater)
+        }
+    };
+    let ground = platform.is_ground();
     SpawnFacts {
         hit_points,
         flags,
         collision,
-        objtype,
+        objtype: objtype.clone(),
         gear_contact_offset,
+        behavior: platform.behavior(),
+        family: if ground {
+            cg_mission::MoveFamily::GroundVehicle
+        } else {
+            cg_mission::MoveFamily::Aircraft
+        },
+        object_class: if ground {
+            objtype.as_ref().map(|object_type| object_type.object_class).unwrap_or(0)
+        } else {
+            3
+        },
+        body_attachments: model_parts
+            .first()
+            .map(|model| model.attachments.clone())
+            .unwrap_or_default(),
+        turret_attachments: model_parts
+            .get(1)
+            .map(|model| model.attachments.clone())
+            .unwrap_or_default(),
+        // Part 2 in the TANK-family layout is the high-detail gun/barrel
+        // model; its attachment 0 is the authored barrel tip the player
+        // muzzle chain consumes.
+        gun_attachments: model_parts
+            .get(2)
+            .map(|model| model.attachments.clone())
+            .unwrap_or_default(),
+        move_verb: platform.ground().map(|ground| ground.move_verb),
+        dead,
     }
 }
 
@@ -160,22 +251,22 @@ pub(crate) fn spawn_player_objects(
     local_slot: usize,
     install_lanes: bool,
     scale: i64,
-    slot_vehicles: &[cg_core::VehicleProfile],
+    slot_platforms: &[cg_core::PlayerPlatform],
 ) -> PlayerSpawnOutput {
-    // Per-slot airframe resolution: `slot_vehicles` carries each roster
-    // slot's profile in order; short or empty slices fall back to the
-    // workspace profile, reproducing the uniform-airframe construction.
-    let fallback_vehicle = sim.player_vehicle;
-    let slot_profile = |index: usize| -> cg_core::VehicleProfile {
-        slot_vehicles
+    // Per-slot platform resolution: `slot_platforms` carries each roster
+    // slot's selection in order; short or empty slices fall back to the
+    // workspace platform, reproducing the uniform-platform construction.
+    let fallback_platform = sim.player_platform;
+    let slot_profile = |index: usize| -> cg_core::PlayerPlatform {
+        slot_platforms
             .get(index)
             .copied()
-            .unwrap_or(fallback_vehicle)
+            .unwrap_or(fallback_platform)
     };
     let theater = mission
         .and_then(|mission| cg_mission::Theater::from_camo(&mission.header.terrain_camo))
         .unwrap_or(cg_mission::Theater::Green);
-    let facts0 = profile_spawn_facts(assets, mission, theater, &slot_profile(0));
+    let facts0 = profile_spawn_facts(assets, mission, theater, slot_profile(0));
     let player_hit_points = facts0.hit_points;
     let player_flags = facts0.flags;
     let player_collision = facts0.collision;
@@ -193,9 +284,21 @@ pub(crate) fn spawn_player_objects(
             let start_alt = terrain.height_at(start_x as i32, start_z as i32) as i64 + 8;
             (start_x << 19, start_z << 19, start_alt * scale, 0)
         };
-    let player_altitude = terrain.direct_height_world(player_x as i32, player_z as i32) as i64;
-    let (player_pitch, player_roll) =
-        player_placement_attitude(player_x, player_z, player_yaw, terrain);
+    let (player_altitude, player_pitch, player_roll) = if facts0.behavior == Behavior::Vehicle {
+        let (altitude, pitch, roll) = cg_core::flight::ground_contact_probe_state(
+            player_x as i32,
+            player_z as i32,
+            player_yaw,
+            |probe_x, probe_z| terrain.height_world(probe_x, probe_z),
+        );
+        (i64::from(altitude), pitch, roll)
+    } else {
+        (
+            terrain.direct_height_world(player_x as i32, player_z as i32) as i64,
+            player_placement_attitude(player_x, player_z, player_yaw, terrain).0,
+            player_placement_attitude(player_x, player_z, player_yaw, terrain).1,
+        )
+    };
 
     // PLAYER.AI decodes to active|collidable|air|high-priority|good-team
     // (0x01|0x02|0x10|0x20|0x80 = 0xb3). The good-team bit is not cosmetic:
@@ -204,7 +307,7 @@ pub(crate) fn spawn_player_objects(
     let player = Object {
         generation: 0,
         alive: true,
-        behavior: Behavior::Helicopter,
+        behavior: facts0.behavior,
         // Oracle group P is zero-based 15; assigning it to the player makes
         // ALIV/P group predicates and the unified position table agree with
         // the POS STARTPOS/player designator namespace.
@@ -233,10 +336,14 @@ pub(crate) fn spawn_player_objects(
         // desired lanes with +0x2d82d80 (the +4° trim magnitude) before the
         // servo ever runs - the chase leaves the fixed-point residue the
         // oracle's +1 gun-elevation lane keeps for the whole sortie.
-        dynamics: cg_core::helicopter_dynamics::HelicopterDynamics {
-            desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
-            desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
-            ..Default::default()
+        dynamics: if facts0.behavior == Behavior::Vehicle {
+            cg_core::helicopter_dynamics::HelicopterDynamics::default()
+        } else {
+            cg_core::helicopter_dynamics::HelicopterDynamics {
+                desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                ..Default::default()
+            }
         },
     };
     // The player constructor uses the oracle's separate low-slot allocator:
@@ -255,45 +362,36 @@ pub(crate) fn spawn_player_objects(
     let (route, control) = sim.objects.route_control(player_id).unwrap_or((0, 0));
     sim.objects
         .write_route_control(player_id, route, control | 1);
-    // Single-player caseD morphs a killed airborne player onto a fixed
-    // wreck record rather than an adjacent dead pair; the registration's
-    // dead slot binds that record's facts (notably its collision extents)
-    // so the FALL verb's contact seating matches the oracle's `type+0x98`
-    // reads. Comanche-family hulls bind the oracle's 0x10 (`deadcoma`);
-    // any other airframe binds 0x0e (`deadcopt`), the generic wreck every
-    // NPC helicopter morphs onto, so a downed Hind no longer morphs into
-    // a dead Comanche.
-    let dead_index_for = |profile: &cg_core::VehicleProfile| -> usize {
-        if profile.model_asset.to_ascii_uppercase().starts_with("PLAY") {
-            16
-        } else {
-            14
-        }
-    };
-    let slot0_dead = mission.and_then(|mission| {
-        fixed_fall_dead_registration(assets, mission, dead_index_for(&slot_profile(0)))
-    });
     if let Some(collision) = player_collision {
-        // Player aircraft register under the player tuning side explicitly:
+        // Player objects register under the player tuning side explicitly:
         // `init_player_slots` has not run yet, so flag-based classification
-        // cannot see the slot assignment - and every human helicopter in a
-        // multiplayer roster shares this one profile.
+        // cannot see the slot assignment. Aircraft keep their fixed wreck
+        // registration; ground vehicles carry the explicit dead template
+        // parsed from the roster profile and the mount tables their shared
+        // discharge constructors consume.
         sim.register_object_type_for_side(
             player_id,
             ObjectTypeRegistration {
                 type_index: u32::MAX,
-                family: cg_mission::MoveFamily::Aircraft,
+                family: facts0.family,
                 flags: player_flags,
                 hit_points: i64::from(player_hit_points),
-                object_class: 3,
-                dead: slot0_dead.clone(),
+                object_class: facts0.object_class,
+                dead: facts0.dead.clone(),
                 upper_extent: collision.upper_extent,
                 collision,
-                body_attachments: Vec::new(),
-                turret_attachments: Vec::new(),
+                body_attachments: facts0.body_attachments.clone(),
+                turret_attachments: facts0.turret_attachments.clone(),
+                gun_attachments: facts0.gun_attachments.clone(),
             },
             Some(cg_core::sim::TuningSide::Player),
         );
+    }
+    if let Some(move_verb) = facts0.move_verb {
+        // Route byte zero is deliberate: player vehicles are manually driven.
+        // This registration creates the ground control/turret lanes without
+        // activating the NPC route follower.
+        sim.configure_ground_vehicle(player_id, move_verb, 0, 0);
     }
     sim.player = Some(player_id);
 
@@ -310,7 +408,7 @@ pub(crate) fn spawn_player_objects(
         // Every slot resolves its own airframe facts: hull, flags,
         // collision profile, and gear contact depth follow the slot's
         // vehicle profile, not a fleet-wide uniform.
-        let slot_facts = profile_spawn_facts(assets, mission, theater, &slot_profile(slot_index));
+        let slot_facts = profile_spawn_facts(assets, mission, theater, slot_profile(slot_index));
         let slot = startpos.slots.get(slot_index).copied().or_else(|| {
             startpos
                 .slots
@@ -332,10 +430,22 @@ pub(crate) fn spawn_player_objects(
                 player_z,
                 player_yaw,
             ));
-        let mut slot_altitude =
-            terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64;
-        let (mut slot_pitch, mut slot_roll) =
-            player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
+        let (mut slot_altitude, mut slot_pitch, mut slot_roll) = if slot_facts.behavior == Behavior::Vehicle {
+            let (altitude, pitch, roll) = cg_core::flight::ground_contact_probe_state(
+                slot_x as i32,
+                slot_z as i32,
+                slot_yaw,
+                |probe_x, probe_z| terrain.height_world(probe_x, probe_z),
+            );
+            (i64::from(altitude), pitch, roll)
+        } else {
+            let (pitch, roll) = player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
+            (
+                terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64,
+                pitch,
+                roll,
+            )
+        };
         // Spawn deconfliction: a STARTPOS marker that already overlaps a
         // collidable object (mission placement or an earlier player slot)
         // is nudged to the nearest clear pose on the deterministic ring
@@ -361,17 +471,29 @@ pub(crate) fn spawn_player_objects(
             if pose.x != slot_x || pose.z != slot_z {
                 slot_x = pose.x;
                 slot_z = pose.z;
-                slot_altitude =
-                    terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64;
-                let attitude = player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
-                slot_pitch = attitude.0;
-                slot_roll = attitude.1;
+                if slot_facts.behavior == Behavior::Vehicle {
+                    let (altitude, pitch, roll) = cg_core::flight::ground_contact_probe_state(
+                        slot_x as i32,
+                        slot_z as i32,
+                        slot_yaw,
+                        |probe_x, probe_z| terrain.height_world(probe_x, probe_z),
+                    );
+                    slot_altitude = i64::from(altitude);
+                    slot_pitch = pitch;
+                    slot_roll = roll;
+                } else {
+                    slot_altitude =
+                        terrain.direct_height_world(slot_x as i32, slot_z as i32) as i64;
+                    let attitude = player_placement_attitude(slot_x, slot_z, slot_yaw, terrain);
+                    slot_pitch = attitude.0;
+                    slot_roll = attitude.1;
+                }
             }
         }
         let remote = Object {
             generation: 0,
             alive: true,
-            behavior: Behavior::Helicopter,
+            behavior: slot_facts.behavior,
             unit: Some(cg_mission::UnitRef(15)),
             x: slot_x,
             z: slot_z,
@@ -388,10 +510,14 @@ pub(crate) fn spawn_player_objects(
             roll: slot_roll,
             rotor: 0,
             blast_radius: 0,
-            dynamics: cg_core::helicopter_dynamics::HelicopterDynamics {
-                desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
-                desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
-                ..Default::default()
+            dynamics: if slot_facts.behavior == Behavior::Vehicle {
+                cg_core::helicopter_dynamics::HelicopterDynamics::default()
+            } else {
+                cg_core::helicopter_dynamics::HelicopterDynamics {
+                    desired_gun_elevation: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                    desired_rocket_pitch_offset: -cg_mission::WING_SECONDARY_PITCH_TRIM,
+                    ..Default::default()
+                }
             },
         };
         let remote_id = sim.objects.spawn_player(remote);
@@ -404,25 +530,26 @@ pub(crate) fn spawn_player_objects(
         sim.objects
             .write_route_control(remote_id, route, control | 1);
         if let Some(collision) = slot_facts.collision {
-            let slot_dead = mission.and_then(|mission| {
-                fixed_fall_dead_registration(assets, mission, dead_index_for(&slot_profile(slot_index)))
-            });
             sim.register_object_type_for_side(
                 remote_id,
                 ObjectTypeRegistration {
                     type_index: u32::MAX,
-                    family: cg_mission::MoveFamily::Aircraft,
+                    family: slot_facts.family,
                     flags: slot_facts.flags,
                     hit_points: i64::from(slot_facts.hit_points),
-                    object_class: 3,
-                    dead: slot_dead.clone(),
+                    object_class: slot_facts.object_class,
+                    dead: slot_facts.dead.clone(),
                     upper_extent: collision.upper_extent,
                     collision,
-                    body_attachments: Vec::new(),
-                    turret_attachments: Vec::new(),
+                    body_attachments: slot_facts.body_attachments.clone(),
+                    turret_attachments: slot_facts.turret_attachments.clone(),
+                    gun_attachments: slot_facts.gun_attachments.clone(),
                 },
                 Some(cg_core::sim::TuningSide::Player),
             );
+        }
+        if let Some(move_verb) = slot_facts.move_verb {
+            sim.configure_ground_vehicle(remote_id, move_verb, 0, 0);
         }
         player_objects.push(remote_id);
         slot_objtypes.push(slot_facts.objtype.clone());
@@ -459,11 +586,11 @@ pub(crate) fn spawn_player_objects(
     // not at all), matching the legacy builder's conditional install.
     if install_lanes {
         sim.init_player_slots(&player_objects, local_slot.min(player_objects.len() - 1));
-        // Lane vehicles follow the roster: each slot's turn swaps its own
-        // airframe into the workspace so flight integration, detection
-        // signatures, fire control, and stores handling are per-airframe.
+        // Lane platforms follow the roster: each slot's turn swaps its own
+        // platform into the workspace so drive/flight integration, detection
+        // signatures, fire control, and stores handling are per-platform.
         for index in 0..player_objects.len() {
-            sim.set_player_slot_vehicle(index, slot_profile(index));
+            sim.set_player_slot_platform(index, slot_profile(index));
         }
     }
 

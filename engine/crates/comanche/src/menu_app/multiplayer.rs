@@ -531,7 +531,11 @@ impl GameApp {
         let initial_aircraft_id = if allow_aircraft {
             own_aircraft
                 .as_deref()
-                .and_then(|id| cg_aircraft::resolve(id).map(|spec| spec.id))
+                .and_then(|id| {
+                    cg_aircraft::resolve(id)
+                        .map(|spec| spec.id)
+                        .or_else(|| cg_vehicles::resolve(id).map(|spec| spec.id))
+                })
                 .unwrap_or(crate::helicopters::COMANCHE_ID)
                 .to_string()
         } else {
@@ -593,6 +597,8 @@ impl GameApp {
                 flow.aircraft_enabled = true;
                 flow.aircraft_preview = None;
                 flow.loadout_band = None;
+                flow.aircraft_scroll = 0;
+                flow.scroll_aircraft_selection_into_view();
             }
         } else if let Some(flow) = self.preflight_flow.as_mut() {
             flow.aircraft_enabled = false;
@@ -843,10 +849,14 @@ impl GameApp {
             &net.modifiers,
             &lane_aircraft,
         );
-        // START roster loadouts are lane-local sim state. Apply them after
-        // lane initialization but before the first multiplayer quantum; the
-        // construction path also writes them into each lane's respawn snapshot.
+        // START roster loadouts are lane-local aircraft sim state. Apply
+        // them after lane initialization but before the first multiplayer
+        // quantum; ground lanes keep the fixed roster construction stores,
+        // matching the server's platform-aware normalization.
         for (lane, slot) in net.slot_lanes.iter().copied().enumerate() {
+            if session.sim.player_slot_platform(lane).ground().is_some() {
+                continue;
+            }
             if let Some(stores) = start
                 .roster
                 .iter()

@@ -814,6 +814,29 @@ fn drain_epoch_messages(
     }
 }
 
+/// Apply START-locked aircraft loadouts after platform installation. Ground
+/// lanes keep the roster weapon table installed by mission construction:
+/// the lobby loadout editor is the oracle helicopter fit, so its bytes must
+/// not replace a ground lane's deterministic stores.
+fn apply_lane_loadouts(
+    sim: &mut cg_core::Sim,
+    lane_platforms: &[cg_core::PlayerPlatform],
+    lane_loadouts: &[Option<cg_mission::LoadoutStores>],
+    ammo_multiplier: f64,
+) {
+    for (lane, loadout) in lane_loadouts.iter().enumerate() {
+        if lane_platforms
+            .get(lane)
+            .is_some_and(|platform| platform.ground().is_some())
+        {
+            continue;
+        }
+        if let Some(stores) = loadout {
+            sim.set_player_slot_loadout(lane, *stores, ammo_multiplier);
+        }
+    }
+}
+
 fn run(
     config: EpochAssetConfig,
     in_rx: Receiver<GameEpochMsg>,
@@ -824,10 +847,11 @@ fn run(
     shared_tick: Arc<AtomicU64>,
 ) {
     let mut options = config.options.clone();
-    // Per-lane airframes fixed at START: the spawn resolves hull/collision/
-    // model facts from this vector, and the lane install below binds the
+    // Per-lane platforms fixed at START: the spawn resolves hull/collision/
+    // model facts from these vectors, and the lane install below binds the
     // same profiles into each slot's per-tick behavior lanes.
     options.slot_vehicles = config.lane_vehicles.clone();
+    options.slot_platforms = config.lane_platforms.clone();
     let result = build_epoch_vfs(&config).and_then(|(mut vfs, stem)| {
         build_mission(&mut vfs, &stem, &options)
             .map_err(|error| format!("{stem}: {error}"))
@@ -839,17 +863,20 @@ fn run(
             return;
         }
     };
-    // Vehicle lanes install before loadouts: the loadout clamp reads the
-    // lane's airframe (EFAMS capability, store caps), so the airframe must
-    // already be bound when stores are applied.
-    for (lane, vehicle) in config.lane_vehicles.iter().enumerate() {
-        build.sim.set_player_slot_vehicle(lane, *vehicle);
+    // Platform lanes install before loadouts: the loadout clamp reads the
+    // lane's airframe (EFAMS capability, store caps), so the platform must
+    // already be bound when stores are applied. `lane_platforms` is
+    // parallel to the lane order and subsumes the legacy per-lane vehicle
+    // install - aircraft lanes wrap the same profiles.
+    for (lane, platform) in config.lane_platforms.iter().enumerate() {
+        build.sim.set_player_slot_platform(lane, *platform);
     }
-    for (lane, loadout) in config.lane_loadouts.iter().enumerate() {
-        if let Some(stores) = loadout {
-            build.sim.set_player_slot_loadout(lane, *stores, config.ammo_multiplier);
-        }
-    }
+    apply_lane_loadouts(
+        &mut build.sim,
+        &config.lane_platforms,
+        &config.lane_loadouts,
+        config.ammo_multiplier,
+    );
 
     let mut driver = SimulationDriver::new(build, config.epoch, &config.death_policy);
     let mut projection = WorldProjection::new();
@@ -1497,6 +1524,53 @@ mod tests {
             blast_radius: 0,
             dynamics: cg_core::helicopter_dynamics::HelicopterDynamics::default(),
         }
+    }
+
+    #[test]
+    fn ground_lane_ignores_aircraft_loadout_selection() {
+        let mut sim = cg_core::Sim::new();
+        let aircraft = sim.objects.spawn_player(telemetry_test_object(0, 0));
+        let ground = sim.objects.spawn_player(telemetry_test_object(0, 0));
+        sim.init_player_slots(&[aircraft, ground], 0);
+        let ground_platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("brdm").expect("brdm roster profile"),
+        );
+        assert!(sim.set_player_slot_platform(1, ground_platform));
+        let roster_stores = cg_core::WeaponStores {
+            cannon: 500,
+            rockets: 7,
+            stingers: 3,
+            hellfires: 2,
+            artillery: 0,
+            wingmen: 0,
+            sidewinders: 0,
+            coax: 250,
+        };
+        assert!(sim.set_player_slot_weapon_stores(
+            1,
+            roster_stores,
+            roster_stores,
+            cg_core::WeaponSlot::Cannon,
+        ));
+        let selection = cg_mission::LoadoutStores {
+            rockets: 38,
+            stingers: 4,
+            hellfires: 8,
+            show_efams: false,
+        };
+
+        apply_lane_loadouts(
+            &mut sim,
+            &[cg_core::PlayerPlatform::COMANCHE, ground_platform],
+            &[Some(selection), Some(selection)],
+            1.0,
+        );
+
+        assert_eq!(sim.player_slots[1].weapons, roster_stores);
+        assert_eq!(sim.player_slots[1].weapon_capacity, roster_stores);
+        assert_eq!(sim.player_slots[0].weapons.rockets, i64::from(selection.rockets));
+        assert_eq!(sim.player_slots[0].weapons.stingers, i64::from(selection.stingers));
+        assert_eq!(sim.player_slots[0].weapons.hellfires, i64::from(selection.hellfires));
     }
 
     #[test]

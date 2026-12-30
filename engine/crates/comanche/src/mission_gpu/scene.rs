@@ -1739,7 +1739,10 @@ fn collect_scene_objects(
                 // Generic-assembly ownship: the same HELO articulation the
                 // NPC path evaluates, driven by the player object's own
                 // dynamics. The parked-aircraft unpowered-rotor visual does
-                // not apply to the live ownship.
+                // not apply to the live ownship. Player-driven ground
+                // vehicles articulate from the same servoed turret/steering
+                // lanes the CPU ownship path and the NPC object pass
+                // consume - the TANK/WTNK plot verbs read them identically.
                 append_assembly_parts(
                     parts,
                     plot_verb,
@@ -1750,7 +1753,7 @@ fn collect_scene_objects(
                     view.tick,
                     view.wind.strength,
                     false,
-                    None,
+                    view.player.and_then(|id| view.ground_ai(id)),
                     &mut scene.objects,
                 );
             }
@@ -2665,6 +2668,8 @@ mod tests {
                 horizontal_radius: 0,
                 lower_extent: 0,
                 upper_extent: 0,
+                half_length: 0,
+                half_width: 0,
             },
             ground_ai: None,
             aircraft_ai: None,

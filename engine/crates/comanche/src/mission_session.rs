@@ -146,6 +146,14 @@ pub(crate) struct MissionSession {
     /// Local presentation data - `[camera] view_cycle` in comanche.cfg, or
     /// `camera::DEFAULT_VIEW_CYCLE` when unconfigured.
     pub(crate) view_cycle: Vec<u8>,
+    /// Magnification percentages the non-oracle zoom-preset input steps
+    /// through, sorted ascending - `[zoom] zoom_presets` in comanche.cfg, or
+    /// `camera::DEFAULT_ZOOM_PRESETS` when unconfigured.
+    pub(crate) zoom_presets: Vec<u32>,
+    /// Next preset the stepper selects. Manual zooming never moves this
+    /// cursor; the first press after any manual adjustment re-enters the
+    /// list at whatever position the cursor already holds.
+    pub(crate) zoom_preset_index: usize,
     pub(crate) collective: i32,
     /// Oracle byte6 bit 0x10 live-input altitude-lock state.
     pub(crate) altitude_lock_active: bool,
@@ -1010,7 +1018,13 @@ impl MissionSession {
     /// unextended viewport metrics, so the extension rows continue the
     /// linear scanline fan geometrically unchanged.
     pub(crate) fn world_viewport_rect(&self) -> mfd::Rect {
-        if self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT {
+        // Ground platforms have no cockpit artwork or aperture: their
+        // camera-1 gunner view presents the world through the whole frame
+        // like every external mode. Without this gate the helicopter
+        // panel aperture shrinks the world to a small rect and the rest
+        // of the frame stays unpainted - the all-grey screen.
+        let ground_gunner_view = self.mission_config.platform.ground().is_some();
+        if self.camera_system.mode() == camera::MODE_FORWARD_COCKPIT && !ground_gunner_view {
             let mut rect = crate::cockpit_custom::viewport_rects_for_style(
                 self.cockpit_style,
                 self.frame.width as i32,
@@ -1412,6 +1426,19 @@ impl FrameSource for MissionSession {
         }
         let (zoom_in, zoom_out, zoom_fine) = input::optical_zoom_input(input, &self.keybinds);
         self.camera_system.zoom_tick(zoom_in, zoom_out, zoom_fine);
+        // Zoom-preset stepper: each edge selects the next configured
+        // magnification percentage outright rather than nudging the scalar,
+        // so a single mapped control jumps straight to gunsight magnification.
+        if input::action_edge(input, &self.keybinds, "zoom_preset_step") && !self.zoom_presets.is_empty()
+        {
+            let index = self.zoom_preset_index % self.zoom_presets.len();
+            let scalar = camera::zoom_preset_scalar(
+                self.zoom_presets[index],
+                self.sim.player_platform.max_zoom_x100(),
+            );
+            self.camera_system.set_zoom_scalar(scalar);
+            self.zoom_preset_index = (index + 1) % self.zoom_presets.len();
+        }
         // The moving-map zoom commands are continuous control-byte bits, not
         // edge-triggered counts. Oracle order evaluates zoom-out bit 0x04
         // before zoom-in bit 0x02 when both are present.
@@ -2090,12 +2117,26 @@ impl FrameSource for MissionSession {
                             parameter: 0,
                         })
                     });
-                    let record = cg_core::pack_oracle_generation_control(
-                        &generation,
-                        tuning.flight_model,
-                        &tuning.assists,
-                        stress,
-                    );
+                    // Ground platforms reinterpret the packed control bytes
+                    // (player-ground-vehicles spec §3): the helicopter
+                    // pilot-assist mapper is bypassed entirely and bytes
+                    // 0..3 carry the arcade driving axes. Every peer decodes
+                    // by the lane's platform, never a global flag.
+                    let record = if self.mission_config.platform.ground().is_some() {
+                        let ground = input::ground_control_input(
+                            input,
+                            &self.keybinds,
+                            &self.gamepad_settings,
+                        );
+                        cg_core::pack_ground_generation_control(&generation, ground)
+                    } else {
+                        cg_core::pack_oracle_generation_control(
+                            &generation,
+                            tuning.flight_model,
+                            &tuning.assists,
+                            stress,
+                        )
+                    };
                     publish_job = Some((record.bytes, queued_command.is_some()));
                 }
                 // Publish at most one input generation. The packed record is
@@ -2125,6 +2166,7 @@ impl FrameSource for MissionSession {
                     wind_z: wind_z,
                     enhanced_rockets: self.mission_config.enhanced_rockets,
                     vehicle: self.mission_config.vehicle,
+                    platform: self.mission_config.platform,
                 };
                 if !self.publish_and_predict_input(
                     publish_job,
@@ -2188,6 +2230,10 @@ impl FrameSource for MissionSession {
             if tm_hold_plain || tm_hold_modified {
                 tm_memory_mode = true;
             }
+            // Ground platforms read their driving controls from the semantic
+            // ground lane; aircraft never consume it, so sampling is
+            // unconditional and platform-inert for helicopter sessions.
+            let ground = input::ground_control_input(input, &self.keybinds, &self.gamepad_settings);
             let generation = cg_core::OracleGenerationInput {
                 flight: axes,
                 fire_events: fire_edges.min(15) as u8,
@@ -2209,7 +2255,7 @@ impl FrameSource for MissionSession {
                 map_mode: (self.map_detail as u8) << 3,
                 special_command: None,
             };
-            self.record_live_input_generation(&generation);
+            self.record_live_input_generation(&generation, ground);
 
             let playback_active = self.playback_active();
             self.begin_oracle_replay_tick();
@@ -2239,6 +2285,7 @@ impl FrameSource for MissionSession {
                     waypoint_cycle_events,
                     end_mission_command,
                     oracle_control: None,
+                    ground,
                 });
             }
             self.finish_oracle_replay_tick();
@@ -2567,6 +2614,44 @@ impl FrameSource for MissionSession {
             // not have once the authored radius is populated.
             let teammate_snapshot = self.selected_teammate_snapshot();
             self.camera_system.set_teammate_snapshot(teammate_snapshot);
+            // Ground chase follows the turret: feed the player's live
+            // turret angles every frame, from the replica view in
+            // multiplayer or the authoritative sim otherwise. The pitch
+            // lane is the physical barrel elevation - joint servo plus
+            // the mesh-authored rest angle - so the chase tilt and the
+            // gunner view agree with the fire direction exactly.
+            let ground_turret_rest = match self.mission_config.platform {
+                cg_core::vehicle::PlayerPlatform::Ground(profile) => profile
+                    .turret
+                    .map(|turret| turret.gun_rest_elevation)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            let ground_turret_angles = if let Some(view) = self.mp_mission_view.as_ref() {
+                view.ground_ai(player_id).map(|ground| {
+                    (
+                        ground.actual_turret_yaw,
+                        ground.actual_turret_pitch.wrapping_add(ground_turret_rest) as u32,
+                    )
+                })
+            } else {
+                self.sim
+                    .ground_ai_state(player_id)
+                    .map(|ground| {
+                        (
+                            ground.actual_turret_yaw,
+                            ground.actual_turret_pitch.wrapping_add(ground_turret_rest) as u32,
+                        )
+                    })
+            };
+            self.camera_system.set_ground_turret_angles(ground_turret_angles);
+            // Gunner-sight eye placement: the authoritative sim's
+            // mount-transform chain yields the turret-ring pivot in world
+            // units. Present in singleplayer and whenever the local sim
+            // carries the player object; the camera falls back to the
+            // hull-centre placement when it is absent.
+            let ground_turret_pivot = self.sim.ground_turret_pivot_position(player_id);
+            self.camera_system.set_ground_turret_pivot(ground_turret_pivot);
             let tracked_snapshot = if matches!(
                 self.camera_system.mode(),
                 camera::MODE_TEAM_MATE | camera::MODE_EXTERNAL_TEAM_MATE
@@ -3279,6 +3364,7 @@ impl FrameSource for MissionSession {
                     mission_view.tick,
                     mission_view.wind.strength,
                     true,
+                    mission_view.player.and_then(|id| mission_view.ground_ai(id)),
                 );
             }
         }
@@ -4637,6 +4723,31 @@ impl FrameSource for MissionSession {
                 landing_cue: mission_view.landing_cue,
                 selected_weapon: hud_weapon,
                 cannon_reticle_mounts,
+                // Ground platforms aim the cannon with the turret servos;
+                // the sight projector consumes those instead of the
+                // helicopter gun-servo lane. The pitch lane is the physical
+                // barrel angle - joint servo plus the mesh-authored rest
+                // elevation - so the reticle sits where the bolts actually
+                // fly, matching the fire direction exactly.
+                ground_turret_servos: hud_subject_id
+                    .and_then(|id| mission_view.ground_ai(id))
+                    .map(|ground| {
+                        let rest = match self.sim.player_platform {
+                            cg_core::vehicle::PlayerPlatform::Ground(profile) => profile
+                                .turret
+                                .map(|turret| turret.gun_rest_elevation)
+                                .unwrap_or(0),
+                            _ => 0,
+                        };
+                        (
+                            ground.actual_turret_yaw,
+                            (ground.actual_turret_pitch).wrapping_add(rest) as u32,
+                        )
+                    }),
+                ground_platform: matches!(
+                    self.sim.player_platform,
+                    cg_core::vehicle::PlayerPlatform::Ground(_)
+                ),
                 optical_zoom_scalar: self.camera_system.zoom_scalar(),
                 camera_position: (self.cam.x, self.cam.z, self.cam.alt),
                 project_world: &project_hud,
@@ -4697,7 +4808,10 @@ impl FrameSource for MissionSession {
                         // Bayless airframes carry stores externally - the
                         // count renders primary at any rail position. NPC
                         // subjects never have the Comanche's internal bay.
+                        // Ground platforms have no bay at all: every weapon
+                        // is externally mounted and in firing position.
                         internal_bay: hud_subject_ai.is_none()
+                            && self.mission_config.platform.ground().is_none()
                             && self.mission_config.vehicle.internal_bay,
                         // Oracle `004af4ba`: the count stays in the primary
                         // pen when the EFAMS config byte `DAT_0043621f` is
@@ -6101,6 +6215,7 @@ fn run_thin_client_headless(
             wind_z,
             enhanced_rockets: session.mission_config.enhanced_rockets,
             vehicle: session.mission_config.vehicle,
+            platform: session.mission_config.platform,
         };
         // Produce one input generation for every elapsed fixed quantum in
         // this presented batch before any network service. The first
@@ -6939,6 +7054,301 @@ mod tests {
             },
             ..empty_input()
         }
+    }
+
+    #[cfg(feature = "asset-tests")]
+    fn key_input(pressed: &[cg_shell::Key]) -> InputState {
+        InputState {
+            pressed: pressed.to_vec(),
+            events: Vec::new(),
+            quit: false,
+            gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
+        }
+    }
+
+    /// End-to-end player ground vehicle proof (player-ground-vehicles spec
+    /// §6 stages 1-3 through the host): a BRDM selection constructs a live
+    /// session through the platform-aware builder, the vehicle spawns as a
+    /// ground object on the terrain, the arrow-key driving channel moves
+    /// it, and the camera opens on the external chase view with no cockpit.
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn ground_brdm_session_spawns_and_drives_forward() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("brdm").expect("brdm roster profile"),
+        );
+        let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+            &mut vfs, "C1M1", 32, 20, None, platform,
+        );
+        let player_id = session.sim.player.expect("ground session has a player object");
+        let start = session
+            .sim
+            .objects
+            .get(player_id)
+            .map(|object| (object.x, object.z, object.alt, object.behavior))
+            .expect("player object in arena");
+        assert_eq!(
+            start.3,
+            cg_core::object::Behavior::Vehicle,
+            "ground player spawns with vehicle behavior, not helicopter"
+        );
+        assert_eq!(session.camera_system.mode(), camera::MODE_CHASE);
+        // Ten seconds of held forward throttle: the wheeled chassis must
+        // cover meaningful ground along the terrain.
+        let drive = key_input(&[cg_shell::Key::ArrowUp]);
+        for _ in 0..600 {
+            session.advance(&drive);
+        }
+        let end = session
+            .sim
+            .objects
+            .get(player_id)
+            .map(|object| (object.x, object.z, object.alt))
+            .expect("player object survives the drive");
+        let travelled = ((end.0 - start.0).pow(2) + (end.1 - start.1).pow(2)) as f64;
+        assert!(
+            travelled.sqrt() > 1_000.0,
+            "brdm must drive forward under held throttle: start=({},{}), end=({},{}), dist^2={travelled}",
+            start.0, start.1, end.0, end.1,
+        );
+    }
+
+    /// Roster-wide spawn validation: every driveable ground vehicle must
+    /// construct a live C1M1 session - model assembly loads, the object
+    /// spawns with vehicle behavior, and the sim ticks without incident.
+    /// This is the proof that each roster row's move verb, `.AI` record,
+    /// and dead template line up with the real asset data.
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn ground_roster_vehicles_all_spawn_in_live_sessions() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        for spec in cg_vehicles::ROSTER {
+            let platform = cg_core::PlayerPlatform::Ground((spec.profile)());
+            let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+                &mut vfs, "C1M1", 32, 20, None, platform,
+            );
+            let player_id = session
+                .sim
+                .player
+                .unwrap_or_else(|| panic!("{} session has a player object", spec.id));
+            let behavior = session
+                .sim
+                .objects
+                .get(player_id)
+                .map(|object| object.behavior)
+                .unwrap_or_else(|| panic!("{} player object in arena", spec.id));
+            assert_eq!(
+                behavior,
+                cg_core::object::Behavior::Vehicle,
+                "{} spawns as a ground vehicle",
+                spec.id
+            );
+            for _ in 0..120 {
+                session.advance(&empty_input());
+            }
+            assert!(
+                session.sim.objects.get(player_id).is_some_and(|object| object.alive),
+                "{} survives two seconds of live simulation",
+                spec.id
+            );
+        }
+    }
+
+    /// Turret lock-follow through the real host chain: a BMP-2 session in
+    /// C1M1 with a targetable vehicle ahead must servo the actual turret
+    /// lanes toward the hull-relative bearing once the lock is installed,
+    /// and the articulation state the renderer consumes must carry it.
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn ground_bmp_turret_follows_locked_target_in_live_session() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("bmp2").expect("bmp2 roster profile"),
+        );
+        let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+            &mut vfs, "C1M1", 32, 20, None, platform,
+        );
+        let player_id = session.sim.player.expect("ground session has a player object");
+        // Targetable enemy vehicle straight ahead of the player spawn.
+        let (px, pz, palt) = {
+            let player = session.sim.objects.get(player_id).unwrap();
+            (player.x, player.z, player.alt)
+        };
+        let mut victim = cg_core::Object {
+            generation: 0,
+            alive: true,
+            behavior: cg_core::object::Behavior::Vehicle,
+            unit: None,
+            x: px,
+            z: pz.wrapping_sub(2_000_000),
+            alt: palt,
+            flags: 0x43,
+            damage: 0,
+            hull: 500,
+            age: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            rotor: 0,
+            blast_radius: 0,
+            dynamics: Default::default(),
+        };
+        victim.unit = None;
+        let victim_id = session.sim.objects.spawn(victim);
+        session.sim.current_target = Some(victim_id);
+        let idle = empty_input();
+        for _ in 0..30 {
+            session.advance(&idle);
+        }
+        let ai_state = session
+            .sim
+            .ground_ai_state(player_id)
+            .expect("player ground ai lane");
+        // The lock survives only if the scan/targeting chain keeps it. The
+        // follow invariant is geometry-independent: desired turret yaw is
+        // the target bearing minus hull yaw.
+        assert!(
+            session.sim.current_target == Some(victim_id),
+            "the lock must survive the live targeting chain"
+        );
+        // Geometry-independent invariant: yawing the hull by a quarter
+        // turn must swing the hull-relative desired turret yaw back by the
+        // same angle so the turret keeps pointing at the locked victim.
+        let before = ai_state.desired_turret_yaw;
+        let rotation = cg_mission::oracle_angle_degrees(90);
+        session.sim.objects.get_mut(player_id).unwrap().yaw =
+            session.sim.objects.get(player_id).unwrap().yaw.wrapping_add(rotation);
+        session.advance(&idle);
+        let after = session
+            .sim
+            .ground_ai_state(player_id)
+            .expect("player ground ai lane")
+            .desired_turret_yaw;
+        let swing = (after as i32).wrapping_sub(before as i32);
+        let expected_swing = (rotation as i32).wrapping_neg();
+        let error = swing.wrapping_sub(expected_swing);
+        assert!(
+            error.unsigned_abs() < cg_mission::oracle_angle_degrees(5),
+            "hull rotation counter-rotates the follow solution: before={before:#x} after={after:#x} swing={swing:#x} expected {expected_swing:#x}"
+        );
+        // The servoed actual lanes chase the desired lanes: after settling,
+        // actual turret yaw sits near desired - this is the lane the
+        // renderer articulates from.
+        for _ in 0..120 {
+            session.advance(&idle);
+        }
+        let settled = session.sim.ground_ai_state(player_id).unwrap();
+        let chase_error = (settled.actual_turret_yaw as i32).wrapping_sub(settled.desired_turret_yaw as i32);
+        assert!(
+            chase_error.unsigned_abs() < cg_mission::oracle_angle_degrees(3),
+            "actual turret yaw tracks desired: actual={:#x} desired={:#x}",
+            settled.actual_turret_yaw,
+            settled.desired_turret_yaw,
+        );
+        assert!(
+            settled.actual_turret_yaw != 0 || settled.desired_turret_yaw == 0,
+            "the follow leaves a nonzero articulation lane for a non-centered lock"
+        );
+    }
+
+    /// Rocket lock-on regression through the real asset chain: the 2S6M's
+    /// 3DO gun part ships a corrupt attachment table (the oracle never
+    /// consumed it), which the barrel-tip fallback once chained into the
+    /// fire-control muzzle reference - throwing the height reference tens
+    /// of feet low and cranking the locked rocket aim sky-high. With a
+    /// victim at cannon range on level ground the rocket solution must
+    /// settle within a few degrees of flat: rockets fly flat and carry no
+    /// ballistic lob.
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn ground_2s6m_locked_rockets_aim_flat_in_live_session() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("2s6m").expect("2s6m roster profile"),
+        );
+        let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+            &mut vfs, "C1M1", 32, 20, None, platform,
+        );
+        let player_id = session.sim.player.expect("ground session has a player object");
+        let (px, pz, palt) = {
+            let player = session.sim.objects.get(player_id).unwrap();
+            (player.x, player.z, player.alt)
+        };
+        let mut victim = cg_core::Object {
+            generation: 0,
+            alive: true,
+            behavior: cg_core::object::Behavior::Vehicle,
+            unit: None,
+            x: px,
+            z: pz.wrapping_sub(i64::from(cg_mission::position_units_for_feet(600))),
+            alt: palt,
+            flags: 0x42,
+            damage: 0,
+            hull: 500,
+            age: 0,
+            vx: 0,
+            vz: 0,
+            vy: 0,
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            rotor: 0,
+            blast_radius: 0,
+            dynamics: Default::default(),
+        };
+        victim.unit = None;
+        let victim_id = session.sim.objects.spawn(victim);
+        session.sim.current_target = Some(victim_id);
+        session.sim.selected_weapon = cg_core::WeaponSlot::Rockets;
+        session.sim.weapons.rockets = 40;
+        let idle = empty_input();
+        for _ in 0..400 {
+            session.advance(&idle);
+        }
+        assert!(
+            session.sim.current_target == Some(victim_id),
+            "the lock must survive the live targeting chain"
+        );
+        let settled = session.sim.ground_ai_state(player_id).unwrap();
+        let limit = cg_mission::oracle_angle_degrees(3) as i32;
+        assert!(
+            (settled.actual_turret_pitch as i32).unsigned_abs() < limit as u32,
+            "rocket lock-on settles within 3 degrees of flat, got {:#x} ({:.2} deg)",
+            settled.actual_turret_pitch,
+            settled.actual_turret_pitch as f64 * 360.0 / 4_294_967_296.0,
+        );
+    }
+
+    /// Steering articulation lane: the player wheeled servo writes the
+    /// actual-turn lane the TIRE/WTNK plots consume, so steering input in
+    /// a live session must produce a nonzero lane for the renderer.
+    #[cfg(feature = "asset-tests")]
+    #[test]
+    fn ground_brdm_steering_lane_populates_in_live_session() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("brdm").expect("brdm roster profile"),
+        );
+        let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+            &mut vfs, "C1M1", 32, 20, None, platform,
+        );
+        let player_id = session.sim.player.expect("ground session has a player object");
+        let steer = key_input(&[cg_shell::Key::ArrowUp, cg_shell::Key::ArrowLeft]);
+        for _ in 0..120 {
+            session.advance(&steer);
+        }
+        let ai_state = session.sim.ground_ai_state(player_id).expect("player ground ai lane");
+        assert!(
+            ai_state.steering_angle() != 0,
+            "held steering populates the articulation lane: steering_angle={:#x}",
+            ai_state.steering_angle(),
+        );
     }
 
     #[cfg(feature = "asset-tests")]

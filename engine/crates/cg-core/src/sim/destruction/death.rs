@@ -45,12 +45,16 @@ impl Sim {
             return;
         }
 
-        // Player slots run caseD, which owns its own hull<=0 sequence:
+        // Player helicopters run caseD, which owns its own hull<=0 sequence:
         // the dead airframe keeps integrating under caseD until terrain
         // contact morphs it through FALL to the inert-wreck verb. The
         // structure-death transition (flag clear + kill bookkeeping +
-        // retemplate) is never invoked for them in the oracle.
-        if state.phase == DeathPhase::Live && object.hull <= 0 && !self.is_player_slot(index) {
+        // retemplate) is never invoked for them in the oracle. Player ground
+        // vehicles have no caseD airborne wreck sequence, so they use the
+        // authentic VehicleTransition death lane below.
+        let player_helicopter =
+            self.is_player_slot(index) && object.behavior == crate::object::Behavior::Helicopter;
+        if state.phase == DeathPhase::Live && object.hull <= 0 && !player_helicopter {
             // Preserve the victim's pre-death team/priority byte for oracle
             // kill accounting. Death control then clears those scanner bits
             // with `and byte [object_flags],0x1f`; dead-template replacement

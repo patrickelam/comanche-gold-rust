@@ -186,6 +186,7 @@ impl MissionSession {
     pub(crate) fn record_live_input_generation(
         &mut self,
         generation: &cg_core::OracleGenerationInput,
+        ground: cg_core::GroundControlInput,
     ) {
         if !self.recording_active() {
             return;
@@ -219,12 +220,21 @@ impl MissionSession {
             .and_then(|id| self.sim.objects.get(id))
             .map(|player| player.dynamics.stress)
             .unwrap_or(0);
+        let control = if self.sim.player_platform.ground().is_some() {
+            cg_core::pack_ground_generation_control(&generation, ground)
+        } else {
+            cg_core::pack_oracle_generation_control(
+                &generation,
+                tuning.flight_model,
+                &tuning.assists,
+                stress,
+            )
+        };
         let camera = self.camera_system.mode();
         if let Some(pump) = self.replay_pump.as_mut() {
-            pump.demo_mut()
-                .record_semantic_input_generation(&generation, &tuning, stress, camera);
+            pump.demo_mut().record_input_generation(control, camera);
         } else if let Some(demo) = self.demo_recorder.as_mut() {
-            demo.record_semantic_input_generation(&generation, &tuning, stress, camera);
+            demo.record_input_generation(control, camera);
         }
         self.recording_input_backlog.edges.clear();
     }

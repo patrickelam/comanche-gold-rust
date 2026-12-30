@@ -90,6 +90,7 @@ fn validate_lobby_mode(mode: &str) -> Result<(), String> {
 /// selections use the roster Comanche rather than the oracle baseline so
 /// server-authoritative lanes carry the same gameplay aircraft tuning as
 /// interactive clients.
+#[cfg(test)]
 fn lane_vehicle_profile(allow_aircraft: bool, aircraft: Option<&str>) -> cg_core::VehicleProfile {
     if !allow_aircraft {
         return cg_aircraft::comanche_profile();
@@ -97,6 +98,26 @@ fn lane_vehicle_profile(allow_aircraft: bool, aircraft: Option<&str>) -> cg_core
     aircraft
         .and_then(cg_aircraft::resolve_profile)
         .unwrap_or_else(cg_aircraft::comanche_profile)
+}
+
+/// Resolve one lane's full player platform in the shared aircraft/ground id
+/// namespace. Aircraft ids win ties for legacy compatibility; absent,
+/// forbidden, or unknown selections use the roster Comanche.
+fn lane_player_platform(allow_aircraft: bool, aircraft: Option<&str>) -> cg_core::PlayerPlatform {
+    if !allow_aircraft {
+        return cg_core::PlayerPlatform::COMANCHE;
+    }
+    aircraft
+        .map(|id| {
+            if let Some(aircraft) = cg_aircraft::resolve_profile(id) {
+                cg_core::PlayerPlatform::Aircraft(aircraft)
+            } else if let Some(ground) = cg_vehicles::resolve_profile(id) {
+                cg_core::PlayerPlatform::Ground(ground)
+            } else {
+                cg_core::PlayerPlatform::COMANCHE
+            }
+        })
+        .unwrap_or(cg_core::PlayerPlatform::COMANCHE)
 }
 
 /// Validate that a requested lobby mode agrees with the selected mission's
@@ -1730,13 +1751,20 @@ impl Lobby {
         // this is defense in depth for a roster that changed under a locked
         // selection.
         let allow_aircraft = self.allow_aircraft_selection();
-        let lane_vehicles: Vec<cg_core::VehicleProfile> = self
+        // Per-lane platform resolution in one shared id namespace:
+        // aircraft-roster keys resolve first so any overlap keeps the
+        // legacy interpretation, then the driveable ground roster.
+        let lane_platforms: Vec<cg_core::PlayerPlatform> = self
             .players
             .lock()
             .unwrap()
             .iter()
             .flatten()
-            .map(|player| lane_vehicle_profile(allow_aircraft, player.aircraft.as_deref()))
+            .map(|player| lane_player_platform(allow_aircraft, player.aircraft.as_deref()))
+            .collect();
+        let lane_vehicles: Vec<cg_core::VehicleProfile> = lane_platforms
+            .iter()
+            .map(|platform| platform.aircraft_or_comanche())
             .collect();
         let modifiers: Modifiers = serde_json::from_value(self.modifiers_value())
             .unwrap_or_else(|_| self.modifiers());
@@ -1757,6 +1785,7 @@ impl Lobby {
             lane_slots: lane_slots.clone(),
             lane_loadouts,
             lane_vehicles,
+            lane_platforms,
             options,
             ammo_multiplier: modifiers.ammo_multiplier,
             death_policy: modifiers.death_policy.clone(),
@@ -2289,8 +2318,10 @@ impl Lobby {
         if normalized.is_empty() || normalized.len() > 64 {
             return Err("invalid aircraft id".into());
         }
-        if cg_aircraft::resolve_profile(&normalized).is_none() {
-            return Err(format!("unknown aircraft id {normalized:?}"));
+        if cg_aircraft::resolve_profile(&normalized).is_none()
+            && cg_vehicles::resolve(&normalized).is_none()
+        {
+            return Err(format!("unknown vehicle id {normalized:?}"));
         }
         {
             let mut players = self.players.lock().unwrap();

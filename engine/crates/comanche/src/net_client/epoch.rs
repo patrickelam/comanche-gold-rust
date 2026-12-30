@@ -1004,6 +1004,7 @@ mod tests {
             wind_z: 0,
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
+            platform: cg_core::PlayerPlatform::COMANCHE,
         };
         const PACKET_COUNT: u64 = 12;
         let repeated_event = cg_netproto::WorldEvent {
@@ -1122,6 +1123,7 @@ mod tests {
             wind_z: 0,
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
+            platform: cg_core::PlayerPlatform::COMANCHE,
         };
         let event = cg_netproto::WorldEvent {
             event_id: 55,

@@ -156,7 +156,10 @@ impl GameApp {
     /// of these at once - a gamepad button sets its logical bit, its raw
     /// bit, and nothing else, while a stick deflection raises only axis
     /// digitals.
-    fn capture_non_keyboard_token(input_state: &InputState) -> Option<String> {
+    fn capture_non_keyboard_token(
+        input_state: &InputState,
+        axis_baseline: &cg_shell::GamepadState,
+    ) -> Option<String> {
         use cg_shell::gamepad_button as gpb;
         use cg_shell::mouse_button as mb;
         for bit in [mb::LEFT, mb::RIGHT, mb::MIDDLE, mb::BACK, mb::FORWARD] {
@@ -197,7 +200,7 @@ impl GameApp {
                     return Some(format!("sdl:b{index}"));
                 }
             }
-            if let Some(token) = input::capture_axis_token(pad) {
+            if let Some(token) = input::capture_axis_token(pad, axis_baseline) {
                 return Some(token);
             }
         }
@@ -230,7 +233,10 @@ impl GameApp {
         if capture_start_key_down {
             return;
         }
-        if let Some(token) = input::capture_analog_axis_token(&input_state.gamepad) {
+        if let Some(token) = input::capture_analog_axis_token(
+            &input_state.gamepad,
+            &self.keybind_capture_axis_baseline,
+        ) {
             self.write_captured_binding(action_index, Some(&token));
             self.keybind_capture = None;
             return;
@@ -313,7 +319,10 @@ impl GameApp {
         if capture_start_key_down {
             return;
         }
-        if let Some(token) = Self::capture_non_keyboard_token(input_state) {
+        if let Some(token) = Self::capture_non_keyboard_token(
+            input_state,
+            &self.keybind_capture_axis_baseline,
+        ) {
             self.write_captured_binding(action_index, Some(&token));
             self.keybind_capture = None;
             self.keybind_capture_modifier = None;
@@ -355,6 +364,7 @@ impl GameApp {
             self.keybind_capture = Some(self.keybind_selected);
             self.keybind_capture_wait_release = true;
             self.keybind_capture_modifier = None;
+            self.keybind_capture_axis_baseline = input_state.gamepad;
             self.notice = None;
         }
     }

@@ -10,6 +10,7 @@ asset-tests = []
 
 [dependencies]
 cg-aircraft = { path = "../cg-aircraft" }
+cg-vehicles = { path = "../cg-vehicles" }
 cg-asset = { path = "../cg-asset" }
 cg-core = { version = "0.1.0", path = "../cg-core" }
 cg-harness = { path = "../cg-harness" }

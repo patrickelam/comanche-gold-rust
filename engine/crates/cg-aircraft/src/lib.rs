@@ -169,6 +169,7 @@ pub(crate) fn caps(cannon: i64, rockets: i64, hellfires: i64) -> Option<cg_core:
         artillery: i64::MAX,
         wingmen: i64::MAX,
         sidewinders: i64::MAX,
+        coax: i64::MAX,
     })
 }
 

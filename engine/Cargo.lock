@@ -400,6 +400,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cg-vehicles"
+version = "0.1.0"
+dependencies = [
+ "cg-core",
+ "cg-mission",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -470,6 +478,7 @@ dependencies = [
  "cg-netproto",
  "cg-render",
  "cg-shell",
+ "cg-vehicles",
  "fluidsynth-rs",
  "rodio",
  "rustysynth",

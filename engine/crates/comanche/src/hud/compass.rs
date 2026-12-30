@@ -176,16 +176,21 @@ pub(crate) fn draw_compass(
 
     // Frame projection constants: the tape's lateral tangent scale is the
     // same KX the world projection uses, sheared by the same roll pair.
+    // Ground platforms pin the shear flat: the hull inherits terrain
+    // attitude, so a tape that rolls with the object tilts and slides
+    // vertically on every slope. The compass is a screen-fixed instrument
+    // for them - pinned to the top regardless of hull pitch/roll.
+    let effective_roll = if input.ground_platform { 0 } else { player.roll };
     let projection = cg_render::camera::presentation_projection(
         width as i64,
         height as i64,
         input.optical_zoom_scalar,
         0,
-        player.roll,
+        effective_roll,
     );
     let projection_kx = i64::from(projection.kx);
     let (shear_a, shear_b) =
-        cg_render::poly::roll_shear_coefficients(width as i64, height as i64, player.roll);
+        cg_render::poly::roll_shear_coefficients(width as i64, height as i64, effective_roll);
     // Tape marks draw inside the half-window half-angle (scalar>>1), 45° for
     // the default 0x40000000 scalar.
     let tape_max_units: u32 = input.optical_zoom_scalar >> 1;

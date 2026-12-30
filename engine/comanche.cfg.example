@@ -185,6 +185,38 @@ cyclic_limit_override = RightShift
 pedal_left = A,Numpad0
 pedal_right = S,NumpadDecimal
 
+[vehicle]
+# Player-driven ground vehicles (BRDM/BMP-2 roster selections). These are
+# arcade actions with no retail analogue - the original game never had
+# player-driven vehicles. The arrow/numpad defaults intentionally overlap
+# the cyclic keys: helicopter cyclic has no meaning on a ground platform,
+# so the same physical keys drive both control schemes depending on the
+# selected platform. Held forward/reverse is full throttle in that
+# direction; brake is a held level.
+vehicle_forward = Up,Numpad8
+vehicle_reverse = Down,Numpad2
+vehicle_steer_left = Left,Numpad4
+vehicle_steer_right = Right,Numpad6
+vehicle_brake = LeftShift
+# Driving preferences. invert_reverse_steering (default true) flips the
+# steering demand while the vehicle moves backwards so the controls keep
+# their car-like backing-up meaning; set false for raw transmission-style
+# steering that always turns the same way regardless of travel direction.
+invert_reverse_steering = true
+
+[turret]
+# Manual turret slew for armed ground vehicles. While a target lock is
+# held these trim the lock-on baseline instead of steering the turret
+# absolutely; the recenter key zeroes the trim (or walks an unlocked
+# turret back to the hull centerline). J/I/K/L overlap helicopter flight-
+# system keys that are inert on a ground platform; turret_recenter shares
+# the multiplayer respawn key, which is only meaningful while dead.
+turret_left = J
+turret_right = L
+turret_up = I
+turret_down = K
+turret_recenter = T
+
 [collective]
 # Persistent collective positions: pressing one moves the collective lever
 # to that percentage of its travel and leaves it there. 0 is lowest, 100
@@ -299,6 +331,16 @@ optical_zoom_out = Quote
 zoom_fine = RightShift
 mfd_zoom_in = Period
 mfd_zoom_out = Comma
+# Zoom-preset stepping - a non-oracle convenience input with no retail
+# equivalent, so it ships unbound. Each press of `zoom_preset_step` selects
+# the next entry of `zoom_presets`, a comma-separated list of magnification
+# percentages of the vehicle's authored gunsight cap: 0 is the unzoomed
+# view, 100 is the vehicle's maximum zoom (8x on the tanks, less elsewhere;
+# helicopters keep the oracle 1.73x ceiling). Entries sort ascending, so
+# `0,100` toggles straight between fully out and fully in, while `0,50,100`
+# walks through a halfway stop first.
+zoom_preset_step = unbound
+zoom_presets = 0,50,100
 
 [hud]
 hud_detail = D

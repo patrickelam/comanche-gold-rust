@@ -544,6 +544,351 @@ impl Default for VehicleProfile {
     }
 }
 
+/// Maximum direct-fire weapon entries in one player ground vehicle's fixed
+/// armament table. The proof vehicles use one entry; the small fixed table
+/// keeps profile construction compile-time and deterministic.
+pub const GROUND_WEAPON_CAPACITY: usize = 4;
+
+/// Miles-per-hour conversion into oracle object-position units per 60 Hz
+/// tick. Positions use `POSITION_UNITS_PER_FOOT`; one mile per hour is
+/// 22/15 feet per second and one tick is 1/60 second.
+pub const fn ground_speed_mph(mph: i64) -> i64 {
+    mph * cg_mission::position_units_for_feet(22) / (15 * 60)
+}
+
+/// Feet-per-second conversion into oracle object-position units per 60 Hz
+/// tick, for projectile muzzle velocities. The oracle's stock cannon
+/// impulse is 10 feet per tick = 600 ft/s.
+pub const fn muzzle_velocity_fps(fps: i64) -> i32 {
+    (fps * cg_mission::position_units_for_feet(1) / 60) as i32
+}
+
+
+
+/// Chassis integration family selected by the vehicle's `.AI` move verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundChassisKind {
+    /// TRCK wheeled steering: a steering-angle lane integrates toward its
+    /// commanded value and forward motion follows the resulting arc.
+    Wheeled,
+    /// TANK-family tracked steering: the turn lane is a direct yaw rate and
+    /// pivot steering is available near zero speed.
+    Tracked,
+}
+
+/// Oracle ground-discharge constructor family reused by a player weapon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundDischargeKind {
+    /// GUN1 tracer constructor family.
+    Gun1,
+    /// GUN2 heavy direct-fire constructor family.
+    Gun2,
+    /// GUN3 missile/rocket constructor family, fixed-rocket branch (the
+    /// NPC control byte's 0x40 arm).
+    Gun3,
+    /// GUN3 guided-missile branch (control byte 0x40 clear): the dynamic
+    /// Stinger-family constructor tracking the launcher lane's target
+    /// link. Player composite loadouts use this for ATGM armament.
+    Gun3Guided,
+    /// Laser-guided Hellfire family: same guided constructor but the
+    /// Hellfire behavior/payload, and guidance re-reads the launcher's
+    /// live target link every update - the launch platform must hold its
+    /// lock through flight, unlike the fire-and-forget Stinger branch.
+    Hellfire,
+}
+
+/// One player-ground-vehicle weapon entry. `slot` selects the deterministic
+/// ammunition lane in `WeaponStores`; `capacity` is both the construction
+/// load and the FARP ceiling for that lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundWeaponProfile {
+    pub slot: crate::weapons::WeaponSlot,
+    pub discharge: GroundDischargeKind,
+    pub cadence_ticks: u8,
+    pub capacity: i64,
+    /// Gun-space muzzle mount table in the 16.16 fixed-point feet convention
+    /// of the 3DO attachment records: x right, y aft-positive (negative =
+    /// barrel-forward), z up-positive. The mount rotates through the full
+    /// hull/turret-yaw/gun-elevation transform chain, so each entry is the
+    /// barrel tip relative to the gun pivot. Successive shots alternate
+    /// through the table, which is how multi-barrel mounts (the ZSU's quad
+    /// 23mm cradle pair, the 2S6M's twin side-by-side cannons) distribute
+    /// their fire across the visual barrels.
+    ///
+    /// An empty table keeps the model-driven behavior: the gun part's own
+    /// attachment 0 when the 3DO authors one (the tank/howitzer barrel
+    /// tips), or the plain turret-pivot chain when it does not.
+    pub mounts: &'static [[i32; 3]],
+    /// Muzzle velocity in oracle object-position units per tick, authored
+    /// through `muzzle_velocity_fps`. Player fire uses this instead of the
+    /// oracle's universal 600 ft/s impulse, and the lock-on fire-control
+    /// solution derives its flight-time estimate from the same lane so
+    /// lead and ballistic drop stay consistent with the round actually
+    /// fired. Inert for missile entries (the guided constructors own
+    /// their acceleration profiles) and never consumed by NPC fire,
+    /// which keeps the byte-exact oracle impulse.
+    pub muzzle_velocity: i32,
+}
+
+/// Compile-time player ground-drive constants. Speeds and accelerations are
+/// oracle object-position units per tick (or per tick squared); angles use
+/// the oracle full-circle `u32` unit system viewed as signed `i32` lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundDriveProfile {
+    pub max_forward_speed: i64,
+    pub max_reverse_speed: i64,
+    pub acceleration: i64,
+    pub brake_deceleration: i64,
+    pub coast_deceleration: i64,
+    /// Steering servo rate in angle units per tick. Wheeled vehicles apply
+    /// this to `steering_angle_limit`; tracked vehicles treat the limit as
+    /// their maximum yaw rate instead.
+    pub steering_rate: i32,
+    pub steering_angle_limit: i32,
+    /// Tracked chassis may pivot in place when the throttle is zero.
+    pub pivot_steering: bool,
+    /// Invert the steering demand while reversing so the controls keep
+    /// their car-like backing-up meaning. Most drivers expect this on;
+    /// the roster can ship it off for vehicles whose controls mimic the
+    /// raw transmission, and the host config can override per player.
+    pub invert_reverse_steering: bool,
+}
+
+/// Manual turret behavior. Yaw limits are optional because a tank turret
+/// rotates through the full circle; pitch limits are signed oracle angle
+/// units with positive values elevated, matching the ground-AI turret lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundTurretProfile {
+    pub yaw_min: Option<i32>,
+    pub yaw_max: Option<i32>,
+    /// Depression limit over the hull forward/rear centerline, signed oracle
+    /// angle units with negative values depressed. This is the conservative
+    /// limit that keeps the barrel from striking the hull decks.
+    pub pitch_min: i32,
+    pub pitch_max: i32,
+    /// Depression limit over the hull flanks, when the vehicle can aim lower
+    /// once the barrel clears the decks. `None` means uniform depression
+    /// (`pitch_min` at every azimuth). When set, the effective depression
+    /// limit interpolates between `pitch_min` on the centerline and this
+    /// value on the beams, weighted by `|sin(turret yaw)|`.
+    pub pitch_min_side: Option<i32>,
+    /// Mesh-authored barrel rest elevation, signed oracle angle units. The
+    /// gun model's barrels are cranked upward in the mesh itself (the ZSU's
+    /// AA mount sits at roughly +25 degrees at zero joint), so the physical
+    /// barrel direction is always `joint + gun_rest_elevation`. The fire
+    /// direction, the lock-on solution, and the HUD sight all consume the
+    /// physical angle so the tracers match the visual barrels at every
+    /// elevation. `pitch_min`/`pitch_max`/`pitch_min_side` are authored as
+    /// PHYSICAL barrel limits; the joint clamps are derived by subtracting
+    /// this rest angle.
+    pub gun_rest_elevation: i32,
+    /// Manual trim rates at full input deflection, angle units per tick.
+    pub yaw_trim_rate: i32,
+    pub pitch_trim_rate: i32,
+    /// Servo rate used while tracking a locked target.
+    pub lock_on_rate: i32,
+    /// Return-to-center rate for the recenter command.
+    pub center_rate: i32,
+}
+
+impl GroundTurretProfile {
+    /// Effective depression limit at one hull-relative turret yaw, in the
+    /// same signed angle units as `pitch_min`. The interpolation weight is
+    /// the CORDIC `|sin|` of the yaw, so the limit relaxes smoothly from
+    /// the centerline value to the flank value as the barrel swings abeam.
+    pub fn effective_pitch_min(&self, turret_yaw: i32) -> i32 {
+        let Some(side) = self.pitch_min_side else {
+            return self.pitch_min;
+        };
+        let weight = cg_mission::fixed_trig::sin32(turret_yaw as u32).abs();
+        self.pitch_min + (((i64::from(side) - i64::from(self.pitch_min)) * weight) >> 30) as i32
+    }
+
+    /// Depression clamp for the servo joint lane at one hull-relative yaw.
+    /// The authored limits are physical barrel angles; the joint sits the
+    /// mesh rest elevation below them, so a vehicle whose barrels are
+    /// cranked in the mesh can still depress the physical barrel onto the
+    /// plane - the joint simply travels negative past zero.
+    pub fn joint_pitch_min(&self, turret_yaw: i32) -> i32 {
+        self.effective_pitch_min(turret_yaw) - self.gun_rest_elevation
+    }
+
+    /// Elevation clamp for the servo joint lane: the authored physical
+    /// maximum minus the mesh rest angle.
+    pub fn joint_pitch_max(&self) -> i32 {
+        self.pitch_max - self.gun_rest_elevation
+    }
+}
+
+/// Player-ground behavioral profile. This is the ground counterpart of
+/// [`VehicleProfile`]: presentation-independent deterministic parameters
+/// baked by the content roster. Unlike aircraft there is no oracle player
+/// baseline, so every constant is an explicit proof-vehicle value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundVehicleProfile {
+    /// `.AI` record loaded for the live vehicle.
+    pub model_asset: &'static str,
+    /// Dead-template `.AI` record used by the destruction transition.
+    pub dead_model_asset: &'static str,
+    /// Oracle move-verb spelling (for example `TRCK` or `TANK`).
+    pub move_verb: &'static str,
+    pub chassis: GroundChassisKind,
+    /// Replacement hull when the `.AI` record's authored hit points should
+    /// not be the player proof value.
+    pub hull_override: Option<i32>,
+    pub drive: GroundDriveProfile,
+    pub turret: Option<GroundTurretProfile>,
+    /// Fixed armament table, sorted in weapon-selection order.
+    pub weapons: &'static [GroundWeaponProfile],
+    /// Collision damage multiplier in 16.16 fixed point.
+    pub collision_damage_scale: i32,
+    /// Presentation camera vertical seat offset in object-position units.
+    pub camera_height: i64,
+    /// Presentation driver-eye forward offset in object-position units,
+    /// positive toward the nose. On turretless platforms camera 1 is the
+    /// driver's windshield view and the eye slides forward in the HULL
+    /// frame to where the cab glass would be. On turreted platforms the
+    /// offset applies in the TURRET frame - it slides the gunner eye
+    /// forward along the gun direction past roofline clutter (launcher
+    /// rails, radar heads) that would otherwise fill the sight picture.
+    pub camera_forward: i64,
+    /// Presentation override for the camera-1 eye raise above the pivot in
+    /// object-position units. `None` keeps the default half camera height,
+    /// which situates the gunner eye just above the roofline on vehicles
+    /// with clean turret roofs. Vehicles with tall turret clutter (SA-8's
+    /// radar head, SA-13's launcher pods) need an explicit lift so the
+    /// sight line clears the obstruction.
+    pub camera_eye_lift: Option<i64>,
+    /// Presentation chase-camera distance in object-position units.
+    pub chase_distance: i64,
+    /// Gunsight magnification cap in hundredths (400 = 4x). Presentation-only
+    /// zoom-range data: wider than the oracle helicopter floor because ground
+    /// gunnery reaches much further than the cannon solutions the oracle
+    /// clamp was tuned for.
+    pub max_zoom_x100: u32,
+    /// Preflight loadout-screen fit. `None` keeps the vehicle entirely on its
+    /// fixed roster weapon table (pure gun platforms, unarmed trucks); `Some`
+    /// exposes assignable hardpoints on the preflight screen, and the
+    /// Rockets/Stingers ammunition lanes become loadout-driven instead of
+    /// roster-fixed. The roster weapon entries for those lanes still carry
+    /// cadence/discharge/mount data - the loadout governs round counts only.
+    pub loadout: Option<GroundLoadoutProfile>,
+}
+
+/// Player-ground-vehicle preflight hardpoint fit. The loadout screen's
+/// count-cycle machinery is family-agnostic: each activation consumes one
+/// hardpoint slot and adds the oracle family quantum (4 rockets or 2
+/// stingers per slot). The allow flags are the per-vehicle balancing lever -
+/// a stinger-only carrier refuses rocket increments regardless of free
+/// slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundLoadoutProfile {
+    /// Assignable hardpoint slots. There is no EFAMS boundary on a ground
+    /// vehicle; every slot is always present.
+    pub hardpoints: u8,
+    pub rockets_allowed: bool,
+    pub stingers_allowed: bool,
+    /// Hellfires cost one slot per round (the oracle quantum), so they are
+    /// the densest anti-armor fit - carriers that allow them are the
+    /// balance outliers and the flag stays vehicle-specific.
+    pub hellfires_allowed: bool,
+}
+
+/// The player object's platform: either an aircraft using the existing
+/// [`VehicleProfile`] behavior surface or a ground vehicle using
+/// [`GroundVehicleProfile`]. Aircraft remains the default in every legacy
+/// construction path, which is what keeps stock digests and network traffic
+/// unchanged when no ground vehicle is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerPlatform {
+    Aircraft(VehicleProfile),
+    Ground(GroundVehicleProfile),
+}
+
+impl PlayerPlatform {
+    pub const COMANCHE: Self = Self::Aircraft(VehicleProfile::COMANCHE);
+
+    pub const fn is_ground(self) -> bool {
+        matches!(self, Self::Ground(_))
+    }
+
+    pub const fn aircraft(self) -> Option<VehicleProfile> {
+        match self {
+            Self::Aircraft(profile) => Some(profile),
+            Self::Ground(_) => None,
+        }
+    }
+
+    pub const fn ground(self) -> Option<GroundVehicleProfile> {
+        match self {
+            Self::Aircraft(_) => None,
+            Self::Ground(profile) => Some(profile),
+        }
+    }
+
+    /// Aircraft behavior profile for systems that remain aircraft-only.
+    /// Ground platforms intentionally fall back to the stock airframe here;
+    /// callers that change behavior must branch on `is_ground` first.
+    pub const fn aircraft_or_comanche(self) -> VehicleProfile {
+        match self {
+            Self::Aircraft(profile) => profile,
+            Self::Ground(_) => VehicleProfile::COMANCHE,
+        }
+    }
+
+    pub const fn behavior(self) -> crate::object::Behavior {
+        match self {
+            Self::Aircraft(_) => crate::object::Behavior::Helicopter,
+            Self::Ground(_) => crate::object::Behavior::Vehicle,
+        }
+    }
+
+    /// Optical-zoom magnification cap in hundredths. Aircraft keep the oracle
+    /// floor - cot(30°) at the narrowest clamped scalar is 1.732x; ground
+    /// platforms read their authored gunsight value.
+    pub const fn max_zoom_x100(self) -> u32 {
+        match self {
+            Self::Aircraft(_) => 173,
+            Self::Ground(profile) => profile.max_zoom_x100,
+        }
+    }
+
+    pub const fn model_asset(self) -> &'static str {
+        match self {
+            Self::Aircraft(profile) => profile.model_asset,
+            Self::Ground(profile) => profile.model_asset,
+        }
+    }
+
+    pub const fn hull_override(self) -> Option<i32> {
+        match self {
+            Self::Aircraft(profile) => profile.hull_override,
+            Self::Ground(profile) => profile.hull_override,
+        }
+    }
+}
+
+impl Default for PlayerPlatform {
+    fn default() -> Self {
+        Self::COMANCHE
+    }
+}
+
+/// Semantic player-ground control sample. `throttle` and `steering` use the
+/// same ±1020 internal-axis magnitude as cyclic input: positive throttle is
+/// forward and positive steering is right. `turret_yaw` and `turret_pitch`
+/// are rate commands in the same units; `brake` is a level and
+/// `recenter_turret` is consumed as a command edge by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroundControlInput {
+    pub throttle: i32,
+    pub steering: i32,
+    pub turret_yaw: i32,
+    pub turret_pitch: i32,
+    pub brake: bool,
+    pub recenter_turret: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

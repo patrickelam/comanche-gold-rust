@@ -1312,8 +1312,11 @@ pub struct LaneState {
     pub server_tick: u64,
     pub lane: u8,
     pub object: ObjectRef,
-    pub weapons: [u32; 7],
-    pub weapon_capacity: [u32; 7],
+    /// Per-slot ammunition counts indexed by weapon-slot ordinal. Eight
+    /// lanes: the seven oracle classes plus the clean-room coaxial
+    /// machine-gun class at index 7.
+    pub weapons: [u32; 8],
+    pub weapon_capacity: [u32; 8],
     pub selected_weapon: u8,
     pub current_target: ObjectRef,
     pub previous_target: ObjectRef,
@@ -1365,7 +1368,7 @@ pub struct LaneState {
     pub kill_stats: [u32; 7],
 }
 
-pub const LANE_ENTRY_LEN: usize = 507;
+pub const LANE_ENTRY_LEN: usize = 515;
 
 pub fn encode_lane_entry(lane: &LaneState, out: &mut Vec<u8>) {
     push_u64(out, lane.server_tick);
@@ -1416,8 +1419,8 @@ pub fn encode_lane_entry(lane: &LaneState, out: &mut Vec<u8>) {
 }
 
 fn read_lane_entry(reader: &mut Reader<'_>) -> WireResult<LaneState> {
-    let mut weapons = [0u32; 7];
-    let mut weapon_capacity = [0u32; 7];
+    let mut weapons = [0u32; 8];
+    let mut weapon_capacity = [0u32; 8];
     let mut memory = [TargetMemorySlot::default(); 6];
     let mut kill_stats = [0u32; 7];
     let server_tick = reader.u64()?;
@@ -1479,7 +1482,7 @@ fn read_lane_entry(reader: &mut Reader<'_>) -> WireResult<LaneState> {
             kill_stats
         },
     };
-    if lane_state.selected_weapon > 6 {
+    if lane_state.selected_weapon > 7 {
         return Err(WireError::Invalid("invalid selected weapon slot"));
     }
     if lane_state.landing_cue_valid > 1 {
@@ -2232,8 +2235,8 @@ mod tests {
             server_tick: 10,
             lane: 1,
             object: ObjectRef::new(0, 1),
-            weapons: [1, 2, 3, 4, 5, 6, 7],
-            weapon_capacity: [7, 6, 5, 4, 3, 2, 1],
+            weapons: [1, 2, 3, 4, 5, 6, 7, 8],
+            weapon_capacity: [8, 7, 6, 5, 4, 3, 2, 1],
             selected_weapon: 1,
             current_target: ObjectRef::new(10, 1),
             previous_target: ObjectRef::invalid(),

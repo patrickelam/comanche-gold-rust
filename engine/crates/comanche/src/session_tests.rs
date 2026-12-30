@@ -150,6 +150,7 @@ fn test_registration(
         collision,
         body_attachments: Vec::new(),
         turret_attachments: Vec::new(),
+        gun_attachments: Vec::new(),
     }
 }
 

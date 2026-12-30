@@ -130,11 +130,26 @@ pub fn type_collision_profile(model: &cg_asset::three_do::Model) -> CollisionPro
     let horizontal_radius = scale_extent(unscaled_horizontal_radius) as i64;
     let forward_extent = scale_extent(header_dwords[0]);
     let coarse = ((forward_extent as u32).wrapping_add(horizontal_radius as u32) >> 1) as i32 as i64;
+    // Oriented-box facts for the player ground collision resolver. The
+    // header cache separates longitudinal (+0x1c/+0x20 y min/max) from
+    // lateral (+0x24/+0x28 x min/max) extents; the scalar radius above
+    // mashes them together, but a long hull's flanks are nowhere near its
+    // half-length out, and vehicle-vs-vehicle contact needs the rectangle.
+    // +0x10 is not a longitudinal extent at all: it is the model's 3D
+    // bounding-sphere radius (BLDNG_H 4244997 == the diagonal of its
+    // horizontal/vertical extents), so deriving length from it padded
+    // every collision box out to the corner diagonal.
+    let half_length =
+        scale_extent((-header_dwords[3]).max(header_dwords[4])) as i64;
+    let half_width =
+        scale_extent((-header_dwords[5]).max(header_dwords[6])) as i64;
     CollisionProfile {
         coarse_radius: coarse,
         horizontal_radius,
         lower_extent: scale_extent(header_dwords[1]) as i64,
         upper_extent: scale_extent(header_dwords[2]) as i64,
+        half_length,
+        half_width,
     }
 }
 
@@ -358,6 +373,16 @@ pub fn spawn_mission_objects(
         let type_turret_attachments = objtype
             .parts
             .get(1)
+            .and_then(|part_name| model_cache.get(part_name))
+            .map(|model| model.attachments.clone())
+            .unwrap_or_default();
+        // Part 2 in the TANK-family layout is the high-detail gun/barrel
+        // model (the .AI descriptors annotate it directly: "2 gun/missile
+        // launcher"). Its attachment 0 is the authored barrel tip the
+        // player muzzle chain consumes.
+        let type_gun_attachments = objtype
+            .parts
+            .get(2)
             .and_then(|part_name| model_cache.get(part_name))
             .map(|model| model.attachments.clone())
             .unwrap_or_default();
@@ -661,6 +686,7 @@ pub fn spawn_mission_objects(
                 collision,
                 body_attachments: type_body_attachments.clone(),
                 turret_attachments: type_turret_attachments.clone(),
+                gun_attachments: type_gun_attachments.clone(),
             },
         );
         // The coarse family selects the destruction body; the raw verb and

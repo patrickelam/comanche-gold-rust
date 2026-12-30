@@ -396,6 +396,23 @@ impl LoadoutState {
         self.caps[family.index()]
     }
 
+    /// Host deviation: overwrite the working count targets (Hellfires,
+    /// Stingers, Rockets order). Platform selection installs the selected
+    /// vehicle's authored default fit so the reset control and the entry
+    /// initialization pass converge on that fit rather than the mission
+    /// header's helicopter-authored bytes.
+    pub fn set_target_counts(&mut self, targets: [u8; 3]) {
+        for (cycle, target) in self.counts.iter_mut().zip(targets) {
+            cycle.target = target;
+        }
+    }
+
+    /// Restore the mission-header targets captured at construction - the
+    /// aircraft-selection counterpart of [`Self::set_target_counts`].
+    pub fn restore_mission_targets(&mut self) {
+        self.set_target_counts(self.mission_targets);
+    }
+
     fn active_slot_count(&self) -> usize {
         if self.show_efams {
             self.base_slots + self.efams_slots
@@ -595,6 +612,39 @@ mod tests {
         assert!(state.hardpoint_occupants()[..INTERNAL_HARDPOINTS]
             .iter()
             .all(|slot| *slot == Some(OrdnanceFamily::Rockets)));
+    }
+
+    #[test]
+    fn ground_fit_seeds_roster_defaults_through_targets_and_caps() {
+        // The menu-layer ground sequence: hardpoint geometry with no EFAMS
+        // boundary, a zero cap on the disallowed family, roster-default
+        // targets, then the apply-stores seed. A mixed four-slot fit with
+        // two slots of rockets (8 rounds) and two of stingers (4) fills
+        // exactly.
+        let mut state = LoadoutState::from_mission_header(&header(2, 2, 44, true, 0));
+        state.set_efams_capable(false);
+        state.set_hardpoint_geometry(4, 0);
+        state.set_store_caps([0, u16::MAX, u16::MAX]);
+        state.set_target_counts([0, 4, 8]);
+        state.apply_stores(LoadoutStores { rockets: 8, stingers: 4, hellfires: 0, show_efams: false });
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 8);
+        assert_eq!(state.count(OrdnanceFamily::Stingers), 4);
+        assert!(!state.increment_enabled(), "the default fit fills all four slots");
+        // Reset converges on the roster fit rather than the header bytes.
+        state.decrement(OrdnanceFamily::Rockets);
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Rockets), 8);
+        assert_eq!(state.count(OrdnanceFamily::Stingers), 4);
+        // Hellfires are unreachable on a ground fit even with free slots.
+        state.decrement(OrdnanceFamily::Rockets);
+        state.decrement(OrdnanceFamily::Rockets);
+        assert!(!state.increment(OrdnanceFamily::Hellfires));
+        // Restoring the mission targets re-arms the aircraft semantics;
+        // the menu layer lifts the family caps at the same time.
+        state.set_store_caps([u16::MAX; 3]);
+        state.restore_mission_targets();
+        state.reset_to_defaults();
+        assert_eq!(state.count(OrdnanceFamily::Hellfires), 2);
     }
 
     #[test]

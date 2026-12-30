@@ -125,6 +125,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 3_783_474,
             lower_extent: -59_862,
             upper_extent: 7_487_900,
+            half_length: 3_783_474,
+            half_width: 3_783_474,
         },
         // AIRBOOM.3DO header [1390229,-983040,983040,0,0,-983040,983040].
         crate::weapons::EffectKind::AirBoom => CollisionProfile {
@@ -132,6 +134,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 1_310_715,
             lower_extent: -1_310_715,
             upper_extent: 1_310_715,
+            half_length: 1_310_715,
+            half_width: 1_310_715,
         },
         // DIRTBOOM.3DO header [2473062,0,2097152,0,0,-1310720,786432].
         crate::weapons::EffectKind::DirtBoom => CollisionProfile {
@@ -139,6 +143,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 1_747_620,
             lower_extent: 0,
             upper_extent: 2_796_192,
+            half_length: 1_747_620,
+            half_width: 1_747_620,
         },
         // DUST.3DO header [2713222,-458752,2162688,0,0,-1638400,983040].
         crate::weapons::EffectKind::DustBoom => CollisionProfile {
@@ -146,6 +152,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 2_184_525,
             lower_extent: -611_667,
             upper_extent: 2_883_573,
+            half_length: 2_184_525,
+            half_width: 2_184_525,
         },
         // WETU.3DO header [1955081,-524288,1572864,0,327406,-983040,1114112].
         crate::weapons::EffectKind::WetBoom => CollisionProfile {
@@ -153,6 +161,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 1_485_477,
             lower_extent: -699_048,
             upper_extent: 2_097_144,
+            half_length: 1_485_477,
+            half_width: 1_485_477,
         },
         // Non-blast effects never enter the pulse path; the compact visual
         // bodies share the small legacy stand-in.
@@ -161,6 +171,8 @@ pub(in crate::sim) fn effect_collision_profile(kind: crate::weapons::EffectKind)
             horizontal_radius: 30 * 87_381,
             lower_extent: -30 * 87_381,
             upper_extent: 30 * 87_381,
+            half_length: 30 * 87_381,
+            half_width: 30 * 87_381,
         },
     }
 }

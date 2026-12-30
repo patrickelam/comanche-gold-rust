@@ -409,6 +409,16 @@ pub const SIM_PAUSE: &str = "sim_pause";
 pub const ALTITUDE_LOCK_ENTRY: &str = "altitude_lock_entry";
 pub const MENU_DECREMENT: &str = "menu_decrement";
 pub const MENU_INCREMENT: &str = "menu_increment";
+pub const VEHICLE_FORWARD: &str = "vehicle_forward";
+pub const VEHICLE_REVERSE: &str = "vehicle_reverse";
+pub const VEHICLE_STEER_LEFT: &str = "vehicle_steer_left";
+pub const VEHICLE_STEER_RIGHT: &str = "vehicle_steer_right";
+pub const VEHICLE_BRAKE: &str = "vehicle_brake";
+pub const TURRET_LEFT: &str = "turret_left";
+pub const TURRET_RIGHT: &str = "turret_right";
+pub const TURRET_UP: &str = "turret_up";
+pub const TURRET_DOWN: &str = "turret_down";
+pub const TURRET_RECENTER: &str = "turret_recenter";
 
 /// Every bindable input action in the game. The shipped config contains one
 /// explicitly labeled entry for each row; missing entries fall back to these
@@ -531,6 +541,10 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "zoom_fine", section: "zoom", default: "RightShift", oracle: "RightShift" },
     KeybindSpec { action: "mfd_zoom_in", section: "zoom", default: "Period", oracle: "Period" },
     KeybindSpec { action: "mfd_zoom_out", section: "zoom", default: "Comma", oracle: "Comma" },
+    // Zoom-preset stepping - a non-oracle convenience input like the view
+    // cycle, so it ships unbound. Each press selects the next entry of the
+    // `[zoom] zoom_presets` percentage list.
+    KeybindSpec { action: "zoom_preset_step", section: "zoom", default: "unbound", oracle: "" },
 
     // HUD, map, and help.
     KeybindSpec { action: "hud_detail", section: "hud", default: "D", oracle: "D" },
@@ -576,6 +590,27 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     // Multiplayer-only respawn request under the `manual_respawn` death
     // policy - packed as control command 0x04 on the dead lane's record.
     KeybindSpec { action: MP_RESPAWN, section: "menu", default: "T", oracle: "T" },
+
+    // Ground-vehicle driving (player-ground-vehicles spec §2.1). These are
+    // new arcade actions with no oracle counterpart: the oracle never had
+    // player-driven vehicles, so the oracle-reset column ships unbound.
+    // Defaults reuse the cyclic/pedal physical keys - those helicopter
+    // systems have no meaning on a ground platform, so the overlap never
+    // fires in practice.
+    KeybindSpec { action: VEHICLE_FORWARD, section: "vehicle", default: "Up,Numpad8", oracle: "" },
+    KeybindSpec { action: VEHICLE_REVERSE, section: "vehicle", default: "Down,Numpad2", oracle: "" },
+    KeybindSpec { action: VEHICLE_STEER_LEFT, section: "vehicle", default: "Left,Numpad4", oracle: "" },
+    KeybindSpec { action: VEHICLE_STEER_RIGHT, section: "vehicle", default: "Right,Numpad6", oracle: "" },
+    KeybindSpec { action: VEHICLE_BRAKE, section: "vehicle", default: "LeftShift", oracle: "" },
+
+    // Manual turret slew. J/L/I/K sit on helicopter flight-system keys
+    // that are inert on a ground platform; the recenter action shares the
+    // multiplayer respawn key, which is meaningful only while dead.
+    KeybindSpec { action: TURRET_LEFT, section: "turret", default: "J", oracle: "" },
+    KeybindSpec { action: TURRET_RIGHT, section: "turret", default: "L", oracle: "" },
+    KeybindSpec { action: TURRET_UP, section: "turret", default: "I", oracle: "" },
+    KeybindSpec { action: TURRET_DOWN, section: "turret", default: "K", oracle: "" },
+    KeybindSpec { action: TURRET_RECENTER, section: "turret", default: "T", oracle: "" },
 ];
 
 fn parse_binding_list(value: &str) -> Vec<String> {

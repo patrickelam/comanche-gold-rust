@@ -737,7 +737,22 @@ impl Sim {
     fn observer_frame(&self) -> Option<(ObjectId, i64, i64, i64, u32)> {
         let player_id = self.player?;
         let player = self.objects.get(player_id)?;
-        Some((player_id, player.x, player.alt, player.z, player.yaw))
+        // Ground platforms scan through the gunner sight, not the hull
+        // nose: the aperture centres on the composed turret direction so
+        // the driver can lock whatever the gun is looking at, including
+        // targets behind the chassis when the turret is traversed aft.
+        // Helicopters keep the oracle airframe-centered cone.
+        let yaw = if self.player_platform.is_ground() {
+            let turret_yaw = self
+                .ground_ai
+                .get(&object_key(player_id.index, player_id.generation))
+                .map(|state| state.actual_turret_yaw)
+                .unwrap_or(0);
+            player.yaw.wrapping_add(turret_yaw)
+        } else {
+            player.yaw
+        };
+        Some((player_id, player.x, player.alt, player.z, yaw))
     }
 
     /// Classify one object against a player scan mode without mutating any
@@ -1564,16 +1579,49 @@ impl Sim {
             // disabled class cannot be directly selected, and cycling
             // skips past it. The stock Comanche mask is zero, which keeps
             // every input byte-identical to the unfiltered oracle cycle.
-            let disabled = self.player_vehicle.disabled_weapons;
+            // Ground composite loadouts derive the mask from the roster
+            // weapon table instead: a slot with no weapon entry is
+            // unselectable, so cycling only lands on systems the vehicle
+            // actually carries (player-ground-vehicles spec §4.4).
+            let disabled = match self.player_platform {
+                crate::vehicle::PlayerPlatform::Ground(ground) => {
+                    let mut mask = 0u8;
+                    for slot in WeaponSlot::ALL {
+                        if !ground.weapons.iter().any(|weapon| weapon.slot == slot) {
+                            if let Some(bit) = weapon_toggle::for_weapon_slot(slot) {
+                                mask |= bit;
+                            }
+                        }
+                    }
+                    mask
+                }
+                crate::vehicle::PlayerPlatform::Aircraft(_) => self.player_vehicle.disabled_weapons,
+            };
             if let Some(slot) = inputs.weapon_select {
                 if !slot.disabled_by(disabled) {
                     self.selected_weapon = slot;
                 }
             }
             if inputs.weapon_cycle != 0 {
-                self.selected_weapon = self
-                    .selected_weapon
-                    .cycle_skipping_disabled(inputs.weapon_cycle, disabled);
+                self.selected_weapon = match self.player_platform {
+                    // Ground cycling walks the roster weapon table itself:
+                    // the wingman slot carries no toggle bit, so the mask
+                    // path cannot keep the cycle inside the composite
+                    // table the way it does for airframe restrictions.
+                    crate::vehicle::PlayerPlatform::Ground(ground) if !ground.weapons.is_empty() => {
+                        let position = ground
+                            .weapons
+                            .iter()
+                            .position(|weapon| weapon.slot == self.selected_weapon)
+                            .unwrap_or(0);
+                        let count = ground.weapons.len() as i32;
+                        let next = (position as i32 + inputs.weapon_cycle).rem_euclid(count);
+                        ground.weapons[next as usize].slot
+                    }
+                    _ => self
+                        .selected_weapon
+                        .cycle_skipping_disabled(inputs.weapon_cycle, disabled),
+                };
             }
         }
         // TM mode key logic (targeting-spec §6/§7). These are persistent

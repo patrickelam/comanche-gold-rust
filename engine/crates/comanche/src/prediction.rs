@@ -33,6 +33,12 @@ pub(crate) struct PredictionEnvironment<'a> {
     /// Player aircraft behavioral profile - must match the authoritative
     /// sim's construction input or prediction diverges from the server.
     pub vehicle: cg_core::VehicleProfile,
+    /// Full player platform selection. Ground platforms take the explicit
+    /// input-delay fallback (player-ground-vehicles spec §2.5): no local
+    /// motion integration runs at all, so the ownship presentation tracks
+    /// the authoritative replicated stream instead of a wrong-model
+    /// helicopter prediction.
+    pub platform: cg_core::PlayerPlatform,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +232,14 @@ impl OwnshipPredictor {
     }
 
     fn integrate_record(&mut self, record: [u8; 8], environment: &PredictionEnvironment<'_>) {
+        // Ground-platform input-delay fallback: the helicopter airframe
+        // integrator is the wrong model entirely, and there is no ground
+        // prediction branch yet. Inputs stay queued for frontier accounting
+        // exactly as before; the ownship simply tracks the authoritative
+        // rebase stream with full input delay instead of diverging.
+        if environment.platform.ground().is_some() {
+            return;
+        }
         let Some(object) = self.predicted.as_mut() else {
             return;
         };
@@ -432,6 +446,7 @@ mod tests {
             wind_z: 0,
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
+            platform: cg_core::PlayerPlatform::COMANCHE,
         }
     }
 

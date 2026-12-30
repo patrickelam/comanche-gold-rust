@@ -76,6 +76,12 @@ pub struct PlayerSlotState {
     /// integration, detection signature, fire control, stores handling)
     /// operates on that slot's airframe unchanged.
     pub vehicle: crate::vehicle::VehicleProfile,
+    /// Full player platform selection. Aircraft lanes carry the same
+    /// airframe as `vehicle`; ground lanes keep `vehicle` at the stock
+    /// compatibility profile while their deterministic drive/turret data
+    /// lives here. Like `vehicle`, this static construction input is not
+    /// part of the digest schema.
+    pub platform: crate::vehicle::PlayerPlatform,
 }
 
 /// One oracle STARTPOS/EDIT registration resolved into a full player
@@ -127,6 +133,7 @@ impl Sim {
             pending_hardpoint: self.pending_hardpoint,
             hardpoint_counter: self.hardpoint_counter,
             vehicle: self.player_vehicle,
+            platform: self.player_platform,
         }
     }
 
@@ -161,6 +168,7 @@ impl Sim {
         self.pending_hardpoint = lane.pending_hardpoint;
         self.hardpoint_counter = lane.hardpoint_counter;
         self.player_vehicle = lane.vehicle;
+        self.player_platform = lane.platform;
     }
 
     /// Initialize the multiplayer player lanes. `objects` are the spawned
@@ -318,6 +326,35 @@ impl Sim {
         true
     }
 
+    /// Replace one multiplayer pilot's complete weapon stores and initial
+    /// selection. This is the platform-aware construction primitive used
+    /// when a ground vehicle's fixed weapon table cannot be represented as
+    /// an aircraft cannon-count correction.
+    pub fn set_player_slot_weapon_stores(
+        &mut self,
+        slot: usize,
+        weapons: WeaponStores,
+        weapon_capacity: WeaponStores,
+        selected_weapon: WeaponSlot,
+    ) -> bool {
+        let Some(lane) = self.player_slots.get_mut(slot) else {
+            return false;
+        };
+        lane.weapons = weapons;
+        lane.weapon_capacity = weapon_capacity;
+        lane.selected_weapon = selected_weapon;
+        if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
+            spawn_lane.weapons = weapons;
+            spawn_lane.weapon_capacity = weapon_capacity;
+            spawn_lane.selected_weapon = selected_weapon;
+        }
+        if slot == self.local_player_slot as usize {
+            let lane = self.player_slots[slot].clone();
+            self.install_player_lane(&lane);
+        }
+        true
+    }
+
     /// Bind one multiplayer pilot's airframe profile after lane
     /// initialization and before tick 0. The profile becomes slot-local
     /// state and part of the respawn lane snapshot, so every peer swaps
@@ -349,6 +386,41 @@ impl Sim {
             .get(slot)
             .map(|lane| lane.vehicle)
             .unwrap_or(self.player_vehicle)
+    }
+
+    /// Bind one multiplayer pilot's full platform selection after lane
+    /// initialization and before tick 0. Aircraft selections keep the
+    /// legacy `vehicle` lane synchronized; ground selections retain the
+    /// stock aircraft profile only as a compatibility value for systems
+    /// that have not yet branched by platform.
+    pub fn set_player_slot_platform(
+        &mut self,
+        slot: usize,
+        platform: crate::vehicle::PlayerPlatform,
+    ) -> bool {
+        let Some(lane) = self.player_slots.get_mut(slot) else {
+            return false;
+        };
+        lane.platform = platform;
+        lane.vehicle = platform.aircraft_or_comanche();
+        if let Some(spawn_lane) = self.player_slot_spawn_lanes.get_mut(slot) {
+            spawn_lane.platform = platform;
+            spawn_lane.vehicle = lane.vehicle;
+        }
+        if slot == self.local_player_slot as usize {
+            self.player_platform = platform;
+            self.player_vehicle = lane.vehicle;
+        }
+        true
+    }
+
+    /// Lane-resolved player platform for one multiplayer slot - the
+    /// workspace value outside multiplayer lane operation.
+    pub fn player_slot_platform(&self, slot: usize) -> crate::vehicle::PlayerPlatform {
+        self.player_slots
+            .get(slot)
+            .map(|lane| lane.platform)
+            .unwrap_or(self.player_platform)
     }
 
     /// Player-object handle for one multiplayer slot, if bound.
@@ -439,7 +511,15 @@ impl Sim {
         let Some(point_index) = self.mp_respawn_point_select(slot) else {
             return false;
         };
-        let point = self.mp_respawn_points[point_index];
+        let mut point = self.mp_respawn_points[point_index];
+        if lane.platform.is_ground() {
+            // STARTPOS entries keep the legacy helicopter deployed-gear
+            // contact plane for aircraft respawns. Ground vehicles seat on
+            // the terrain plane directly, so remove that aircraft-only
+            // offset at the platform branch rather than changing the
+            // helicopter table schema.
+            point.alt -= 940_028;
+        }
         let index = object_id.index;
         let key = object_key(index, object_id.generation);
 
@@ -454,7 +534,7 @@ impl Sim {
             .destruction
             .get(&key)
             .map(|state| state.registration.collision)
-            .unwrap_or_else(|| CollisionProfile::fallback(crate::object::Behavior::Helicopter));
+            .unwrap_or_else(|| CollisionProfile::fallback(lane.platform.behavior()));
         let point = self.mp_spawn_pose(subject, index, point, slot);
 
         // Live-type facts the death transition masked away: the oracle
@@ -485,7 +565,7 @@ impl Sim {
             return false;
         };
         object.alive = true;
-        object.behavior = crate::object::Behavior::Helicopter;
+        object.behavior = lane.platform.behavior();
         object.x = point.x;
         object.z = point.z;
         object.alt = point.alt;
@@ -527,6 +607,15 @@ impl Sim {
                 fresh.move_rate = rate;
             }
             self.destruction.insert(key, fresh);
+        }
+
+        if let crate::vehicle::PlayerPlatform::Ground(ground) = lane.platform {
+            // A dead vehicle's ground lanes may hold terminal speed, trim,
+            // and fire state. Respawn reinitializes them to the same routed-
+            // off manual baseline construction uses; route byte zero never
+            // activates NPC route following.
+            self.configure_ground_vehicle(object_id, ground.move_verb, 0, 0);
+            self.player_ground.remove(&key);
         }
 
         // Lane restore: clean loadout/targeting/rail state with the same

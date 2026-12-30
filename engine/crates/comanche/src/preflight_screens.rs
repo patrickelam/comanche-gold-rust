@@ -554,9 +554,10 @@ const LOADOUT_CONTROLS: [ControlRecord; 16] = [
 ];
 
 /// Aircraft-list row hit rectangles in design space: x 100..290, thirteen
-/// rows of 22 px pitch starting at y 120 - the full shipped roster fits
-/// without scrolling. Host geometry - there is no oracle counterpart
-/// because the oracle has no aircraft page.
+/// rows of 22 px pitch starting at y 120. Longer rosters scroll a window
+/// of this size through the full list (see `aircraft_scroll`). Host
+/// geometry - there is no oracle counterpart because the oracle has no
+/// aircraft page.
 pub(crate) const AIRCRAFT_ROW_COUNT: usize = 13;
 pub(crate) const AIRCRAFT_ROW_X0: i32 = 100;
 pub(crate) const AIRCRAFT_ROW_X1: i32 = 290;
@@ -1449,6 +1450,12 @@ pub struct PreflightFlow {
     /// the app shell observes it and persists changes.
     pub aircraft_rows: Vec<String>,
     pub aircraft_index: usize,
+    /// First registry row of the visible list window. The roster outgrew
+    /// the thirteen on-screen rows when the driveable ground vehicles
+    /// joined, so the window follows the selection: keyboard/gamepad
+    /// navigation scrolls it one row at a time at the edges, and mouse
+    /// picks resolve through the offset.
+    pub aircraft_scroll: usize,
     /// False when aircraft selection is forbidden - the page installs
     /// straight through to the oracle loadout chain exactly like a
     /// single-aircraft registry.
@@ -1494,9 +1501,36 @@ impl PreflightFlow {
             buttons_art: None,
             aircraft_rows: Vec::new(),
             aircraft_index: 0,
+            aircraft_scroll: 0,
             aircraft_enabled: true,
             aircraft_preview: None,
             loadout_band: None,
+        }
+    }
+
+    /// Move the aircraft selection, invalidating the dependent renders
+    /// and scrolling the visible list window just enough to keep the
+    /// selection inside it. Wrap-around navigation lands the window at
+    /// the corresponding extreme.
+    fn set_aircraft_index(&mut self, next: usize) {
+        if next == self.aircraft_index {
+            return;
+        }
+        self.aircraft_index = next;
+        self.aircraft_preview = None;
+        self.loadout_band = None;
+        self.scroll_aircraft_selection_into_view();
+    }
+
+    /// Scroll the list window just enough for the current selection to
+    /// be visible. Entry-time restoration sets `aircraft_index` directly
+    /// from the persisted selection, which can sit below the initial
+    /// window on a long roster.
+    pub fn scroll_aircraft_selection_into_view(&mut self) {
+        if self.aircraft_index < self.aircraft_scroll {
+            self.aircraft_scroll = self.aircraft_index;
+        } else if self.aircraft_index >= self.aircraft_scroll + AIRCRAFT_ROW_COUNT {
+            self.aircraft_scroll = self.aircraft_index + 1 - AIRCRAFT_ROW_COUNT;
         }
     }
 
@@ -1760,37 +1794,29 @@ impl PreflightFlow {
                 }
             }
             PreflightAction::AircraftSelectPrev => {
-                let row_count = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT);
+                let row_count = self.aircraft_rows.len();
                 if row_count > 0 {
                     let next = if self.aircraft_index == 0 {
                         row_count - 1
                     } else {
                         self.aircraft_index - 1
                     };
-                    if next != self.aircraft_index {
-                        self.aircraft_index = next;
-                        self.aircraft_preview = None;
-                        self.loadout_band = None;
-                    }
+                    self.set_aircraft_index(next);
                 }
             }
             PreflightAction::AircraftSelectNext => {
-                let row_count = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT);
+                let row_count = self.aircraft_rows.len();
                 if row_count > 0 {
                     let next = (self.aircraft_index + 1) % row_count;
-                    if next != self.aircraft_index {
-                        self.aircraft_index = next;
-                        self.aircraft_preview = None;
-                        self.loadout_band = None;
-                    }
+                    self.set_aircraft_index(next);
                 }
             }
             PreflightAction::AircraftPick(row) => {
-                let row = row as usize;
-                if row < self.aircraft_rows.len() && row != self.aircraft_index {
-                    self.aircraft_index = row;
-                    self.aircraft_preview = None;
-                    self.loadout_band = None;
+                // Mouse hit records address visible window slots; the
+                // registry row they select is offset by the scroll window.
+                let row = self.aircraft_scroll + row as usize;
+                if row < self.aircraft_rows.len() {
+                    self.set_aircraft_index(row);
                 }
             }
             PreflightAction::LaunchLoadout => {
@@ -2956,9 +2982,15 @@ impl PreflightFlow {
                 - i32::from(font.horizontal_spacing))
             .max(0);
             draw_menu_glyph_text(out, 640, 480, font, 318 - width / 2, 72, title, green);
-            for (row, name) in self.aircraft_rows.iter().take(AIRCRAFT_ROW_COUNT).enumerate() {
+            for (row, name) in self
+                .aircraft_rows
+                .iter()
+                .skip(self.aircraft_scroll)
+                .take(AIRCRAFT_ROW_COUNT)
+                .enumerate()
+            {
                 let y = AIRCRAFT_ROW_Y0 + row as i32 * AIRCRAFT_ROW_PITCH;
-                let selected = row == self.aircraft_index;
+                let selected = self.aircraft_scroll + row == self.aircraft_index;
                 if selected {
                     stroke_rect(
                         out,
@@ -3017,7 +3049,7 @@ impl PreflightFlow {
         }
         // Nav rows: BACK white, NEXT green, ▲/▼ white whenever the list
         // can move, «/»/1X/2X meaningless here and dim.
-        let aircraft_can_move = self.aircraft_rows.len().min(AIRCRAFT_ROW_COUNT) > 1;
+        let aircraft_can_move = self.aircraft_rows.len() > 1;
         let rows = [
             ROW_WHITE,
             ROW_GREEN,
@@ -3863,6 +3895,35 @@ mod tests {
         // Aircraft BACK returns to the map page.
         flow.update(Some(&mut loadout), None, &key_input(Key::Escape), &NO_MOUSE);
         assert_eq!(flow.page, PreflightPage::Map);
+    }
+
+    #[test]
+    fn aircraft_list_scrolls_to_reach_rows_beyond_the_window() {
+        let mut flow = flow();
+        let mut loadout = LoadoutState::from_mission_header(&header(0));
+        // Sixteen rows: three beyond the thirteen-row visible window.
+        flow.aircraft_rows = (0..16).map(|row| format!("Row {row}")).collect();
+        flow.page = PreflightPage::Aircraft;
+        // Walking down the full list reaches the final row; the window
+        // follows one step at a time once the selection crosses the edge.
+        for _ in 0..15 {
+            flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
+        }
+        assert_eq!(flow.aircraft_index, 15);
+        assert_eq!(flow.aircraft_scroll, 15 + 1 - AIRCRAFT_ROW_COUNT);
+        // Wrap-around back to row zero resets the window to the top.
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowDown), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 0);
+        assert_eq!(flow.aircraft_scroll, 0);
+        // Arrow-up wrap lands on the last row with the window at its
+        // deepest position.
+        flow.update(Some(&mut loadout), None, &key_input(Key::ArrowUp), &NO_MOUSE);
+        assert_eq!(flow.aircraft_index, 15);
+        assert_eq!(flow.aircraft_scroll, 3);
+        // A mouse click on a visible window slot resolves through the
+        // scroll offset: window row zero is registry row 3 here.
+        flow.update(Some(&mut loadout), None, &empty_input(), &click(150, 120 + 4));
+        assert_eq!(flow.aircraft_index, 3);
     }
 
     #[test]

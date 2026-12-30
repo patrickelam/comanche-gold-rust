@@ -627,6 +627,7 @@ fn multiplayer_dead_slot_respawns_digest_identical() {
             collision: CollisionProfile::fallback(Behavior::Helicopter),
             body_attachments: Vec::new(),
             turret_attachments: Vec::new(),
+            gun_attachments: Vec::new(),
         });
     }
     // Kill slot 0 on both clients and run the death transition. The lane's
@@ -697,6 +698,7 @@ fn multiplayer_long_death_then_respawn_object_state() {
         collision: CollisionProfile::fallback(Behavior::Helicopter),
         body_attachments: Vec::new(),
         turret_attachments: Vec::new(),
+        gun_attachments: Vec::new(),
     });
     sim.objects.get_mut(slot0).unwrap().hull = 0;
     let neutral_record: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];

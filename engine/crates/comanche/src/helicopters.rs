@@ -35,8 +35,34 @@ pub(crate) struct HelicopterDefinition {
     /// radius; positive lifts the airframe in frame.
     pub(crate) preview_raise: i64,
     /// Sim behavior plus aircraft identity (model asset, cannon sound) -
-    /// the value threaded into mission construction.
+    /// the value threaded into mission construction. Ground rows carry
+    /// the Comanche profile as an inert placeholder; every aircraft
+    /// consumer must branch on [`Self::ground`] first.
     pub(crate) profile: VehicleProfile,
+    /// Ground-vehicle selection facts. `Some` marks the row as a
+    /// player-driveable ground vehicle (player-ground-vehicles spec §5):
+    /// the launch resolution produces the ground platform instead of an
+    /// airframe, and aircraft-specific presentation (hardpoints, EFAMS,
+    /// cockpit) does not apply.
+    pub(crate) ground: Option<cg_core::GroundVehicleProfile>,
+}
+
+impl HelicopterDefinition {
+    /// Full platform selection for mission construction.
+    pub(crate) fn platform(&self) -> cg_core::PlayerPlatform {
+        match self.ground {
+            Some(ground) => cg_core::PlayerPlatform::Ground(ground),
+            None => cg_core::PlayerPlatform::Aircraft(self.profile),
+        }
+    }
+
+    /// Ownship/preview model asset for either platform kind.
+    pub(crate) fn model_asset(&self) -> &'static str {
+        match self.ground {
+            Some(ground) => ground.model_asset,
+            None => self.profile.model_asset,
+        }
+    }
 }
 
 fn definition_for(spec: &cg_aircraft::AircraftSpec) -> HelicopterDefinition {
@@ -47,15 +73,33 @@ fn definition_for(spec: &cg_aircraft::AircraftSpec) -> HelicopterDefinition {
         preview_zoom: spec.preview_zoom,
         preview_raise: spec.preview_raise,
         profile: (spec.profile)(),
+        ground: None,
+    }
+}
+
+fn ground_definition_for(spec: &cg_vehicles::VehicleSpec) -> HelicopterDefinition {
+    HelicopterDefinition {
+        id: spec.id.to_string(),
+        display_name: spec.display_name.to_string(),
+        sort_order: Some(spec.sort_order),
+        preview_zoom: spec.preview_zoom,
+        preview_raise: spec.preview_raise,
+        profile: VehicleProfile::COMANCHE,
+        ground: Some((spec.profile)()),
     }
 }
 
 /// The aircraft registry in menu order: the Comanche family first (row
-/// zero is always the stock airframe), then the rest of the roster. One
-/// constructor serves both single-player and multiplayer — the baked
-/// roster is the single source of truth for both.
+/// zero is always the stock airframe), then the rest of the roster, then
+/// the driveable ground vehicles. One constructor serves both
+/// single-player and multiplayer — the baked roster is the single source
+/// of truth for both.
 pub(crate) fn load_helicopter_registry() -> Vec<HelicopterDefinition> {
-    cg_aircraft::ROSTER.iter().map(definition_for).collect()
+    cg_aircraft::ROSTER
+        .iter()
+        .map(definition_for)
+        .chain(cg_vehicles::ROSTER.iter().map(ground_definition_for))
+        .collect()
 }
 
 /// The multiplayer aircraft registry. Identical to the single-player
@@ -63,6 +107,20 @@ pub(crate) fn load_helicopter_registry() -> Vec<HelicopterDefinition> {
 /// compile the same tables.
 pub(crate) fn embedded_multiplayer_registry() -> Vec<HelicopterDefinition> {
     load_helicopter_registry()
+}
+
+/// Apply per-player ground-driving preferences over the roster defaults.
+/// Called wherever the owned registry is (re)built, since the override
+/// lives on the profile copies inside the rows.
+pub(crate) fn apply_ground_preferences(
+    helicopters: &mut [HelicopterDefinition],
+    invert_reverse_steering: bool,
+) {
+    for definition in helicopters {
+        if let Some(ground) = definition.ground.as_mut() {
+            ground.drive.invert_reverse_steering = invert_reverse_steering;
+        }
+    }
 }
 
 /// Map a mission type-list slot-0 record name to its registry id. The
@@ -114,12 +172,26 @@ mod tests {
     #[test]
     fn registry_covers_the_full_baked_roster() {
         let registry = load_helicopter_registry();
-        assert_eq!(registry.len(), cg_aircraft::ROSTER.len());
+        assert_eq!(registry.len(), cg_aircraft::ROSTER.len() + cg_vehicles::ROSTER.len());
         for spec in cg_aircraft::ROSTER {
             let row = resolve_helicopter(&registry, spec.id);
             assert_eq!(row.id, spec.id);
             assert_eq!(row.profile, (spec.profile)());
+            assert!(row.ground.is_none());
         }
+        for spec in cg_vehicles::ROSTER {
+            let row = resolve_helicopter(&registry, spec.id);
+            assert_eq!(row.id, spec.id);
+            assert_eq!(row.ground, Some((spec.profile)()));
+        }
+    }
+
+    #[test]
+    fn ground_rows_resolve_to_ground_platforms() {
+        let registry = load_helicopter_registry();
+        let row = resolve_helicopter(&registry, "brdm");
+        assert!(matches!(row.platform(), cg_core::PlayerPlatform::Ground(_)));
+        assert_eq!(row.model_asset(), "BRDM.AI");
     }
 
     #[test]

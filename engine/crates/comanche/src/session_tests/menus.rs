@@ -707,6 +707,8 @@ fn default_e_end_binding_is_suppressed_by_alt_e_rotor_chord() {
         events: vec![Key::KeyE],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(objective_end_key_pressed(&plain_e, &keybinds));
 
@@ -715,6 +717,8 @@ fn default_e_end_binding_is_suppressed_by_alt_e_rotor_chord() {
         events: vec![Key::KeyE],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(!objective_end_key_pressed(&alt_e, &keybinds));
     assert!(input::action_edge(&alt_e, &keybinds, "rotor_engine"));

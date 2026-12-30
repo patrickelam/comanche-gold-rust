@@ -30,7 +30,7 @@ fn pack_i32_bytes(bytes: &[u8]) -> i32 {
     i32::from_le_bytes(padded)
 }
 
-fn stores_wire(stores: cg_core::WeaponStores) -> [u32; 7] {
+fn stores_wire(stores: cg_core::WeaponStores) -> [u32; 8] {
     [
         u32_count(stores.cannon),
         u32_count(stores.rockets),
@@ -39,6 +39,7 @@ fn stores_wire(stores: cg_core::WeaponStores) -> [u32; 7] {
         u32_count(stores.artillery),
         u32_count(stores.wingmen),
         u32_count(stores.sidewinders),
+        u32_count(stores.coax),
     ]
 }
 
@@ -918,6 +919,8 @@ mod tests {
             horizontal_radius: 50 * units_per_foot,
             lower_extent: -2 * units_per_foot,
             upper_extent: 2 * units_per_foot,
+            half_length: 50 * units_per_foot,
+            half_width: 50 * units_per_foot,
         };
         let mut pad = test_object(Behavior::Structure, 0, 0);
         pad.flags |= object_flags::LANDABLE;

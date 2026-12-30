@@ -419,6 +419,7 @@ fn spawn_smoke_object(
             collision,
             body_attachments: Vec::new(),
             turret_attachments: Vec::new(),
+            gun_attachments: Vec::new(),
         },
     );
     sim.configure_object_move_behavior(

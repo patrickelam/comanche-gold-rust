@@ -824,10 +824,11 @@ fn run(
     shared_tick: Arc<AtomicU64>,
 ) {
     let mut options = config.options.clone();
-    // Per-lane airframes fixed at START: the spawn resolves hull/collision/
-    // model facts from this vector, and the lane install below binds the
+    // Per-lane platforms fixed at START: the spawn resolves hull/collision/
+    // model facts from these vectors, and the lane install below binds the
     // same profiles into each slot's per-tick behavior lanes.
     options.slot_vehicles = config.lane_vehicles.clone();
+    options.slot_platforms = config.lane_platforms.clone();
     let result = build_epoch_vfs(&config).and_then(|(mut vfs, stem)| {
         build_mission(&mut vfs, &stem, &options)
             .map_err(|error| format!("{stem}: {error}"))
@@ -839,11 +840,13 @@ fn run(
             return;
         }
     };
-    // Vehicle lanes install before loadouts: the loadout clamp reads the
-    // lane's airframe (EFAMS capability, store caps), so the airframe must
-    // already be bound when stores are applied.
-    for (lane, vehicle) in config.lane_vehicles.iter().enumerate() {
-        build.sim.set_player_slot_vehicle(lane, *vehicle);
+    // Platform lanes install before loadouts: the loadout clamp reads the
+    // lane's airframe (EFAMS capability, store caps), so the platform must
+    // already be bound when stores are applied. `lane_platforms` is
+    // parallel to the lane order and subsumes the legacy per-lane vehicle
+    // install - aircraft lanes wrap the same profiles.
+    for (lane, platform) in config.lane_platforms.iter().enumerate() {
+        build.sim.set_player_slot_platform(lane, *platform);
     }
     for (lane, loadout) in config.lane_loadouts.iter().enumerate() {
         if let Some(stores) = loadout {

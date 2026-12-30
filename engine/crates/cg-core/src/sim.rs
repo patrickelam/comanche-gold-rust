@@ -38,7 +38,7 @@ use aircraft::{
     wing_detection_radius, AIR_ENGAGEMENT_COLLECTIVE, AIR_GEAR_RAIL_STEP, AIR_ROTOR_RAIL_MAX,
     AIR_ROTOR_RAIL_STEP, AIR_ROUTE_COLLECTIVE, AIR_ROUTE_PITCH, AIRP_ROUTE_COLLECTIVE,
 };
-pub use ground::{GroundMoveVerb, GroundWeapon, GroundAiState};
+pub use ground::{GroundMoveVerb, GroundWeapon, GroundAiState, PlayerGroundState};
 use ground::GROUND_THREAT_NONPRIORITY_PENALTY;
 pub(crate) use ground::GROUND_PITCH_SLOPE_THRESHOLD;
 #[cfg(test)]
@@ -166,6 +166,16 @@ pub struct CollisionProfile {
     pub horizontal_radius: i64,
     pub lower_extent: i64,
     pub upper_extent: i64,
+    /// Longitudinal half-extent of the model bounding box (nose-to-tail),
+    /// same object units as the radii. The oracle cylinder test only ever
+    /// uses the scalar horizontal radius, so for a long hull every flank
+    /// is padded out to the vehicle's half-length; the player ground
+    /// collision resolver uses these box extents for an oriented-rectangle
+    /// test instead (player-ground-vehicles spec - circular radii are a
+    /// helicopter-shaped fit). Not consumed by any oracle-parity path.
+    pub half_length: i64,
+    /// Lateral half-extent of the model bounding box (side-to-side).
+    pub half_width: i64,
 }
 
 impl CollisionProfile {
@@ -193,6 +203,10 @@ impl CollisionProfile {
             horizontal_radius: radius,
             lower_extent: lower,
             upper_extent: upper,
+            // Fallback shapes are square: with no model bounds the honest
+            // approximation of the cylinder is a box of the same radius.
+            half_length: radius,
+            half_width: radius,
         }
     }
 }
@@ -332,6 +346,13 @@ pub struct SimInputs {
     /// semantic input-mapper fields above are ignored; `process_controls`
     /// must not run a second assist pass on them.
     pub oracle_control: Option<crate::replay::OracleControlFrame>,
+    /// Semantic ground-vehicle control sample for the player-driven ground
+    /// platform (player-ground-vehicles spec §3). Single-player hosts fill
+    /// this directly; multiplayer and replay sessions instead carry the same
+    /// input inside the packed oracle bytes, which the scan turn decodes
+    /// first. The field is platform-inert for aircraft: nothing reads it
+    /// unless the player object is a ground vehicle.
+    pub ground: crate::vehicle::GroundControlInput,
 }
 
 /// Oracle `KA` team-mate state used by the in-flight orders menu: no usable
@@ -714,6 +735,12 @@ pub struct Sim {
     /// bit-exactly. Once aircraft selection exists this must be identical
     /// on every multiplayer peer, like gameplay tuning.
     pub player_vehicle: crate::vehicle::VehicleProfile,
+    /// Full player platform selection. Aircraft selections keep this in
+    /// lockstep with `player_vehicle`; ground selections leave the legacy
+    /// airframe at the stock compatibility profile and branch explicitly at
+    /// player behavior seams. Construction input only - deliberately outside
+    /// the digest schema, exactly like `player_vehicle`.
+    pub player_platform: crate::vehicle::PlayerPlatform,
     /// Per-slot weapon stores. Mission headers replace the representative
     /// defaults with their explicit loadout counts when a mission is loaded.
     pub weapons: WeaponStores,
@@ -997,6 +1024,11 @@ pub struct Sim {
     /// Ground-vehicle route/turret/chassis state keyed by
     /// (arena index, generation).
     ground_ai: std::collections::HashMap<u64, GroundAiState>,
+    /// Player-only manual-turret trim/lock state for ground vehicles,
+    /// keyed by (arena index, generation). Empty in every aircraft-only
+    /// session, so the digest schema below can gate on emptiness without
+    /// disturbing stock hashes.
+    player_ground: std::collections::HashMap<u64, PlayerGroundState>,
     /// NPC helicopter route/combat/control-byte state keyed by
     /// (arena index, generation).
     helicopter_ai: std::collections::HashMap<u64, AircraftAiState>,
@@ -1185,6 +1217,7 @@ impl Sim {
             active_player_count: 1,
             collisions_enabled: true,
             player_vehicle: crate::vehicle::VehicleProfile::COMANCHE,
+            player_platform: crate::vehicle::PlayerPlatform::COMANCHE,
             weapons,
             weapon_capacity: weapons,
             rearm_service_pulse: false,
@@ -1253,6 +1286,7 @@ impl Sim {
             neighbor_xsort_entries: Vec::new(),
             neighbor_xsort_ranks: std::collections::HashMap::new(),
             ground_ai: std::collections::HashMap::new(),
+            player_ground: std::collections::HashMap::new(),
             helicopter_ai: std::collections::HashMap::new(),
             destruction: std::collections::HashMap::new(),
             scan_processed_destruction: std::collections::HashSet::new(),
@@ -1604,6 +1638,7 @@ impl Sim {
                 stores.artillery,
                 stores.wingmen,
                 stores.sidewinders,
+                stores.coax,
             ] {
                 mix_i64(hash, value);
             }
@@ -1953,6 +1988,19 @@ impl Sim {
                 mix_bool(&mut hash, state.speed_ramp_reverse);
                 mix(&mut hash, state.fire_mode);
                 mix_i64(&mut hash, i64::from(state.launcher_slew_yaw));
+            }
+        }
+        // Player-ground manual-turret state only exists once a ground
+        // vehicle is player-bound; the gate keeps the digest schema
+        // bit-identical for every aircraft-only session.
+        if !self.player_ground.is_empty() {
+            let mut manual: Vec<_> = self.player_ground.iter().collect();
+            manual.sort_unstable_by_key(|(key, _)| **key);
+            for (&key, state) in manual {
+                mix_u64(&mut hash, key);
+                mix_i64(&mut hash, i64::from(state.trim_yaw));
+                mix_i64(&mut hash, i64::from(state.trim_pitch));
+                mix_object_id(&mut hash, state.last_lock);
             }
         }
         let mut destruction: Vec<_> = self.destruction.iter().collect();

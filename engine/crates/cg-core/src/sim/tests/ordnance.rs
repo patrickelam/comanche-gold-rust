@@ -7,6 +7,8 @@ use super::*;
             horizontal_radius: 25 * 87_381,
             lower_extent: -2 * 87_381,
             upper_extent: 12 * 87_381,
+            half_length: 25 * 87_381,
+            half_width: 25 * 87_381,
         };
         let mut sim = Sim::new();
         spawn_player(&mut sim);
@@ -1097,6 +1099,8 @@ use super::*;
             horizontal_radius: 25 * units_per_foot,
             lower_extent: 0,
             upper_extent: 100 * units_per_foot,
+            half_length: 25 * units_per_foot,
+            half_width: 25 * units_per_foot,
         };
         let tracking_profile = registration.collision;
         sim.register_object_type(target_id, registration);
@@ -1865,7 +1869,10 @@ fn weapon_selection_and_cycle_are_sim_inputs() {
     sim.step(&SimInputs { weapon_cycle: 1, ..SimInputs::default() });
     assert_eq!(sim.selected_weapon, WeaponSlot::Rockets);
     sim.step(&SimInputs { weapon_cycle: -2, ..SimInputs::default() });
-    assert_eq!(sim.selected_weapon, WeaponSlot::Sidewinders);
+    // The raw modular cycle wraps through the clean-room coax class at
+    // index 7; the host input layer's availability filter is what keeps
+    // empty lanes out of actual play.
+    assert_eq!(sim.selected_weapon, WeaponSlot::Coax);
 }
 
 #[test]
@@ -2461,6 +2468,10 @@ pub(super) fn t80_collision_profile() -> CollisionProfile {
         horizontal_radius: 1_398_837,
         lower_extent: -437_092,
         upper_extent: 905_231,
+        // T-80 hull proportions: the circular radius is the gun-forward
+        // half-length; the flank is barely half of that.
+        half_length: 1_398_837,
+        half_width: 1_398_837 / 2,
     }
 }
 
@@ -2541,6 +2552,8 @@ fn cannon_lead_fixture(
         horizontal_radius: 0,
         lower_extent: 0,
         upper_extent: 0,
+        half_length: 0,
+        half_width: 0,
     };
     sim.register_object_type(target_id, registration);
     sim.current_target = Some(target_id);

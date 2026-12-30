@@ -33,6 +33,10 @@ pub struct EpochAssetConfig {
     /// Lanes without a selection — and every lane when the lobby forbids
     /// aircraft selection — carry the oracle Comanche profile.
     pub lane_vehicles: Vec<cg_core::VehicleProfile>,
+    /// Per-lane full platform selections (parallel to `lane_slots`).
+    /// Aircraft lanes wrap the same profile as `lane_vehicles`; ground
+    /// lanes carry the driveable ground vehicle selection.
+    pub lane_platforms: Vec<cg_core::PlayerPlatform>,
     /// Deterministic construction options resolved from lobby modifiers.
     pub options: MissionBuildOptions,
     /// `ammo_multiplier` applied by `set_player_slot_loadout`.
@@ -142,6 +146,8 @@ pub fn options_from_modifiers(
         // bit-exactly.
         vehicle: cg_core::VehicleProfile::COMANCHE,
         slot_vehicles: Vec::new(),
+        platform: cg_core::PlayerPlatform::COMANCHE,
+        slot_platforms: Vec::new(),
     }
 }
 

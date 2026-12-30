@@ -775,6 +775,8 @@ fn c1m4_moon_billboard_loads_and_renders_in_preterrain_pass() {
         events: Vec::new(),
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     session.advance(&input);
     // Pitch the validation pose so the high C1M4 moon is fully inside

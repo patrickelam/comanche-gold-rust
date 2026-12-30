@@ -609,6 +609,7 @@ pub(crate) fn render_player_ownship(
     tick: i64,
     wind_strength: u32,
     draw_rotors: bool,
+    ground_articulation: Option<cg_core::sim::GroundAiState>,
 ) {
     match &models.kind {
         PlayerModelKind::Coma(_) => {
@@ -616,10 +617,12 @@ pub(crate) fn render_player_ownship(
             render_coma_ownship(frame, &table, player, stores_rail, efams, pcam, fog_row, draw_rotors);
         }
         PlayerModelKind::Assembly { parts, plot_verb } => {
-            // Ownship articulation comes from the player object itself;
-            // there is no ground AI lane, and mover rates are zero for the
-            // helicopter verbs. Animated-structure flipbook registers stay
-            // zero - the player object has no structure-animation lane.
+            // Helicopter ownships have no ground AI lane and zero mover
+            // rates; player-driven ground vehicles carry the same servoed
+            // turret/steering lanes NPC vehicles articulate from, and the
+            // TANK/WTNK plot verbs consume them identically.
+            // Animated-structure flipbook registers stay zero - the player
+            // object has no structure-animation lane.
             render_assembly_parts(
                 frame,
                 parts,
@@ -631,7 +634,7 @@ pub(crate) fn render_player_ownship(
                 tick,
                 wind_strength,
                 fog_row,
-                None,
+                ground_articulation,
                 draw_rotors,
             );
         }

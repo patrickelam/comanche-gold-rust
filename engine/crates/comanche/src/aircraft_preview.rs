@@ -292,6 +292,7 @@ pub(crate) fn render_player_model_preview(
         0,
         0,
         attitude.draw_rotors,
+        None,
     );
     Some(AircraftPreview {
         width,

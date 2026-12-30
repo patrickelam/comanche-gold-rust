@@ -17,10 +17,16 @@ pub enum WeaponSlot {
     Artillery,
     Wingman,
     Sidewinders,
+    /// Coaxial machine gun - a clean-room addition with no oracle
+    /// numbering, indexed past the oracle classes so the oracle lane
+    /// decode is undisturbed. Ground vehicles only: the coax is the
+    /// tank's secondary gun riding beside the main cannon, selectable
+    /// through the same weapon-cycle lane as every other class.
+    Coax,
 }
 
 impl WeaponSlot {
-    pub const ALL: [WeaponSlot; 7] = [
+    pub const ALL: [WeaponSlot; 8] = [
         WeaponSlot::Cannon,
         WeaponSlot::Rockets,
         WeaponSlot::Stingers,
@@ -28,6 +34,7 @@ impl WeaponSlot {
         WeaponSlot::Artillery,
         WeaponSlot::Wingman,
         WeaponSlot::Sidewinders,
+        WeaponSlot::Coax,
     ];
 
     pub fn index(self) -> usize {
@@ -39,6 +46,7 @@ impl WeaponSlot {
             WeaponSlot::Artillery => 4,
             WeaponSlot::Wingman => 5,
             WeaponSlot::Sidewinders => 6,
+            WeaponSlot::Coax => 7,
         }
     }
 
@@ -101,6 +109,7 @@ pub struct WeaponStores {
     pub artillery: i64,
     pub wingmen: i64,
     pub sidewinders: i64,
+    pub coax: i64,
 }
 
 impl WeaponStores {
@@ -151,6 +160,7 @@ impl WeaponStores {
             WeaponSlot::Artillery => self.artillery,
             WeaponSlot::Wingman => self.wingmen,
             WeaponSlot::Sidewinders => self.sidewinders,
+            WeaponSlot::Coax => self.coax,
         }
     }
 
@@ -163,6 +173,7 @@ impl WeaponStores {
             WeaponSlot::Artillery => &mut self.artillery,
             WeaponSlot::Wingman => &mut self.wingmen,
             WeaponSlot::Sidewinders => &mut self.sidewinders,
+            WeaponSlot::Coax => &mut self.coax,
         }
     }
 
@@ -190,6 +201,7 @@ impl WeaponStores {
         self.hellfires = self.hellfires.min(caps.hellfires);
         self.artillery = self.artillery.min(caps.artillery);
         self.sidewinders = self.sidewinders.min(caps.sidewinders);
+        self.coax = self.coax.min(caps.coax);
     }
 
     /// One oracle FARP/depot service quantum. The byte-decoded cascade at
@@ -258,6 +270,7 @@ impl Default for WeaponStores {
             artillery: 0,
             wingmen: 0,
             sidewinders: 0,
+            coax: 0,
         }
     }
 }
@@ -470,15 +483,16 @@ mod tests {
     #[test]
     fn weapon_cycle_wraps_in_slot_order() {
         assert_eq!(WeaponSlot::Cannon.cycle(1), WeaponSlot::Rockets);
-        assert_eq!(WeaponSlot::Cannon.cycle(-1), WeaponSlot::Sidewinders);
-        assert_eq!(WeaponSlot::Sidewinders.cycle(1), WeaponSlot::Cannon);
+        assert_eq!(WeaponSlot::Cannon.cycle(-1), WeaponSlot::Coax);
+        assert_eq!(WeaponSlot::Coax.cycle(1), WeaponSlot::Cannon);
+        assert_eq!(WeaponSlot::Sidewinders.cycle(1), WeaponSlot::Coax);
         assert_eq!(WeaponSlot::Hellfires.cycle(-2), WeaponSlot::Rockets);
     }
 
     #[test]
     fn oracle_initial_selection_is_first_nonzero_in_fixed_order() {
         assert_eq!(WeaponStores::default().oracle_initial_selection(), WeaponSlot::Cannon);
-        let mut stores = WeaponStores { cannon: 0, rockets: 5, stingers: 4, hellfires: 8, artillery: 0, wingmen: 0, sidewinders: 0 };
+        let mut stores = WeaponStores { cannon: 0, rockets: 5, stingers: 4, hellfires: 8, artillery: 0, wingmen: 0, sidewinders: 0, coax: 0 };
         assert_eq!(stores.oracle_initial_selection(), WeaponSlot::Rockets);
         stores.rockets = 0;
         assert_eq!(stores.oracle_initial_selection(), WeaponSlot::Stingers);
@@ -537,8 +551,9 @@ mod tests {
             artillery: 0,
             wingmen: 0,
             sidewinders: 6,
+            coax: 0,
         };
-        let mut stores = WeaponStores { cannon: 0, rockets: 37, stingers: 4, hellfires: 7, artillery: 0, wingmen: 0, sidewinders: 6 };
+        let mut stores = WeaponStores { cannon: 0, rockets: 37, stingers: 4, hellfires: 7, artillery: 0, wingmen: 0, sidewinders: 6, coax: 0 };
         assert!(stores.oracle_farp_service(&capacity));
         assert_eq!(stores.rockets, 38, "+2 clamps at the byte cap");
         stores.hellfires = 7;
@@ -557,6 +572,7 @@ mod tests {
             artillery: 0,
             wingmen: 0,
             sidewinders: 0,
+            coax: 0,
         };
         let mut stores = WeaponStores { rockets: 254, ..capacity };
         assert!(stores.oracle_farp_service(&capacity));

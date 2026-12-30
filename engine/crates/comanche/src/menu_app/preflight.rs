@@ -14,15 +14,22 @@ impl GameApp {
     /// it off the launch resolution is always the Comanche family profile
     /// regardless of any persisted selection - the stock campaign exactly.
     pub(crate) fn selected_vehicle_profile(&self) -> cg_core::VehicleProfile {
+        self.selected_platform().aircraft_or_comanche()
+    }
+
+    /// Resolve the configured selection to its full platform. Ground rows
+    /// produce the player-ground platform here; aircraft rows wrap their
+    /// profile exactly like the legacy resolution.
+    pub(crate) fn selected_platform(&self) -> cg_core::PlayerPlatform {
         if !self.enhancements.allow_aircraft_selection {
             return crate::helicopters::resolve_helicopter(
                 &self.helicopters,
                 crate::helicopters::COMANCHE_ID,
             )
-            .profile;
+            .platform();
         }
         crate::helicopters::resolve_helicopter(&self.helicopters, &self.helicopter_selection)
-            .profile
+            .platform()
     }
 
     /// Decode the `.ORD`-named overview-map PCX and nearest-remap it into
@@ -124,7 +131,13 @@ impl GameApp {
         // Reload the aircraft registry on every preflight entry: the
         // baked roster is immutable, but rebuilding the owned rows keeps
         // the flow independent of whatever a previous screen threaded.
+        // The player's ground-driving preferences re-apply over the fresh
+        // profile copies.
         self.helicopters = crate::helicopters::load_helicopter_registry();
+        crate::helicopters::apply_ground_preferences(
+            &mut self.helicopters,
+            self.ground_invert_reverse_steering,
+        );
         self.preflight = load_preflight(&mut self.assets, token);
         let ord_record = self
             .preflight
@@ -198,6 +211,9 @@ impl GameApp {
                     .position(|row| row.id.eq_ignore_ascii_case(&self.helicopter_selection))
             })
             .unwrap_or(0);
+        // The restored selection can sit below the initial list window
+        // on the long roster (aircraft plus the driveable ground rows).
+        flow.scroll_aircraft_selection_into_view();
         // The enhancement toggle gates the roster page in singleplayer:
         // with aircraft selection disallowed the page leaves the
         // walk-through entirely and launch resolves the Comanche family
@@ -211,6 +227,11 @@ impl GameApp {
         self.preflight_return = return_record;
         self.preflight_token = token.to_string();
         self.preflight_mp_loadout = false;
+        // The loadout state is rebuilt with the mission, so the platform
+        // seeding lane must reset with it - otherwise re-entering preflight
+        // on the same row would keep the stale counts the last walk-through
+        // edited instead of reinstalling the platform default fit.
+        self.preflight_loadout_index = None;
         self.screen = MenuScreen::Preflight;
         self.selected = 0;
         self.notice = None;
@@ -335,7 +356,7 @@ impl GameApp {
                 let mut render_into = |width, height, attitude, zoom, raise| {
                     crate::aircraft_preview::render_aircraft_preview(
                         &mut self.assets,
-                        definition.profile.model_asset,
+                        definition.model_asset(),
                         &self.visuals_preflight.palette,
                         width,
                         height,
@@ -384,30 +405,97 @@ impl GameApp {
                         );
                     }
                 }
-                // The loadout follows the airframe fit: switching to a
+                // The loadout follows the platform fit: switching to a
                 // fixed-geometry helicopter drops any external stores and
                 // closes the EFAMS boundary exactly like the oracle toggle,
                 // and the hardpoint table sizes to the airframe's pylons.
+                // Ground vehicles carry no EFAMS boundary; a loadout-fit
+                // vehicle exposes its roster hardpoint count with the
+                // family allow-flags as store caps, seeded to the roster
+                // default loadout on each selection change, while a
+                // fixed-table vehicle shows an empty fit exactly like a
+                // zero-hardpoint airframe.
                 if let Some(preflight) = self.preflight.as_mut() {
+                    let (efams_capable, base_hardpoints, efams_hardpoints) = match definition.ground {
+                        Some(ground) => match ground.loadout {
+                            Some(loadout) => (false, usize::from(loadout.hardpoints), 0),
+                            None => (false, 0, 0),
+                        },
+                        None => (
+                            definition.profile.efams_capable,
+                            usize::from(definition.profile.base_hardpoints),
+                            usize::from(definition.profile.efams_hardpoints),
+                        ),
+                    };
+                    preflight.loadout.set_efams_capable(efams_capable);
                     preflight
                         .loadout
-                        .set_efams_capable(definition.profile.efams_capable);
-                    preflight.loadout.set_hardpoint_geometry(
-                        usize::from(definition.profile.base_hardpoints),
-                        usize::from(definition.profile.efams_hardpoints),
-                    );
-                    // Per-airframe store caps: the profile's i64 lanes clamp
-                    // into the preflight byte-lane width, with uncapped
-                    // classes pinned at the never-binding maximum.
+                        .set_hardpoint_geometry(base_hardpoints, efams_hardpoints);
+                    // Per-platform store caps clamp into the preflight
+                    // round-count lanes, with uncapped classes pinned at the
+                    // never-binding maximum. A disallowed ground family caps
+                    // at zero, which refuses every increment of that family
+                    // regardless of free hardpoint slots.
                     let cap_lane = |value: i64| value.clamp(0, i64::from(u16::MAX)) as u16;
-                    if let Some(caps) = definition.profile.store_caps {
-                        preflight.loadout.set_store_caps([
-                            cap_lane(caps.hellfires),
-                            cap_lane(caps.stingers),
-                            cap_lane(caps.rockets),
-                        ]);
-                    } else {
-                        preflight.loadout.set_store_caps([u16::MAX; 3]);
+                    match definition.ground.and_then(|ground| ground.loadout) {
+                        Some(loadout) => {
+                            let allow = |allowed| if allowed { u16::MAX } else { 0 };
+                            preflight.loadout.set_store_caps([
+                                allow(loadout.hellfires_allowed),
+                                allow(loadout.stingers_allowed),
+                                allow(loadout.rockets_allowed),
+                            ]);
+                        }
+                        None => {
+                            if let Some(caps) = definition.profile.store_caps {
+                                preflight.loadout.set_store_caps([
+                                    cap_lane(caps.hellfires),
+                                    cap_lane(caps.stingers),
+                                    cap_lane(caps.rockets),
+                                ]);
+                            } else {
+                                preflight.loadout.set_store_caps([u16::MAX; 3]);
+                            }
+                        }
+                    }
+                    // Selection-change seeding. A ground vehicle's default
+                    // fit is its roster table, not the mission header's
+                    // helicopter bytes: on every change the count targets
+                    // and the working stores both install the roster lane
+                    // capacities, so a walk-through that never touches the
+                    // controls still launches the roster loadout and the
+                    // reset control converges back to it. Aircraft rows
+                    // restore the mission-header targets without touching
+                    // the working counts, matching the pre-existing
+                    // selection semantics.
+                    if self.preflight_loadout_index != Some(index) {
+                        self.preflight_loadout_index = Some(index);
+                        match definition.ground.and_then(|ground| ground.loadout) {
+                            Some(_) => {
+                                let lane_rounds = |slot: cg_core::WeaponSlot| {
+                                    definition
+                                        .ground
+                                        .and_then(|ground| {
+                                            ground.weapons.iter().find(|entry| entry.slot == slot)
+                                        })
+                                        .map(|entry| entry.capacity.clamp(0, i64::from(u8::MAX)) as u8)
+                                        .unwrap_or(0)
+                                };
+                                let rockets = lane_rounds(cg_core::WeaponSlot::Rockets);
+                                let stingers = lane_rounds(cg_core::WeaponSlot::Stingers);
+                                let hellfires = lane_rounds(cg_core::WeaponSlot::Hellfires);
+                                preflight
+                                    .loadout
+                                    .set_target_counts([hellfires, stingers, rockets]);
+                                preflight.loadout.apply_stores(cg_mission::LoadoutStores {
+                                    rockets,
+                                    stingers,
+                                    hellfires,
+                                    show_efams: false,
+                                });
+                            }
+                            None => preflight.loadout.restore_mission_targets(),
+                        }
                     }
                 }
             }
@@ -456,14 +544,14 @@ impl GameApp {
         let (width, height) = mission_resolution(None);
         let token = self.preflight_token.clone();
         let stores = self.preflight_stores();
-        let vehicle = self.selected_vehicle_profile();
-        let (mut session, palette) = build_mission_session_sized_with_loadout(
+        let platform = self.selected_platform();
+        let (mut session, palette) = crate::mission_setup::build_mission_session_with_platform(
             &mut self.assets,
             &token,
             width,
             height,
             stores,
-            vehicle,
+            platform,
         );
         session.renderer_mode = configured_renderer();
         session.apply_preference_block(&self.save_files.prefs);

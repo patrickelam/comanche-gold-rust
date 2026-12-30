@@ -93,6 +93,13 @@ pub struct ObjectTypeRegistration {
     /// bullet verbs index attachment 0; the GUN3 missile/rocket discharge
     /// alternates `(barrel parity & 1) + 2` after toggling `DAT_004a3580`.
     pub turret_attachments: Vec<[i32; 3]>,
+    /// The part-2 (gun/barrel) model's raw 3DO attachment records. The
+    /// oracle never chained the gun part into its NPC discharge tails, but
+    /// the high-detail gun models author their barrel tip at attachment 0
+    /// (M109: 15ft forward of the pivot, T-80: 20ft), which is what the
+    /// player-visible muzzle chain consumes so tracer fire leaves the end
+    /// of the barrel rather than the turret pivot.
+    pub gun_attachments: Vec<[i32; 3]>,
 }
 
 impl ObjectTypeRegistration {
@@ -114,6 +121,7 @@ impl ObjectTypeRegistration {
             collision,
             body_attachments: Vec::new(),
             turret_attachments: Vec::new(),
+            gun_attachments: Vec::new(),
         }
     }
 }

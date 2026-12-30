@@ -234,12 +234,28 @@ pub(crate) fn draw_projected_boresight_reference(
     colors: HudColors,
     input: &HudInput<'_>,
 ) -> Option<(i32, i32)> {
+    // Ground platforms aim with the turret, not the hull: the fixed
+    // boresight reference and everything centered on it (the hellfire
+    // engagement rectangle) project along the barrel - hull yaw plus
+    // turret traverse, physical barrel elevation vertically - so the
+    // symbology agrees with the turret-following cameras. Helicopters
+    // keep the oracle's exact airframe-attitude boresight.
     let (aim_x, aim_alt, aim_z) =
-        boresight_world_point(
-            input.player,
-            input.camera_position,
-            i64::from(32 * cg_core::flight::CELL_UNITS),
-        );
+        if let Some((turret_yaw, barrel_pitch)) = input.ground_turret_servos {
+            ground_turret_sight_world_point(
+                input.player,
+                input.camera_position,
+                i64::from(32 * cg_core::flight::CELL_UNITS),
+                turret_yaw,
+                barrel_pitch,
+            )
+        } else {
+            boresight_world_point(
+                input.player,
+                input.camera_position,
+                i64::from(32 * cg_core::flight::CELL_UNITS),
+            )
+        };
     let (screen_x, screen_y) = (input.project_world)(aim_x, aim_alt, aim_z)?;
     draw_boresight_reference_shape(frame, colors, screen_x, screen_y);
     Some((screen_x, screen_y))
@@ -438,6 +454,52 @@ pub fn cannon_mount_sight_world_point(
     )
 }
 
+/// Ground-turret cannon aim point. Same longitudinal reference projection
+/// as the helicopter sight, but the orientation is the hull plus the
+/// turret servos - the actual barrel direction - with no gunsight bias:
+/// the reticle represents where the barrel points.
+pub fn ground_turret_sight_world_point(
+    player: &Object,
+    camera_position: (i64, i64, i64),
+    distance: i64,
+    turret_yaw: u32,
+    turret_pitch: u32,
+) -> (i64, i64, i64) {
+    // The sightline composes through the hull attitude exactly like the
+    // ballistic path: gun elevation innermost, then turret traverse, then
+    // hull pitch/roll/yaw. Plain angle addition slews the reticle around
+    // the world up axis on sloped ground, divorcing it from both the
+    // camera and the strike point.
+    let (rotated_x, rotated_z, rotated_y) = cg_mission::rotate_transform_stack(
+        0,
+        -(distance as i32),
+        0,
+        &[
+            cg_mission::TransformEntry {
+                pitch: player.pitch,
+                roll: player.roll,
+                yaw: player.yaw,
+            },
+            cg_mission::TransformEntry {
+                pitch: 0,
+                roll: 0,
+                yaw: turret_yaw,
+            },
+            cg_mission::TransformEntry {
+                pitch: turret_pitch,
+                roll: 0,
+                yaw: 0,
+            },
+        ],
+        3,
+    );
+    (
+        cg_render::object_position32(camera_position.0 + i64::from(rotated_x)),
+        camera_position.2 + i64::from(rotated_y),
+        cg_render::object_position32(camera_position.1 + i64::from(rotated_z)),
+    )
+}
+
 /// Weapon-state projected sights, oracle 004b0800. Cannon draws the box with
 /// outward ticks and rockets draw the servo-driven I-beam. Hellfires do not
 /// project a new point in 004b0800 at all: their dotted engagement rectangle
@@ -456,26 +518,54 @@ pub(crate) fn draw_weapon_sight(
     boresight_center: Option<(i32, i32)>,
 ) {
     match input.selected_weapon {
-        cg_core::WeaponSlot::Cannon => {
-            for (mount_index, visible) in input.cannon_reticle_mounts.iter().copied().enumerate() {
-                if !visible {
-                    continue;
-                }
-                let (aim_x, aim_alt, aim_z) =
-                    cannon_mount_sight_world_point(
-                        input.player,
-                        input.camera_position,
-                        i64::from(32 * cg_core::flight::CELL_UNITS),
-                        mount_index,
-                    );
+        // The coax is a gun slaved to the same turret as the main cannon:
+        // same reticle, same sightline.
+        cg_core::WeaponSlot::Cannon | cg_core::WeaponSlot::Coax => {
+            if let Some((turret_yaw, turret_pitch)) = input.ground_turret_servos {
+                let (aim_x, aim_alt, aim_z) = ground_turret_sight_world_point(
+                    input.player,
+                    input.camera_position,
+                    i64::from(32 * cg_core::flight::CELL_UNITS),
+                    turret_yaw,
+                    turret_pitch,
+                );
                 if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
                     draw_cannon_sight(frame, colors, screen_x, screen_y);
+                }
+            } else {
+                for (mount_index, visible) in input.cannon_reticle_mounts.iter().copied().enumerate() {
+                    if !visible {
+                        continue;
+                    }
+                    let (aim_x, aim_alt, aim_z) =
+                        cannon_mount_sight_world_point(
+                            input.player,
+                            input.camera_position,
+                            i64::from(32 * cg_core::flight::CELL_UNITS),
+                            mount_index,
+                        );
+                    if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
+                        draw_cannon_sight(frame, colors, screen_x, screen_y);
+                    }
                 }
             }
         }
         cg_core::WeaponSlot::Rockets => {
+            // Ground vehicles ripple rockets off the turret along the
+            // barrel direction - there is no independent rocket servo -
+            // so the I-beam projects through the same hull-stacked
+            // sightline as the cannon reticle. Helicopters keep the
+            // oracle's servo-driven projection.
             let (aim_x, aim_alt, aim_z) = if let Some((x, z, alt)) = input.enhanced_rocket_solution_point {
                 (x, alt, z)
+            } else if let Some((turret_yaw, turret_pitch)) = input.ground_turret_servos {
+                ground_turret_sight_world_point(
+                    input.player,
+                    input.camera_position,
+                    i64::from(32 * cg_core::flight::CELL_UNITS),
+                    turret_yaw,
+                    turret_pitch,
+                )
             } else {
                 rocket_sight_world_point(
                     input.player,
@@ -512,8 +602,11 @@ pub(crate) fn draw_weapon_sight(
 // ---------------------------------------------------------------------------
 
 /// Oracle `_HMD` weapon-status labels by control-state low bits. Note `TEAM
-/// HANDOFF` without a hyphen and `GPS HELLFIRES` plural.
-pub const WEAPON_STATUS_LABELS: [&str; 7] = [
+/// HANDOFF` without a hyphen and `GPS HELLFIRES` plural. Index 7 is the
+/// clean-room coaxial machine-gun class: the oracle's own state 7 draws
+/// no first line, but that state is unreachable for a real selection -
+/// the coax needs the lane and no oracle label exists for it.
+pub const WEAPON_STATUS_LABELS: [&str; 8] = [
     "CANNON",
     "ROCKETS",
     "STINGERS",
@@ -521,6 +614,7 @@ pub const WEAPON_STATUS_LABELS: [&str; 7] = [
     "ARTILLERY",
     "TEAM HANDOFF",
     "GPS HELLFIRES",
+    "COAX",
 ];
 
 /// Team-link state selection for the `TEAM HANDOFF` state, spec §5.4.
@@ -622,9 +716,13 @@ pub fn draw_weapon_status_block(
     let center_x = ((frame.width as i32) * 3) >> 5;
     // The oracle's input row is the FONTMGR pen row = glyph-cell top.
     let mut cell_top_y = frame.height as i32 - cell_height_px - (frame.height as i32 >> 2);
-    let state = input.state & 7;
+    // The oracle masks its control byte to three bits and treats state 7
+    // as its no-weapon encoding. This lane carries the weapon-slot index
+    // directly, where 7 is the clean-room coax class - a real selectable
+    // weapon - so neither the mask nor the suppression applies.
+    let state = input.state;
 
-    if state != 7 {
+    if (state as usize) < WEAPON_STATUS_LABELS.len() {
         let label = WEAPON_STATUS_LABELS[state as usize];
         let text_x = centered_start_x(font, center_x, label);
         let _ = draw_text(frame, font, text_x, cell_top_y, label, colors.primary);

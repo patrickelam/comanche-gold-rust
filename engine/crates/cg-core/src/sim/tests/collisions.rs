@@ -207,6 +207,8 @@ fn landable_deck_contact_seats_helicopter_without_damage() {
         horizontal_radius: 50 * units_per_foot,
         lower_extent: -2 * units_per_foot,
         upper_extent: 2 * units_per_foot,
+        half_length: 50 * units_per_foot,
+        half_width: 50 * units_per_foot,
     };
     let mut sim = Sim::new();
     sim.flight = Some(flat_flight_services());
@@ -250,6 +252,8 @@ fn seat_player_on_class6_pad(sim: &mut Sim, horizontal_offset: i64) -> Collision
         horizontal_radius: 50 * units_per_foot,
         lower_extent: -2 * units_per_foot,
         upper_extent: 2 * units_per_foot,
+        half_length: 50 * units_per_foot,
+        half_width: 50 * units_per_foot,
     };
     spawn_player(sim);
     let pad_id = spawn_profiled_structure(sim, 0, pad_collision_profile);
@@ -506,6 +510,8 @@ fn non_landable_deck_contact_still_crashes() {
         horizontal_radius: 50 * units_per_foot,
         lower_extent: -2 * units_per_foot,
         upper_extent: 2 * units_per_foot,
+        half_length: 50 * units_per_foot,
+        half_width: 50 * units_per_foot,
     };
     let mut sim = Sim::new();
     sim.flight = Some(flat_flight_services());
@@ -536,6 +542,8 @@ fn bridge_lower_extent_permits_deck_gap_but_deck_height_collides() {
         horizontal_radius: 100 * units_per_foot,
         lower_extent: -20 * units_per_foot,
         upper_extent: 5 * units_per_foot,
+        half_length: 100 * units_per_foot,
+        half_width: 100 * units_per_foot,
     };
 
     // Player origin 60ft: helicopter top (fallback +12ft) is below the

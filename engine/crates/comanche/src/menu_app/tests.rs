@@ -1064,6 +1064,63 @@ use super::*;
         );
     }
 
+    /// The menu snapshots axis positions when capture opens. A raw trigger
+    /// already sitting at normalized -1 is therefore just the baseline, not
+    /// a gesture; only a near-complete pull away from it writes the binding.
+    #[test]
+    fn keybind_capture_uses_axis_movement_from_opening_baseline() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        let original_config = std::fs::read_to_string(&cfg).ok();
+        let mut app = test_app();
+        app.keybinds = input::stock_unified_keybinds();
+        app.gamepad_settings = input::stock_gamepad_settings();
+        app.screen = MenuScreen::HostKeybinds;
+        let action_index = cg_core::config::KEYBIND_SPECS
+            .iter()
+            .position(|spec| spec.action == "cyclic_forward")
+            .expect("cyclic_forward keybind row");
+        app.keybind_selected = action_index;
+        let raw_trigger_frame = |value: f32, events: Vec<Key>| {
+            let mut gamepad = cg_shell::GamepadState {
+                connected: true,
+                ..Default::default()
+            };
+            gamepad.raw_axes[4] = value;
+            InputState {
+                events,
+                gamepad,
+                ..Default::default()
+            }
+        };
+
+        app.advance(&raw_trigger_frame(-1.0, vec![Key::Enter]));
+        assert_eq!(app.keybind_capture, Some(action_index));
+        app.advance(&raw_trigger_frame(-1.0, Vec::new()));
+        assert_eq!(
+            app.keybind_capture,
+            Some(action_index),
+            "the resting trigger must remain baseline rather than capturing itself"
+        );
+        app.advance(&raw_trigger_frame(0.6, Vec::new()));
+        assert_eq!(app.keybind_capture, Some(action_index));
+        app.advance(&raw_trigger_frame(0.8, Vec::new()));
+
+        if let Some(original) = original_config {
+            std::fs::write(&cfg, original).expect("restore pre-test comanche.cfg");
+        } else {
+            let _ = std::fs::remove_file(&cfg);
+        }
+        assert!(app.keybind_capture.is_none());
+        assert!(
+            app.keybinds
+                .keys("cyclic_forward")
+                .iter()
+                .any(|binding| binding == "sdl:a4+"),
+            "the completed trigger pull must capture the positive raw direction"
+        );
+    }
+
     fn key_tap(key: Key) -> InputState {
         InputState {
             events: vec![key],

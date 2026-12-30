@@ -273,6 +273,7 @@ fn store_caps_clamp_runtime_and_capacity() {
         artillery: 2,
         wingmen: 3,
         sidewinders: 6,
+        coax: 0,
     };
     let caps = WeaponStores {
         cannon: 200,
@@ -282,6 +283,7 @@ fn store_caps_clamp_runtime_and_capacity() {
         artillery: 99,
         wingmen: 0,
         sidewinders: 6,
+        coax: 0,
     };
     stores.apply_store_caps(&caps);
     assert_eq!(stores.cannon, 200, "cannon clamps down to the airframe cap");

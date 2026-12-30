@@ -237,6 +237,30 @@ pub fn zoom_focal_scale_q16(zoom_scalar: u32) -> i64 {
     ((cosf as i64) << 16) / sinf as i64
 }
 
+/// Inverse of [`zoom_focal_scale_q16`]: the largest scalar whose focal ratio
+/// is at least `target_focal_q16`. The focal ratio decreases monotonically as
+/// the scalar widens, so a binary search over the quarter-turn range finds
+/// the exact step the oracle trig table supports. Used by zoom-preset
+/// selection, where magnification targets are user-facing data and the
+/// scalar is the engine's storage unit.
+pub fn zoom_scalar_for_focal_q16(target_focal_q16: i64) -> u32 {
+    let quarter_turn = cg_mission::oracle_angle_turn_fraction(1, 4);
+    if target_focal_q16 <= 0x1_0000 {
+        return quarter_turn;
+    }
+    let mut lo = 1u32;
+    let mut hi = quarter_turn;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if zoom_focal_scale_q16(mid) >= target_focal_q16 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.saturating_sub(1).max(1)
+}
+
 #[inline]
 fn imul_high32(a: i32, b: i32) -> i32 {
     ((a as i64 * b as i64) >> 32) as i32

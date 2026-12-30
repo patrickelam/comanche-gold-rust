@@ -27,7 +27,7 @@ fn object_key(index: u32, generation: u32) -> u64 {
     ((index as u64) << 32) | generation as u64
 }
 
-fn stores_from_wire(values: [u32; 7]) -> WeaponStores {
+fn stores_from_wire(values: [u32; 8]) -> WeaponStores {
     WeaponStores {
         cannon: i64::from(values[0]),
         rockets: i64::from(values[1]),
@@ -36,6 +36,7 @@ fn stores_from_wire(values: [u32; 7]) -> WeaponStores {
         artillery: i64::from(values[4]),
         wingmen: i64::from(values[5]),
         sidewinders: i64::from(values[6]),
+        coax: i64::from(values[7]),
     }
 }
 
@@ -104,9 +105,10 @@ fn slot_state_from_wire(lane: &LaneState) -> PlayerSlotState {
         pending_hardpoint: (lane.pending_hardpoint != 255)
             .then(|| weapon_from_wire(lane.pending_hardpoint)),
         hardpoint_counter: u32::from(lane.hardpoint_counter),
-        // Wire lane state does not carry the airframe profile yet; the
+        // Wire lane state does not carry the platform selection yet; the
         // Comanche placeholder is presentation-only here.
         vehicle: cg_core::VehicleProfile::COMANCHE,
+        platform: cg_core::PlayerPlatform::COMANCHE,
     }
 }
 
@@ -197,11 +199,17 @@ fn missile_from_wire(state: &ObjectState) -> Option<MissileState> {
 }
 
 fn collision_from_wire(state: &ObjectState) -> CollisionProfile {
+    let horizontal = i64::from(state.collision_extents[1]);
     CollisionProfile {
         coarse_radius: i64::from(state.collision_extents[0]),
-        horizontal_radius: i64::from(state.collision_extents[1]),
+        horizontal_radius: horizontal,
         lower_extent: i64::from(state.collision_extents[2]),
         upper_extent: i64::from(state.collision_extents[3]),
+        // The wire format carries only the four oracle extents; oriented
+        // box facts degrade to the cylinder square until the protocol
+        // grows lanes for them.
+        half_length: horizontal,
+        half_width: horizontal,
     }
 }
 
@@ -458,6 +466,7 @@ pub(crate) fn mission_view_from_replica(
                 pending_hardpoint: None,
                 hardpoint_counter: 0,
                 vehicle: cg_core::VehicleProfile::COMANCHE,
+                platform: cg_core::PlayerPlatform::COMANCHE,
             });
         }
     }
@@ -670,8 +679,8 @@ mod tests {
             server_tick: 12,
             lane: 1,
             object: ObjectRef::invalid(),
-            weapons: [0; 7],
-            weapon_capacity: [0; 7],
+            weapons: [0; 8],
+            weapon_capacity: [0; 8],
             selected_weapon: 0,
             current_target: ObjectRef::invalid(),
             previous_target: ObjectRef::invalid(),

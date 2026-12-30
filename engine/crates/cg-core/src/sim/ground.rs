@@ -41,6 +41,13 @@ const SHAL_TURRET_SLOW_RATE: i32 = degree_fraction(2, 5);
 const SHAL_TURRET_FAST_RATE: i32 = degree_fraction(4, 5);
 const TURRET_SERVO_DEADBAND: i32 = degrees(3);
 pub(super) const TURRET_FIRE_YAW_TOLERANCE: i32 = degrees(4);
+/// Player-ground collision box inward bias: the oriented-rectangle test
+/// shrinks both hulls to 7/8 of their raw 3DO bounding-box extents so
+/// contact reads against the visual hull rather than the extreme vertices
+/// of antennas, barrel tips, and fender corners. Expressed as a numerator
+/// over a power-of-two shift for exact integer determinism.
+const COLLISION_BOX_INWARD_NUMERATOR: i32 = 7;
+const COLLISION_BOX_INWARD_SHIFT: u32 = 3;
 /// NANU prefix 00458e00 missile-arc test 00458e7d: mode 1 is armed when
 /// the stale desired turret yaw (target bearing relative to the hull) is
 /// inside this front arc.
@@ -199,6 +206,36 @@ pub enum GroundWeapon {
 /// servo channels. Keeping these outside `Object` preserves the flat object
 /// layout used by every behavior while retaining deterministic
 /// per-slot state.
+/// Player-only manual-turret state for one ground vehicle, keyed by object
+/// key like [`GroundAiState`]. The manual aim command itself lives in the
+/// AI lane's `desired_turret_*` channels - when no lock is held those lanes
+/// ARE the manual command, which is exactly what makes lock loss snap-free:
+/// the fire-control overwrite simply stops. Only the lock-on trim and the
+/// lock identity needed for target-change detection are player-specific
+/// extra state (player-ground-vehicles spec §2.2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerGroundState {
+    /// Persistent manual trim added to the lock-on baseline aim solution,
+    /// hull-relative yaw in oracle angle units.
+    pub trim_yaw: i32,
+    pub trim_pitch: i32,
+    /// The lock identity the trim belongs to. A change, break, or explicit
+    /// recenter zeroes both trim lanes.
+    pub last_lock: Option<ObjectId>,
+    /// Per-slot master tick of the most recent accepted discharge. The
+    /// cadence gate measures spacing from this lane rather than absolute
+    /// phase, so the first trigger press fires immediately and held fire
+    /// spaces at the roster cadence. `None` means the slot has never
+    /// fired.
+    pub last_fire_ticks: [Option<i64>; 8],
+    /// Hysteresis lane for the tracked reverse-steering inversion. The
+    /// inversion engages only once the vehicle is genuinely backing up
+    /// and releases on the crawl back toward a stop, so stationary pivot
+    /// work with a slightly-off-center stick never flips the steering
+    /// sign mid-turn.
+    pub reverse_inverted: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GroundAiState {
     pub move_verb: GroundMoveVerb,
@@ -247,6 +284,13 @@ pub struct GroundAiState {
     /// here.
     pub(super) launcher_slew_yaw: i32,
     pub(super) barrel_parity: bool,
+    /// Cursor into the player weapon profile's muzzle mount table: each
+    /// accepted cannon shot advances it modulo the table length so
+    /// multi-barrel mounts alternate their fire across the visual barrels.
+    /// Zero-length tables never advance it. This is player-roster state
+    /// with no oracle lane analogue; NPC discharges keep the byte-exact
+    /// barrel-parity behavior.
+    pub(super) mount_cursor: u8,
     pub(super) recoil_primary: u8,
     pub(super) recoil_secondary: u8,
     /// Naval chassis ramp lanes (0045e841..886): bit 1 of the per-slot
@@ -288,6 +332,7 @@ impl GroundAiState {
             fire_mode: 0,
             launcher_slew_yaw: 0,
             barrel_parity: false,
+            mount_cursor: 0,
             recoil_primary: 0,
             recoil_secondary: 0,
             speed_ramp_armed: false,
@@ -994,40 +1039,45 @@ impl Sim {
     /// GUN1 uses the tracer constructor family; GUN2 uses the heavier
     /// direct-fire payload; GUN3 selects the dynamic Stinger-family missile
     /// or fixed rocket branch according to control bit 0x40.
-    fn ground_weapon_spawn(
+    /// Weapon-family resolution for one discharge. NPC vehicles fire their
+    /// move verb's helper with the mission control byte's GUN3 branch bit;
+    /// player vehicles resolve the selected roster weapon entry instead,
+    /// which is what makes composite multi-system loadouts possible on a
+    /// single move verb (player-ground-vehicles spec §4.4).
+    fn discharge_resolution(
+        ai_state: &GroundAiState,
+        player_discharge: Option<crate::vehicle::GroundDischargeKind>,
+    ) -> (GroundWeapon, bool) {
+        match player_discharge {
+            Some(crate::vehicle::GroundDischargeKind::Gun1) => (GroundWeapon::Gun1, false),
+            Some(crate::vehicle::GroundDischargeKind::Gun2) => (GroundWeapon::Gun2, false),
+            Some(crate::vehicle::GroundDischargeKind::Gun3) => (GroundWeapon::Gun3, false),
+            Some(crate::vehicle::GroundDischargeKind::Gun3Guided) => (GroundWeapon::Gun3, true),
+            Some(crate::vehicle::GroundDischargeKind::Hellfire) => (GroundWeapon::Gun3, true),
+            None => (ai_state.move_verb.weapon(), ai_state.control & 64 == 0),
+        }
+    }
+
+    /// Oracle ground-turret discharge position (FUN_0045a0e4 GUN1 /
+    /// FUN_0045a443 GUN2 / FUN_0045a842 GUN3 tails): the launcher
+    /// position plus two mount transforms. The part-0 mount table
+    /// (type +0x30) attachment 0 rotates by hull attitude at depth 1 -
+    /// GUN1/GUN4 through the non-interpolated 00428b71 helper,
+    /// GUN2/GUN3 through 00425744 - and the turret mount table
+    /// (type +0x34) attachment rotates at depth 2 through stack
+    /// [hull, {0,0,actual turret yaw}]: the rail articulates in yaw
+    /// only. GUN3 alternates turret attachment (parity & 1) + 2 after
+    /// toggling its barrel byte; the other bodies index 0.
+    /// Shared with the lock-on aim solution, which references its
+    /// ballistic compensation to the true muzzle altitude rather than
+    /// any collision-volume extent.
+    fn ground_muzzle_position(
         &self,
         index: u32,
         object: &crate::object::Object,
         ai_state: &GroundAiState,
-        snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
-    ) -> Option<(crate::object::Object, Option<MissileState>)> {
-        let weapon = ai_state.move_verb.weapon();
-        if weapon == GroundWeapon::None {
-            return None;
-        }
-        // Weapon-category tuning suppresses fire at acceptance: GUN1/GUN2/
-        // GUN4 direct-fire helpers share the cannon toggle; the GUN3
-        // missile/rocket helper has its own category.
-        let bit = if weapon == GroundWeapon::Gun3 {
-            weapon_toggle::GROUND_MISSILES
-        } else {
-            weapon_toggle::CANNON
-        };
-        if let Some(side) = self.tuning_side_for_index(index, object.flags) {
-            if self.tuning.group(side).weapon_disabled(bit) {
-                return None;
-            }
-        }
-        // Oracle ground-turret discharge position (FUN_0045a0e4 GUN1 /
-        // FUN_0045a443 GUN2 / FUN_0045a842 GUN3 tails): the launcher
-        // position plus two mount transforms. The part-0 mount table
-        // (type +0x30) attachment 0 rotates by hull attitude at depth 1 -
-        // GUN1/GUN4 through the non-interpolated 00428b71 helper,
-        // GUN2/GUN3 through 00425744 - and the turret mount table
-        // (type +0x34) attachment rotates at depth 2 through stack
-        // [hull, {0,0,actual turret yaw}]: the rail articulates in yaw
-        // only. GUN3 alternates turret attachment (parity & 1) + 2 after
-        // toggling its barrel byte; the other bodies index 0.
+        weapon: GroundWeapon,
+    ) -> (i64, i64, i64) {
         let mut spawn_position = (object.x, object.z, object.alt);
         let record_key = object_key(index, object.generation);
         if let Some(registration) = self
@@ -1076,11 +1126,222 @@ impl Sim {
                 spawn_position.1 = crate::object::object_position_add(spawn_position.1, i64::from(delta_z));
                 spawn_position.2 = crate::object::object_position_add(spawn_position.2, i64::from(delta_y));
             }
+            // Player-only barrel-tip chaining. The oracle NPC tails stop at
+            // the turret attachment - acceptable at retail distances, but
+            // visibly wrong in the chase view: the M109's rounds left the
+            // off-center gun pivot instead of the barrel end 15ft ahead.
+            // The player muzzle continues through the gun part exactly the
+            // way the render assembly articulates it: the mount point
+            // rotates at depth 3 through [hull, turret yaw, gun elevation].
+            // A roster mount table wins when the weapon authors one
+            // (multi-barrel mounts); otherwise the gun model's attachment 0
+            // is the barrel tip the 3DO carries. NPCs keep the byte-exact
+            // oracle chain so stock-mission ballistics are untouched.
+            if self.is_player_slot(index) && !matches!(weapon, GroundWeapon::Gun3) {
+                // The mount lookup keys on the weapon being resolved, NOT
+                // the global selection: the fire-control solution always
+                // references the Gun1 barrel, and keying on the selection
+                // instead dropped non-gun selections (whose roster entries
+                // carry no mounts) into the raw 3DO gun attachment - which
+                // retail ships corrupt on several vehicles (the oracle
+                // never consumed it), throwing the muzzle reference tens
+                // of feet off and the lock-on aim with it.
+                let discharge = match weapon {
+                    GroundWeapon::Gun2 => crate::vehicle::GroundDischargeKind::Gun2,
+                    _ => crate::vehicle::GroundDischargeKind::Gun1,
+                };
+                let roster_mounts = match self.player_platform {
+                    crate::vehicle::PlayerPlatform::Ground(profile) => profile
+                        .weapons
+                        .iter()
+                        .find(|entry| entry.discharge == discharge)
+                        .map(|entry| entry.mounts),
+                    crate::vehicle::PlayerPlatform::Aircraft(_) => None,
+                };
+                let mount = match roster_mounts {
+                    Some(mounts) if !mounts.is_empty() => {
+                        Some(mounts[usize::from(ai_state.mount_cursor) % mounts.len()])
+                    }
+                    _ => registration
+                        .gun_attachments
+                        .first()
+                        .copied()
+                        .filter(|attachment| {
+                            // 16.16-fixed feet: the longest authored barrel
+                            // tip is the M109's at 15ft. Anything past 25ft
+                            // in any component is the corrupt filler retail
+                            // ships in never-consumed gun-part attachment
+                            // slots (e.g. TNGB_H3 reads -52ft vertical) -
+                            // treat it as absent and keep the turret-mount
+                            // endpoint rather than chaining into garbage.
+                            const MAX_TIP_COMPONENT: i32 = 25 * 65_536;
+                            attachment.iter().all(|component| component.abs() < MAX_TIP_COMPONENT)
+                        }),
+                };
+                if let Some(mount) = mount {
+                    let stack = [
+                        airframe_attitude,
+                        cg_mission::TransformEntry {
+                            pitch: 0,
+                            roll: 0,
+                            yaw: ai_state.actual_turret_yaw,
+                        },
+                        cg_mission::TransformEntry {
+                            pitch: ai_state.actual_turret_pitch as u32,
+                            roll: 0,
+                            yaw: 0,
+                        },
+                    ];
+                    let (delta_x, delta_z, delta_y) =
+                        cg_mission::attachment_displacement(mount, PLAYER_OBJECT_SCALE, &stack, 3);
+                    spawn_position.0 = crate::object::object_position_add(spawn_position.0, i64::from(delta_x));
+                    spawn_position.1 = crate::object::object_position_add(spawn_position.1, i64::from(delta_z));
+                    spawn_position.2 = crate::object::object_position_add(spawn_position.2, i64::from(delta_y));
+                }
+            }
         }
-        let aim_yaw = object.yaw.wrapping_add(ai_state.actual_turret_yaw);
-        let aim_pitch = (object.pitch as i32).wrapping_add(ai_state.actual_turret_pitch) as u32;
+        spawn_position
+    }
 
-        if weapon == GroundWeapon::Gun3 && ai_state.control & 64 == 0 {
+    /// Turret-ring pivot position for one ground object: the hull centre
+    /// plus the body mount and the turret mount at depth 2 in the
+    /// [hull, turret yaw] transform stack - the first two links of the
+    /// muzzle chain, without the barrel-tip extension. Presentation hosts
+    /// mount the gunner-sight camera here so the eye stays fixed relative
+    /// to the gun as the turret traverses. Read-only cosmetic helper: it
+    /// never feeds back into simulation state.
+    pub fn ground_turret_pivot_position(
+        &self,
+        id: crate::object::ObjectId,
+    ) -> Option<(i64, i64, i64)> {
+        let object = self.objects.get(id)?;
+        let key = object_key(id.index, id.generation);
+        let ai_state = self.ground_ai.get(&key)?;
+        let record_key = key;
+        let registration = &self.destruction.get(&record_key)?.registration;
+        let airframe_attitude = cg_mission::TransformEntry {
+            pitch: object.pitch,
+            roll: object.roll,
+            yaw: object.yaw,
+        };
+        let mut position = (object.x, object.z, object.alt);
+        if let Some(&attachment) = registration.body_attachments.first() {
+            let (delta_x, delta_z, delta_y) = geometry::spawn_mount_displacement(
+                attachment,
+                PLAYER_OBJECT_SCALE,
+                airframe_attitude.pitch,
+                airframe_attitude.roll,
+                airframe_attitude.yaw,
+            );
+            position.0 = crate::object::object_position_add(position.0, i64::from(delta_x));
+            position.1 = crate::object::object_position_add(position.1, i64::from(delta_z));
+            position.2 = crate::object::object_position_add(position.2, i64::from(delta_y));
+        }
+        if let Some(&attachment) = registration.turret_attachments.first() {
+            let stack = [
+                airframe_attitude,
+                cg_mission::TransformEntry {
+                    pitch: 0,
+                    roll: 0,
+                    yaw: ai_state.actual_turret_yaw,
+                },
+            ];
+            let (delta_x, delta_z, delta_y) =
+                cg_mission::attachment_displacement(attachment, PLAYER_OBJECT_SCALE, &stack, 2);
+            position.0 = crate::object::object_position_add(position.0, i64::from(delta_x));
+            position.1 = crate::object::object_position_add(position.1, i64::from(delta_z));
+            position.2 = crate::object::object_position_add(position.2, i64::from(delta_y));
+        }
+        // The camera-1 eye anchor is presentation-only roster data. The
+        // forward offset slides the eye along the aim direction: in the
+        // hull frame on turretless platforms (the windshield view moves to
+        // the cab glass) and in the turret frame on turreted ones (the
+        // gunner eye pushes forward past roofline clutter). The vertical
+        // lift raises the eye above the pivot so the sight line clears the
+        // turret roof or cab roof, defaulting to half the roster camera
+        // height with a per-vehicle override for obstructed turrets. Both
+        // rotate with the full attitude chain, so the eye stays glued to
+        // the vehicle on slopes exactly like the bare pivot does.
+        let (forward, lift) = match self.player_platform {
+            crate::vehicle::PlayerPlatform::Ground(profile) => (
+                profile.camera_forward,
+                profile.camera_eye_lift.unwrap_or(profile.camera_height / 2),
+            ),
+            crate::vehicle::PlayerPlatform::Aircraft(_) => (0, 0),
+        };
+        if forward != 0 {
+            let entries = [
+                airframe_attitude,
+                cg_mission::TransformEntry {
+                    pitch: 0,
+                    roll: 0,
+                    yaw: ai_state.actual_turret_yaw,
+                },
+            ];
+            let depth = if registration.turret_attachments.is_empty() { 1 } else { 2 };
+            let (delta_x, delta_z, delta_y) = cg_mission::rotate_transform_stack(
+                0,
+                -(forward as i32),
+                0,
+                &entries,
+                depth,
+            );
+            position.0 = crate::object::object_position_add(position.0, i64::from(delta_x));
+            position.1 = crate::object::object_position_add(position.1, i64::from(delta_z));
+            position.2 = crate::object::object_position_add(position.2, i64::from(delta_y));
+        }
+        if lift != 0 {
+            position.2 = crate::object::object_position_add(position.2, lift);
+        }
+        Some(position)
+    }
+
+    fn ground_weapon_spawn(
+        &self,
+        index: u32,
+        object: &crate::object::Object,
+        ai_state: &GroundAiState,
+        snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
+        player_discharge: Option<crate::vehicle::GroundDischargeKind>,
+        player_muzzle_velocity: Option<i32>,
+    ) -> Option<(crate::object::Object, Option<MissileState>)> {
+        let (weapon, guided_branch) = Self::discharge_resolution(ai_state, player_discharge);
+        if weapon == GroundWeapon::None {
+            return None;
+        }
+        // Weapon-category tuning suppresses fire at acceptance: GUN1/GUN2/
+        // GUN4 direct-fire helpers share the cannon toggle; the GUN3
+        // missile/rocket helper has its own category.
+        let bit = if weapon == GroundWeapon::Gun3 {
+            weapon_toggle::GROUND_MISSILES
+        } else {
+            weapon_toggle::CANNON
+        };
+        if let Some(side) = self.tuning_side_for_index(index, object.flags) {
+            if self.tuning.group(side).weapon_disabled(bit) {
+                return None;
+            }
+        }
+        let spawn_position = self.ground_muzzle_position(index, object, ai_state, weapon);
+        let aim_yaw = object.yaw.wrapping_add(ai_state.actual_turret_yaw);
+        let mut aim_pitch = (object.pitch as i32).wrapping_add(ai_state.actual_turret_pitch) as u32;
+        // Physical barrel direction: the player vehicle's gun mesh carries
+        // its rest elevation baked into the mesh itself (the ZSU's barrels
+        // are cranked roughly +25 degrees at zero joint), and the visual
+        // barrel angle is joint + rest at all times. The bolt stream must
+        // match the visual barrels at every elevation, so the player fire
+        // direction adds the roster rest angle. NPC fire (player_discharge
+        // None) keeps the byte-exact oracle aim - the oracle's own NPCs
+        // live with the mismatch exactly as shipped.
+        if player_discharge.is_some() {
+            if let crate::vehicle::PlayerPlatform::Ground(profile) = self.player_platform {
+                if let Some(turret) = profile.turret {
+                    aim_pitch = aim_pitch.wrapping_add(turret.gun_rest_elevation as u32);
+                }
+            }
+        }
+
+        if weapon == GroundWeapon::Gun3 && guided_branch {
             let mut launcher = object.clone();
             launcher.yaw = aim_yaw;
             launcher.pitch = aim_pitch;
@@ -1088,10 +1349,22 @@ impl Sim {
                 .target
                 .map(|target_id| target_id.index as i64)
                 .unwrap_or(-1);
+            // The player's roster discharge selects the missile family:
+            // laser-guided Hellfires ride the launcher-maintained lock,
+            // everything else is the fire-and-forget Stinger branch. NPC
+            // ground launchers keep the oracle's Stinger-family behavior.
+            let missile_class = if matches!(
+                player_discharge,
+                Some(crate::vehicle::GroundDischargeKind::Hellfire)
+            ) {
+                WeaponSlot::Hellfires
+            } else {
+                WeaponSlot::Stingers
+            };
             let (projectile, guidance) = Self::guided_spawn(
                 &launcher,
                 spawn_position,
-                WeaponSlot::Stingers,
+                missile_class,
                 target_lock,
                 index as i64,
                 snapshot,
@@ -1100,6 +1373,52 @@ impl Sim {
         }
 
         if weapon == GroundWeapon::Gun3 {
+            let mut rocket_yaw = aim_yaw;
+            let mut rocket_pitch = aim_pitch;
+            if player_discharge.is_some() {
+                // The rocket's pitch/yaw are not cosmetic: the projectile
+                // tick integrates thrust along them, so the Euler addition
+                // above would steer the round around the world axes for its
+                // entire flight whenever the hull sits on a slope. Player
+                // fire extracts the true Euler angles of the hull-frame
+                // composition - the same transform stack the bolt impulse
+                // uses - through the deterministic oracle bearing/elevation
+                // primitives, so the thrust line matches the barrel on any
+                // attitude. NPC fire keeps the byte-exact oracle angles.
+                let rest = match self.player_platform {
+                    crate::vehicle::PlayerPlatform::Ground(profile) => {
+                        profile.turret.map(|turret| turret.gun_rest_elevation).unwrap_or(0)
+                    }
+                    crate::vehicle::PlayerPlatform::Aircraft(_) => 0,
+                };
+                let (dx, dz, dy) = cg_mission::rotate_transform_stack(
+                    0,
+                    -0x2000_0000,
+                    0,
+                    &[
+                        cg_mission::TransformEntry {
+                            pitch: object.pitch,
+                            roll: object.roll,
+                            yaw: object.yaw,
+                        },
+                        cg_mission::TransformEntry {
+                            pitch: 0,
+                            roll: 0,
+                            yaw: ai_state.actual_turret_yaw,
+                        },
+                        cg_mission::TransformEntry {
+                            pitch: ai_state.actual_turret_pitch.wrapping_add(rest) as u32,
+                            roll: 0,
+                            yaw: 0,
+                        },
+                    ],
+                    3,
+                );
+                rocket_yaw = super::bearing32(i64::from(dx), i64::from(dz));
+                let horiz = super::octagonal_hdist(i64::from(dx), i64::from(dz));
+                let (elevation, _) = super::elevation32(i64::from(dy), horiz);
+                rocket_pitch = elevation as u32;
+            }
             return Some((
                 crate::object::Object {
                     generation: 0,
@@ -1116,8 +1435,8 @@ impl Sim {
                     vx: object.vx,
                     vz: object.vz,
                     vy: object.vy,
-                    pitch: aim_pitch,
-                    yaw: aim_yaw,
+                    pitch: rocket_pitch,
+                    yaw: rocket_yaw,
                     roll: object.roll,
                     rotor: 0,
                     blast_radius: 0,
@@ -1132,21 +1451,67 @@ impl Sim {
         // and the velocity is the rotated -0xd5552 impulse plus the
         // shooter's full 0x496d80-family inertia lanes. The GUN1/GUN4
         // tracer family keeps flags 0x10 and half the shooter inertia.
+        // Player fire substitutes the roster entry's own muzzle velocity
+        // for the universal oracle impulse; NPC fire passes None and
+        // keeps the byte-exact 600 ft/s.
         let (flags, hit_points, inertia_shift) = if weapon == GroundWeapon::Gun2 {
             (object_flags::VALID | object_flags::ORDNANCE, 51, 0)
         } else {
             (object_flags::AIRBORNE, BULLET_PAYLOAD, 1)
         };
-        let (impulse_x, impulse_z, impulse_y) = cg_mission::rotate_roll_pitch_yaw(
-            0,
-            -BULLET_IMPULSE,
-            0,
-            cg_mission::TransformEntry {
-                pitch: aim_pitch,
-                roll: object.roll,
-                yaw: aim_yaw,
-            },
-        );
+        let impulse = player_muzzle_velocity.unwrap_or(BULLET_IMPULSE);
+        let (impulse_x, impulse_z, impulse_y) = if player_discharge.is_some() {
+            // Player fire composes the barrel direction through the true
+            // transform stack - hull attitude first, then turret traverse,
+            // then gun elevation - instead of the oracle's Euler addition.
+            // The addition is only correct near level ground: with the hull
+            // rolled on a slope it slews the aim around the WORLD up axis,
+            // so the strike point walks vertically/horizontally in the
+            // ground frame no matter how the driver corrects. The stacked
+            // rotation keeps the turret working in the hull frame on any
+            // attitude, which is what the visual barrel assembly already
+            // articulates. NPC fire keeps the byte-exact oracle math.
+            let rest = match self.player_platform {
+                crate::vehicle::PlayerPlatform::Ground(profile) => {
+                    profile.turret.map(|turret| turret.gun_rest_elevation).unwrap_or(0)
+                }
+                crate::vehicle::PlayerPlatform::Aircraft(_) => 0,
+            };
+            cg_mission::rotate_transform_stack(
+                0,
+                -impulse,
+                0,
+                &[
+                    cg_mission::TransformEntry {
+                        pitch: object.pitch,
+                        roll: object.roll,
+                        yaw: object.yaw,
+                    },
+                    cg_mission::TransformEntry {
+                        pitch: 0,
+                        roll: 0,
+                        yaw: ai_state.actual_turret_yaw,
+                    },
+                    cg_mission::TransformEntry {
+                        pitch: ai_state.actual_turret_pitch.wrapping_add(rest) as u32,
+                        roll: 0,
+                        yaw: 0,
+                    },
+                ],
+                3,
+            )
+        } else {
+            cg_mission::rotate_roll_pitch_yaw(
+                0,
+                -impulse,
+                0,
+                cg_mission::TransformEntry {
+                    pitch: aim_pitch,
+                    roll: object.roll,
+                    yaw: aim_yaw,
+                },
+            )
+        };
         Some((
             crate::object::Object {
                 generation: 0,
@@ -1186,12 +1551,18 @@ impl Sim {
         if self.ground_ai.is_empty() {
             return;
         }
+        // Player-slot vehicles are driven by their own scan turn
+        // (`run_player_ground_scan_turn`) ahead of this batch, exactly
+        // like player helicopters are excluded from the NPC aircraft
+        // pass. Legacy missions never bind a player slot to a Vehicle
+        // behavior, so the filter is inert for stock digests.
         let candidates: Vec<(u32, u32)> = self
             .objects
             .iter_indexed()
             .filter(|(index, object)| {
                 object.behavior == crate::object::Behavior::Vehicle
                     && (!freeze_to_dynamic_slots || *index < 10)
+                    && !self.is_player_slot(*index)
             })
             .map(|(index, object)| (index, object.generation))
             .collect();
@@ -1463,7 +1834,7 @@ impl Sim {
                             spawns.push((index, projectile, missile_guidance));
                         }
                     } else if let Some((projectile, missile_guidance)) =
-                        self.ground_weapon_spawn(index, &object, &ai_state, collision_snapshot)
+                        self.ground_weapon_spawn(index, &object, &ai_state, collision_snapshot, None, None)
                     {
                         ai_state.barrel_parity = !ai_state.barrel_parity;
                         if ai_state.barrel_parity {
@@ -1535,6 +1906,800 @@ impl Sim {
                 // flipbook-frame lane resets, residue does not survive.
                 self.effect_frame_lane.insert(projectile_id.index, 0);
             }
+        }
+    }
+
+    /// Player ground vehicle scan turn (player-ground-vehicles spec §4.1):
+    /// the platform-branched counterpart of the caseD player path, invoked
+    /// from `run_player_object_scan_turn` at the player object's ascending
+    /// scan position. Ordering mirrors the NPC composite tick - turret aim
+    /// and weapon discharge first, chassis integration second - except the
+    /// threat scan, route control, and avoidance stages are replaced by
+    /// manual control per the spec's reuse table. Deterministic integer
+    /// math only; every constant comes from the compile-time roster
+    /// profile, so all peers agree by construction.
+    pub(in crate::sim) fn run_player_ground_scan_turn(
+        &mut self,
+        player_id: ObjectId,
+        inputs: &SimInputs,
+        oracle_input: Option<crate::replay::OracleControlFrame>,
+        trigger_events: u32,
+        trigger_held: bool,
+        collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
+    ) {
+        let index = player_id.index;
+        let Some(mut object) = self.objects.get_index(index).cloned() else {
+            return;
+        };
+        // Dead player vehicles are owned by the authentic ground death
+        // transition in the destruction pass, exactly like NPC wrecks.
+        if !object.has_live_flags_byte() || object.hull <= 0 {
+            return;
+        }
+        let Some(profile) = self.player_platform.ground() else {
+            return;
+        };
+        let record_key = object_key(index, object.generation);
+        let Some(mut ai_state) = self.ground_ai.get(&record_key).copied() else {
+            return;
+        };
+        // Input source priority: the packed per-tick frame first (lockstep
+        // multiplayer and replay, where every peer decodes identical
+        // bytes), then the merged generation latch, then the semantic
+        // host sample - the single-player channel, which never packs.
+        let input = oracle_input
+            .map(|frame| frame.ground_control_input())
+            .or_else(|| {
+                self.oracle_control_record
+                    .map(|record| record.ground_control_input())
+            })
+            .unwrap_or(inputs.ground);
+        let mut player_ground = self.player_ground.get(&record_key).copied().unwrap_or_default();
+
+        // ---- Manual turret (spec §2.2 trim-over-lock-on state machine).
+        if let Some(turret) = profile.turret {
+            // The lock must still resolve to a live object; a stale id is
+            // a break. Target change/break zeroes the trim because the
+            // trim belongs to the previous baseline.
+            let lock = self
+                .current_target
+                .filter(|target| self.objects.get(*target).is_some_and(|target_object| target_object.alive));
+            if lock != player_ground.last_lock {
+                player_ground.trim_yaw = 0;
+                player_ground.trim_pitch = 0;
+                player_ground.last_lock = lock;
+            }
+            if input.recenter_turret {
+                player_ground.trim_yaw = 0;
+                player_ground.trim_pitch = 0;
+            }
+            // Manual input writes the persistent trim while locked, or the
+            // manual command directly while unlocked. Rate scaling is the
+            // profile trim rate at full ±1020 deflection.
+            let yaw_delta = i64::from(input.turret_yaw) * i64::from(turret.yaw_trim_rate) / 1020;
+            let pitch_delta = i64::from(input.turret_pitch) * i64::from(turret.pitch_trim_rate) / 1020;
+            if let Some(target_id) = lock {
+                player_ground.trim_yaw = player_ground.trim_yaw.wrapping_add(yaw_delta as i32);
+                player_ground.trim_pitch = player_ground.trim_pitch.wrapping_add(pitch_delta as i32);
+                if let Some(target_object) = self.objects.get(target_id) {
+                    // Baseline aim solution in the stock hull-relative
+                    // convention: bearing minus hull yaw, elevation with
+                    // the GUN1/GUN2-family ballistic drop lead. The
+                    // shooter-side height reference is the true muzzle
+                    // altitude from the mount-transform chain, NOT the
+                    // collision profile's upper extent: the hull top sits
+                    // feet above the barrel, and at cannon range every
+                    // foot of reference error cancels a foot of the drop
+                    // compensation - referencing the hull top fires the
+                    // arc into the ground short of the target.
+                    let base_dx = wrapped_position_delta(target_object.x - object.x);
+                    let base_dz = wrapped_position_delta(target_object.z - object.z);
+                    let muzzle = self.ground_muzzle_position(index, &object, &ai_state, GroundWeapon::Gun1);
+                    let target_centre = self
+                        .collision_profile_at(target_id.index, target_object)
+                        .vertical_center();
+                    // Flight-time estimate keyed to the round actually
+                    // being fired: the selected entry's roster muzzle
+                    // velocity when it is a direct-fire gun, otherwise the
+                    // vehicle's first gun entry (missile carriers still
+                    // need a sane turret solution while their guided
+                    // ordnance is selected). Fast flat-shooting guns lead
+                    // less; slow howitzer shells lead more - the same lane
+                    // feeds the discharge impulse, so aim and fire can
+                    // never disagree.
+                    let gun_discharge = |entry: &crate::vehicle::GroundWeaponProfile| {
+                        matches!(
+                            entry.discharge,
+                            crate::vehicle::GroundDischargeKind::Gun1
+                                | crate::vehicle::GroundDischargeKind::Gun2
+                        )
+                    };
+                    let solution_velocity = profile
+                        .weapons
+                        .iter()
+                        .find(|entry| entry.slot == self.selected_weapon && gun_discharge(entry))
+                        .or_else(|| profile.weapons.iter().find(|entry| gun_discharge(entry)))
+                        .map(|entry| i64::from(entry.muzzle_velocity))
+                        .unwrap_or(i64::from(ordnance::BULLET_IMPULSE));
+                    let mut delta_x = base_dx;
+                    let mut delta_z = base_dz;
+                    let mut horizontal_distance = octagonal_hdist(delta_x, delta_z);
+                    let mut flight_ticks = horizontal_distance / solution_velocity;
+                    let mut vertical_lead = 0i64;
+                    // Gun-only corrections. The ballistic drop lead and the
+                    // target-motion lead belong to direct-fire gunnery: a
+                    // thrusting rocket covers the same distance in a
+                    // fraction of the time and guided ordnance corrects in
+                    // flight, so selecting Rockets/Stingers/Hellfires must
+                    // not swing the turret up by the cannon's lob angle -
+                    // at cannon range that error reads as the lock holding
+                    // way over the target. Non-gun selections aim flat at
+                    // the target's current position.
+                    let gun_selected = profile
+                        .weapons
+                        .iter()
+                        .any(|entry| entry.slot == self.selected_weapon && gun_discharge(entry));
+                    // Enhanced-cannon target lead, mirroring the helicopter
+                    // fire-control solution: cannon rounds inherit the
+                    // launcher velocity at construction (half for the
+                    // GUN1 tracer family, the full lane for GUN2 heavy
+                    // shells), so the intercept correction uses target
+                    // velocity relative to that inherited term. The first
+                    // stock-range time estimate produces a lead point, then
+                    // two deterministic refinements re-estimate range and
+                    // time to the lead point.
+                    if self.enhanced_cannon && gun_selected {
+                        let cannon_shift = profile
+                            .weapons
+                            .iter()
+                            .find(|entry| entry.slot == WeaponSlot::Cannon)
+                            .map(|entry| match entry.discharge {
+                                crate::vehicle::GroundDischargeKind::Gun2 => 0,
+                                _ => 1,
+                            })
+                            .unwrap_or(1);
+                        let relative_vx = target_object.vx - (object.vx >> cannon_shift);
+                        let relative_vz = target_object.vz - (object.vz >> cannon_shift);
+                        let relative_vy = target_object.vy - (object.vy >> cannon_shift);
+                        delta_x += relative_vx * flight_ticks;
+                        delta_z += relative_vz * flight_ticks;
+                        horizontal_distance = octagonal_hdist(delta_x, delta_z);
+                        flight_ticks = horizontal_distance / solution_velocity;
+                        delta_x = base_dx + relative_vx * flight_ticks;
+                        delta_z = base_dz + relative_vz * flight_ticks;
+                        horizontal_distance = octagonal_hdist(delta_x, delta_z);
+                        flight_ticks = horizontal_distance / solution_velocity;
+                        vertical_lead = relative_vy * flight_ticks;
+                    }
+                    let ballistic = if gun_selected {
+                        ((flight_ticks * flight_ticks + flight_ticks) * ORACLE_GRAVITY * -3) >> 4
+                    } else {
+                        0
+                    };
+                    let delta_y = i64::from(position_delta32(
+                        target_object.alt + target_centre,
+                        muzzle.2,
+                    )) + ballistic + vertical_lead;
+                    // Hull-frame aim solution. The oracle's Euler
+                    // subtraction (world bearing minus hull yaw, world
+                    // elevation minus hull pitch) is correct only for a
+                    // level hull: rolled or pitched on a slope the turret
+                    // angles that put the barrel on the target are NOT the
+                    // world angles minus the hull angles, because the
+                    // turret rotates about the hull's deck normal rather
+                    // than the world up axis. The correct solution rotates
+                    // the world-space target direction into the hull frame
+                    // through the transpose of the hull attitude and reads
+                    // the bearing/elevation there - dead-level identical to
+                    // the old math, correct on any attitude. The vector is
+                    // pre-scaled into i32 rotation range; only its
+                    // direction matters, so the uniform shift loses nothing.
+                    let magnitude = delta_x
+                        .abs()
+                        .max(delta_z.abs())
+                        .max(delta_y.abs())
+                        .max(1);
+                    let shift = (64 - magnitude.leading_zeros() as i64 - 25).max(0);
+                    let scaled = [
+                        (delta_x >> shift) as i32,
+                        (delta_z >> shift) as i32,
+                        (delta_y >> shift) as i32,
+                    ];
+                    let hull_frame = cg_mission::inverse_rotate_vector(
+                        scaled,
+                        cg_mission::RotationTrig::for_entry(cg_mission::TransformEntry {
+                            pitch: object.pitch,
+                            roll: object.roll,
+                            yaw: object.yaw,
+                        }),
+                    );
+                    let hull_bearing = bearing32(i64::from(hull_frame[0]), i64::from(hull_frame[1]));
+                    let hull_horiz = octagonal_hdist(i64::from(hull_frame[0]), i64::from(hull_frame[1]));
+                    let (hull_elevation, _) = elevation32(i64::from(hull_frame[2]), hull_horiz);
+                    let baseline_yaw = hull_bearing as i32;
+                    // The solution is the physical barrel direction the
+                    // bolts must take; the joint lane sits the mesh rest
+                    // elevation below it, so the barrels visually track the
+                    // same solution the rounds fly.
+                    let baseline_pitch = hull_elevation
+                        .wrapping_sub(turret.gun_rest_elevation);
+                    let mut commanded_yaw = baseline_yaw.wrapping_add(player_ground.trim_yaw);
+                    if let (Some(min), Some(max)) = (turret.yaw_min, turret.yaw_max) {
+                        commanded_yaw = commanded_yaw.clamp(min, max);
+                    }
+                    ai_state.desired_turret_yaw = commanded_yaw as u32;
+                    ai_state.desired_turret_pitch = baseline_pitch
+                        .wrapping_add(player_ground.trim_pitch)
+                        .clamp(turret.joint_pitch_min(commanded_yaw), turret.joint_pitch_max());
+                }
+            } else {
+                // No lock: the desired lanes ARE the manual command. Input
+                // slews them absolutely; recenter walks the yaw command
+                // back to the hull centerline at the profile center rate.
+                ai_state.desired_turret_yaw = ai_state
+                    .desired_turret_yaw
+                    .wrapping_add(yaw_delta as u32 as i32 as u32);
+                if let (Some(min), Some(max)) = (turret.yaw_min, turret.yaw_max) {
+                    ai_state.desired_turret_yaw = (ai_state.desired_turret_yaw as i32).clamp(min, max) as u32;
+                }
+                ai_state.desired_turret_pitch = ai_state
+                    .desired_turret_pitch
+                    .wrapping_add(pitch_delta as i32)
+                    .clamp(
+                        turret.joint_pitch_min(ai_state.desired_turret_yaw as i32),
+                        turret.joint_pitch_max(),
+                    );
+                if input.recenter_turret {
+                    ai_state.desired_turret_yaw =
+                        chase_gun_servo(ai_state.desired_turret_yaw as i32, 0, 0, turret.center_rate) as u32;
+                    ai_state.desired_turret_pitch =
+                        chase_gun_servo(ai_state.desired_turret_pitch, 0, 0, turret.center_rate);
+                }
+            }
+            // The servo chase is shared with the NPC path: the actual
+            // turret always tracks the commanded angles at the vehicle's
+            // traverse rate - no instant aiming (spec §2.2).
+            ai_state.actual_turret_yaw = chase_gun_servo(
+                ai_state.actual_turret_yaw as i32,
+                ai_state.desired_turret_yaw as i32,
+                TURRET_SERVO_DEADBAND,
+                turret.lock_on_rate,
+            ) as u32;
+            ai_state.actual_turret_pitch = chase_gun_servo(
+                ai_state.actual_turret_pitch,
+                ai_state.desired_turret_pitch,
+                TURRET_SERVO_DEADBAND,
+                turret.lock_on_rate,
+            );
+        }
+
+        // ---- Manual drive lanes. Throttle is signed: positive forward,
+        // negative reverse - true reverse comes free with signedness.
+        let drive = profile.drive;
+        let speed_cap = if input.throttle >= 0 {
+            drive.max_forward_speed
+        } else {
+            drive.max_reverse_speed
+        };
+        let mut target_speed = i64::from(input.throttle) * speed_cap / 1020;
+        if input.brake {
+            target_speed = 0;
+        }
+        let opposing = target_speed != 0
+            && ai_state.actual_speed != 0
+            && (target_speed < 0) != (ai_state.actual_speed < 0);
+        let rate = if input.brake || opposing {
+            drive.brake_deceleration
+        } else if target_speed.abs() > ai_state.actual_speed.abs() {
+            drive.acceleration
+        } else {
+            drive.coast_deceleration
+        };
+        let speed_error = target_speed - ai_state.actual_speed;
+        ai_state.actual_speed += speed_error.clamp(-rate.max(1), rate.max(1));
+        ai_state.desired_speed = target_speed;
+        match profile.chassis {
+            crate::vehicle::GroundChassisKind::Wheeled => {
+                // Steering-angle demand with a servo: the lane integrates
+                // toward the commanded angle at the profile steering rate.
+                ai_state.desired_turn =
+                    (i64::from(input.steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
+                let turn_error = ai_state.desired_turn.wrapping_sub(ai_state.actual_turn);
+                ai_state.actual_turn = ai_state.actual_turn.wrapping_add(
+                    turn_error.clamp(-drive.steering_rate, drive.steering_rate),
+                );
+            }
+            crate::vehicle::GroundChassisKind::Tracked => {
+                // Direct yaw-rate demand, like the stock TRAC control rail.
+                // Reversing inverts the sign so the controls keep their
+                // car-like backing-up meaning - the same inversion the
+                // wheeled arc produces geometrically through its signed
+                // speed products. The inversion runs through a speed
+                // hysteresis rather than the raw sign of the speed: keying
+                // on any negative speed at all meant a stationary pivot
+                // with the stick a hair off center crept the hull backward
+                // a few inches and flipped the pivot direction mid-turn.
+                // The inversion engages once the vehicle is genuinely
+                // backing (2.5 mph) and releases on the crawl back toward
+                // a stop (1 mph), so low-speed pivot control always keeps
+                // the forward meaning.
+                if drive.invert_reverse_steering {
+                    let engage = -crate::vehicle::ground_speed_mph(5) / 2;
+                    let release = -crate::vehicle::ground_speed_mph(1);
+                    if ai_state.actual_speed < engage {
+                        player_ground.reverse_inverted = true;
+                    } else if ai_state.actual_speed > release {
+                        player_ground.reverse_inverted = false;
+                    }
+                } else {
+                    player_ground.reverse_inverted = false;
+                }
+                let steering = if player_ground.reverse_inverted {
+                    input.steering.wrapping_neg()
+                } else {
+                    input.steering
+                };
+                let yaw_rate =
+                    (i64::from(steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
+                ai_state.desired_turn = yaw_rate;
+                ai_state.actual_turn = yaw_rate;
+            }
+        }
+
+        // ---- Weapon discharge. Fire quanta accumulate modulo 16 exactly
+        // like the helicopter path; acceptance is cadence-gated per the
+        // vehicle weapon table and consumes one quantum per shot. The
+        // trigger-held term substitutes for quanta WITHOUT banking one -
+        // decrementing an empty lane would wrap the nibble to 15 and
+        // keep firing long after release. The discharge constructors read
+        // the AI lane's target link, so the lane mirrors the player target
+        // lock here. The selected roster entry owns the constructor family
+        // through its discharge kind - one move verb can carry a composite
+        // multi-system loadout.
+        ai_state.target = self.current_target;
+        // Selection snap: a vehicle whose table lacks the inherited default
+        // (missile-only carriers start life with Cannon selected, which no
+        // entry claims) falls through to its first real system instead of
+        // a dead trigger.
+        if !profile.weapons.is_empty()
+            && !profile.weapons.iter().any(|entry| entry.slot == self.selected_weapon)
+        {
+            self.selected_weapon = profile.weapons[0].slot;
+        }
+        if let Some(entry) = profile
+            .weapons
+            .iter()
+            .find(|entry| entry.slot == self.selected_weapon)
+        {
+            // Cadence is a spacing measure from the slot's last accepted
+            // discharge, not an absolute phase window: absolute phase
+            // makes a slow-cadence weapon (the ATGM at 48 ticks) wait up
+            // to a full cadence after the trigger press for its first
+            // round, which reads as input lag. First use fires
+            // immediately; held fire re-opens after the roster spacing.
+            let cadence = i64::from(entry.cadence_ticks.max(1));
+            let cadence_open = match player_ground.last_fire_ticks[entry.slot.index()] {
+                None => true,
+                Some(last) => self.tick.saturating_sub(last) >= cadence,
+            };
+            // Quanta banking only exists while the weapon is ready.
+            // Presses during the reload are dropped outright - banking
+            // them into the nibble would queue a shot the driver never
+            // asked for, fired silently the moment the cadence opens
+            // (the slow-gun double-shot). Held-trigger continuous fire is
+            // unaffected: it reads the held lane, not the bank.
+            if cadence_open {
+                self.fire_quanta = (self.fire_quanta + trigger_events) & 15;
+            } else {
+                self.fire_quanta = 0;
+            }
+            if cadence_open
+                && (self.fire_quanta != 0 || trigger_held)
+                && self.weapons.ammunition(entry.slot) > 0
+            {
+                player_ground.last_fire_ticks[entry.slot.index()] = Some(self.tick);
+                // Every accepted shot clears ALL banked quanta. Keyboard
+                // auto-repeat banks press events into the nibble faster
+                // than any cadence can drain them, and the held-trigger
+                // term already covers continuous fire - so a banked
+                // remainder is pure phantom fire after release (the
+                // 17-round cannon burst, and the same failure for slow
+                // ordnance would dribble missiles for minutes).
+                self.fire_quanta = 0;
+                if !self.infinite_ammo() {
+                    self.weapons.consume(entry.slot, 1);
+                }
+                if let Some((projectile, missile_guidance)) =
+                    self.ground_weapon_spawn(
+                        index,
+                        &object,
+                        &ai_state,
+                        collision_snapshot,
+                        Some(entry.discharge),
+                        Some(entry.muzzle_velocity),
+                    )
+                {
+                    ai_state.barrel_parity = !ai_state.barrel_parity;
+                    // Multi-barrel mounts walk one mount per accepted shot;
+                    // the modulo against the roster table length happens at
+                    // the muzzle evaluation, so the lane is a plain
+                    // wrapping cursor here.
+                    ai_state.mount_cursor = ai_state.mount_cursor.wrapping_add(1);
+                    if ai_state.barrel_parity {
+                        ai_state.recoil_primary = 4;
+                    } else {
+                        ai_state.recoil_secondary = 4;
+                    }
+                    let (discharge_weapon, _) = Self::discharge_resolution(&ai_state, Some(entry.discharge));
+                    if let Some(spec) = ground_direct_fire_sound(discharge_weapon) {
+                        self.positional_sound_events.push(PositionalSoundEvent {
+                            spec,
+                            x: projectile.x,
+                            z: projectile.z,
+                            alt: projectile.alt,
+                        });
+                    }
+                    let constructor_behavior = projectile.behavior;
+                    if let Some(projectile_id) = self.objects.try_spawn(projectile) {
+                        if matches!(
+                            constructor_behavior,
+                            crate::object::Behavior::Projectile
+                                | crate::object::Behavior::Hellfire
+                                | crate::object::Behavior::Stinger
+                        ) {
+                            self.object_sound_loops.insert(
+                                object_key(projectile_id.index, projectile_id.generation),
+                                MISSILE_OBJECT_SOUND_LOOP,
+                            );
+                        }
+                        self.ordnance_owners.insert(
+                            object_key(projectile_id.index, projectile_id.generation),
+                            index,
+                        );
+                        // Enhanced rockets capture the firing lane's live
+                        // lock exactly like the helicopter acceptance path:
+                        // the in-flight tracker in the projectile tick is
+                        // shooter-agnostic, so registration is the whole
+                        // feature. Unguided rockets only - guided missiles
+                        // carry their own missile-state laws.
+                        if self.enhanced_rockets
+                            && constructor_behavior == crate::object::Behavior::Projectile
+                        {
+                            if let Some(target) = self.current_target {
+                                self.rocket_guidance.insert(
+                                    object_key(projectile_id.index, projectile_id.generation),
+                                    target,
+                                );
+                            }
+                        }
+                        if let Some(guidance) = missile_guidance {
+                            self.missile_states.insert(projectile_id.index, guidance);
+                            self.effect_frame_lane.insert(projectile_id.index, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Chassis integration. Terrain contact/alignment runs every
+        // tick for the manually driven vehicle (the NPC 16-tick cadence is
+        // a route-controller artifact the player path does not share);
+        // route control and obstacle avoidance are skipped entirely.
+        self.integrate_player_ground_chassis(index, &mut object, &mut ai_state, &profile);
+
+        // ---- Object collision response (spec §2.4). Positional
+        // separation plus speed loss: the chassis rewrites vx/vz every
+        // tick, so the helicopter momentum impulse cannot persist here.
+        if self.collisions_enabled {
+            self.resolve_player_ground_collision(index, &mut object, &mut ai_state, &profile);
+        }
+
+        if let Some(object_slot) = self.objects.get_mut_index(index) {
+            *object_slot = object;
+        }
+        self.ground_ai.insert(record_key, ai_state);
+        self.player_ground.insert(record_key, player_ground);
+    }
+
+    /// Player arcade chassis integration (spec §4.3): the stock circular-
+    /// arc/tracked math reused with a signed speed lane. Signedness gives
+    /// true reverse - reverse arcs mirror naturally through the linear
+    /// speed products, which is also the locked reverse-steering-inversion
+    /// behavior for the wheeled chassis. Terrain alignment uses the same
+    /// bilinear probe as the NPC path.
+    fn integrate_player_ground_chassis(
+        &mut self,
+        index: u32,
+        object: &mut crate::object::Object,
+        ai_state: &mut GroundAiState,
+        profile: &crate::vehicle::GroundVehicleProfile,
+    ) {
+        if let Some(services) = self.flight.as_ref() {
+            let contact_probe = self
+                .ground_contact_height
+                .as_deref()
+                .unwrap_or(&*services.terrain_height);
+            crate::flight::ground_contact_align(object, |sample_x, sample_z| {
+                contact_probe(sample_x, sample_z)
+            });
+        }
+        object.vy = 0;
+        ai_state.velocity_accum = ai_state
+            .velocity_accum
+            .wrapping_add(object.vx)
+            .wrapping_add(object.vz);
+        let speed = ai_state.actual_speed;
+        let speed32 = speed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        if speed == 0 && !profile.drive.pivot_steering {
+            object.vx = 0;
+            object.vz = 0;
+            return;
+        }
+        match profile.chassis {
+            crate::vehicle::GroundChassisKind::Tracked => {
+                // TRAC-reference direct drive: yaw control is subtracted;
+                // pivot steering applies the yaw rate even at zero speed.
+                if speed != 0 || profile.drive.pivot_steering {
+                    object.yaw = object.yaw.wrapping_sub(ai_state.actual_turn as u32);
+                }
+                // Signed speed along the heading: a negative speed lane
+                // reverses the velocity vector, giving true reverse.
+                let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
+                let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
+                let velocity_x = i64::from(scaled_sin.wrapping_neg());
+                let velocity_z = i64::from(scaled_cos.wrapping_neg());
+                object.vx = velocity_x;
+                object.vz = velocity_z;
+                object.x = wrapped_position_add(object.x, velocity_x);
+                object.z = wrapped_position_add(object.z, velocity_z);
+            }
+            crate::vehicle::GroundChassisKind::Wheeled => {
+                if speed == 0 {
+                    object.vx = 0;
+                    object.vz = 0;
+                    return;
+                }
+                if ai_state.actual_turn == 0 {
+                    // Straight motion, forward or reverse by speed sign.
+                    let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
+                    let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
+                    let velocity_x = i64::from(scaled_sin.wrapping_neg());
+                    let velocity_z = i64::from(scaled_cos.wrapping_neg());
+                    object.vx = velocity_x;
+                    object.vz = velocity_z;
+                    object.x = wrapped_position_add(object.x, velocity_x);
+                    object.z = wrapped_position_add(object.z, velocity_z);
+                    return;
+                }
+                // Stock circular-arc motion with a signed speed lane. The
+                // arc construction is linear in speed, so a negative lane
+                // mirrors the arc: reverse steering inversion is the
+                // natural geometric outcome.
+                let horizontal_radius =
+                    self.collision_profile_at(index, object).horizontal_radius as u32;
+                let arc_radius = horizontal_radius.wrapping_sub(horizontal_radius >> 3) as i32;
+                let start_x = object.x as i32;
+                let start_z = object.z as i32;
+                let mut arc_x = start_x.wrapping_add(crate::flight::fmul31(
+                    arc_radius,
+                    crate::flight::oracle_sin(object.yaw),
+                ));
+                let mut arc_z = start_z.wrapping_add(crate::flight::fmul31(
+                    arc_radius,
+                    crate::flight::oracle_cos(object.yaw),
+                ));
+
+                let turn_table_index = (ai_state.actual_turn as u32 ^ (1 << 31)) >> 23;
+                let turn_table_angle = turn_table_index << 23;
+                let cos_speed = crate::flight::fmul31(speed32, crate::flight::oracle_cos(turn_table_angle));
+                let sin_speed = crate::flight::fmul31(speed32, crate::flight::oracle_sin(turn_table_angle));
+
+                let numerator = i64::from(sin_speed) * (1i64 << 29);
+                let denominator = i64::from(arc_radius) * 2;
+                let delta_yaw = if denominator == 0 {
+                    0
+                } else {
+                    (numerator / denominator) as i32
+                };
+                object.yaw = object.yaw.wrapping_add(delta_yaw as u32);
+                ai_state.last_arc_delta_yaw = delta_yaw;
+
+                arc_x = arc_x.wrapping_add(crate::flight::fmul31(
+                    cos_speed,
+                    crate::flight::oracle_sin(object.yaw),
+                ));
+                arc_z = arc_z.wrapping_add(crate::flight::fmul31(
+                    cos_speed,
+                    crate::flight::oracle_cos(object.yaw),
+                ));
+                arc_x = arc_x.wrapping_sub(crate::flight::fmul31(
+                    arc_radius,
+                    crate::flight::oracle_sin(object.yaw),
+                ));
+                arc_z = arc_z.wrapping_sub(crate::flight::fmul31(
+                    arc_radius,
+                    crate::flight::oracle_cos(object.yaw),
+                ));
+
+                object.vx = i64::from(arc_x.wrapping_sub(start_x));
+                object.vz = i64::from(arc_z.wrapping_sub(start_z));
+                object.x = i64::from(arc_x);
+                object.z = i64::from(arc_z);
+            }
+        }
+    }
+
+    /// Player ground vehicle object collision response (spec §2.4). The
+    /// narrow phase is the shared type-record cylinder test exactly as the
+    /// helicopter scan runs it; the response cannot be a velocity impulse
+    /// because the arcade chassis rewrites `vx/vz` from the speed lane
+    /// every tick. Instead the vehicle is positionally separated along the
+    /// collision bearing by the penetration depth - circular cylinders make
+    /// continued contact slide around the victim naturally - the speed lane
+    /// decays sharply while contact persists, and deep overlap applies the
+    /// oracle's fixed cadenced damage pulses scaled by the roster's
+    /// per-vehicle multiplier. First hit in scan order wins, no
+    /// nearest-victim search, matching the oracle scan.
+    fn resolve_player_ground_collision(
+        &mut self,
+        index: u32,
+        object: &mut crate::object::Object,
+        ai_state: &mut GroundAiState,
+        profile: &crate::vehicle::GroundVehicleProfile,
+    ) {
+        let subject_profile = self.collision_profile_at(index, object);
+        let mut hit: Option<(u32, i64, bool, i64, u32)> = None;
+        for (victim_index, candidate) in self.objects.iter_indexed() {
+            if victim_index == index || !candidate.alive || !candidate.is_collidable() {
+                continue;
+            }
+            if !matches!(
+                candidate.behavior,
+                crate::object::Behavior::Structure
+                    | crate::object::Behavior::Vehicle
+                    | crate::object::Behavior::Helicopter
+                    | crate::object::Behavior::FixedWing
+            ) {
+                continue;
+            }
+            let victim_profile = self.collision_profile_at(victim_index, candidate);
+            let delta_x = i64::from(position_delta32(object.x, candidate.x));
+            let delta_z = i64::from(position_delta32(object.z, candidate.z));
+            let delta_y = i64::from(position_delta32(object.alt, candidate.alt));
+            if collision_cylinder_hit(delta_x, delta_z, delta_y, subject_profile, victim_profile, false)
+                .is_none()
+            {
+                continue;
+            }
+            // Refined oriented-rectangle test. The oracle cylinder inflates
+            // every hull to a circle of its longest half-extent, so driving
+            // alongside a tank reads as contact a full half-length clear of
+            // its flank - the "stuck against a husk I am nowhere near"
+            // defect. The victim's box is evaluated in its own yaw frame
+            // with the subject approximated by its narrow half-extent; the
+            // separation axis is the shallower of the two overlaps, which
+            // is also what keeps glancing contact sliding instead of
+            // bouncing.
+            //
+            // Both boxes are biased inward of the raw model bounds: the
+            // 3DO bounding volume reaches the most extreme vertex of every
+            // antenna, barrel tip, and fender corner, so collision at the
+            // raw bounds reads as contact visibly clear of the hull. The
+            // proportional inset keeps the box snug inside the visual
+            // object at every scale - the feel bias is deliberate, and the
+            // player can always grind a hull, just not thin air near it.
+            let victim_yaw = candidate.yaw;
+            let sin_yaw = crate::flight::oracle_sin(victim_yaw);
+            let cos_yaw = crate::flight::oracle_cos(victim_yaw);
+            let dx32 = delta_x as i32;
+            let dz32 = delta_z as i32;
+            // Victim frame: forward F = (-sin, -cos), right R = (-cos, sin)
+            // in world (x, z) — the same unit-vector convention the chassis
+            // integration uses.
+            let local_forward = -(i64::from(crate::flight::fmul31(dx32, sin_yaw))
+                + i64::from(crate::flight::fmul31(dz32, cos_yaw)));
+            let local_side = -i64::from(crate::flight::fmul31(dx32, cos_yaw))
+                + i64::from(crate::flight::fmul31(dz32, sin_yaw));
+            let subject_radius = (subject_profile.half_width.max(1)
+                * i64::from(COLLISION_BOX_INWARD_NUMERATOR))
+                >> COLLISION_BOX_INWARD_SHIFT;
+            let victim_half_width_inset = (victim_profile.half_width
+                * i64::from(COLLISION_BOX_INWARD_NUMERATOR))
+                >> COLLISION_BOX_INWARD_SHIFT;
+            let victim_half_length_inset = (victim_profile.half_length
+                * i64::from(COLLISION_BOX_INWARD_NUMERATOR))
+                >> COLLISION_BOX_INWARD_SHIFT;
+            let inflated_half_width = victim_half_width_inset + subject_radius;
+            let inflated_half_length = victim_half_length_inset + subject_radius;
+            let overlap_side = inflated_half_width - local_side.abs();
+            let overlap_forward = inflated_half_length - local_forward.abs();
+            if overlap_side <= 0 || overlap_forward <= 0 {
+                continue;
+            }
+            // Separate along the shallower axis: pushing out the long way
+            // is what teleports the vehicle across the hull.
+            let (penetration, along_side, sign) = if overlap_side < overlap_forward {
+                (overlap_side, true, if local_side >= 0 { 1i64 } else { -1i64 })
+            } else {
+                (overlap_forward, false, if local_forward >= 0 { 1i64 } else { -1i64 })
+            };
+            hit = Some((victim_index, penetration, along_side, sign, victim_yaw));
+            break;
+        }
+        let Some((victim_index, penetration, along_side, sign, victim_yaw)) = hit else {
+            return;
+        };
+        // Positional separation: the overlap depth along the chosen victim
+        // axis, rotated back to world through the same fixed-point
+        // unit-vector products the chassis integration uses.
+        let directed = penetration * sign;
+        let directed32 = directed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let sin_yaw = crate::flight::oracle_sin(victim_yaw);
+        let cos_yaw = crate::flight::oracle_cos(victim_yaw);
+        let (push_x, push_z) = if along_side {
+            // Right axis R = (-cos, sin).
+            (
+                -i64::from(crate::flight::fmul31(directed32, cos_yaw)),
+                i64::from(crate::flight::fmul31(directed32, sin_yaw)),
+            )
+        } else {
+            // Forward axis F = (-sin, -cos).
+            (
+                -i64::from(crate::flight::fmul31(directed32, sin_yaw)),
+                -i64::from(crate::flight::fmul31(directed32, cos_yaw)),
+            )
+        };
+        object.x = wrapped_position_add(object.x, push_x);
+        object.z = wrapped_position_add(object.z, push_z);
+        // Speed loss is a hard stop: the lane is the chassis' commanded
+        // velocity rather than a measured one, so zeroing it on contact
+        // keeps the speedometer honest against a blocked vehicle and the
+        // acceleration servo re-spools cleanly once the driver steers
+        // clear.
+        // Capture the impact speed before the stop: ramming damage scales
+        // with how hard the vehicle was going, not how deep the shallow
+        // axis reads (the oriented resolution keeps that depth small by
+        // construction even in a genuine high-speed impact).
+        let impact_speed = ai_state.actual_speed.abs();
+        ai_state.actual_speed = 0;
+        // Damage pulses on the oracle cadence: deep overlap (spawn/debris
+        // intersection) or a fast impact, every fourth master tick. The
+        // subject pulse scales by the roster multiplier in 16.16 fixed
+        // point; the victim keeps the fixed oracle pulse.
+        let victim_half_width = self
+            .objects
+            .get_index(victim_index)
+            .map(|victim| {
+                (self.collision_profile_at(victim_index, victim).half_width
+                    * i64::from(COLLISION_BOX_INWARD_NUMERATOR))
+                    >> COLLISION_BOX_INWARD_SHIFT
+            })
+            .unwrap_or(0);
+        let deep_overlap = penetration >= victim_half_width / 2;
+        let hard_impact = impact_speed >= profile.drive.max_forward_speed / 4;
+        let damaging = (deep_overlap || hard_impact) && (self.tick + 1) & 3 == 0;
+        if damaging {
+            let subject_pulse =
+                self.modified_hull_damage(index, 2) * i64::from(profile.collision_damage_scale) / 65536;
+            object.hull -= subject_pulse;
+            object.damage += subject_pulse;
+            if let Some(unit) = object.unit {
+                if unit.0 < 64 {
+                    self.unit_attacked[unit.0 as usize] = 1;
+                }
+            }
+            let victim_pulse = self.modified_hull_damage(victim_index, 2);
+            if let Some(victim) = self.objects.get_mut_index(victim_index) {
+                victim.hull -= victim_pulse;
+                victim.damage += victim_pulse;
+                if let Some(unit) = victim.unit {
+                    if unit.0 < 64 {
+                        self.unit_attacked[unit.0 as usize] = 1;
+                    }
+                }
+            }
+            self.force_damage_countdown(index);
+            self.force_damage_countdown(victim_index);
         }
     }
 }

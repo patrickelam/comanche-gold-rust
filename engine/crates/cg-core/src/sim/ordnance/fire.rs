@@ -858,6 +858,27 @@ impl Sim {
             // target-neutral except for the adaptive-music alert timer.
             self.player_periodic_music_alert_scan(player_id);
         }
+        // Platform branch (player-ground-vehicles spec §4.1): a player-bound
+        // ground vehicle runs its own manual-drive scan turn at the same
+        // scan position - weapon dispatch, turret servo, and chassis
+        // integration replacing the caseD sequence. The branch keys off the
+        // object's behavior AND the lane platform so a mixed multiplayer
+        // session interprets each slot by its own platform.
+        if self.player_platform.is_ground()
+            && pre_integration_player.as_ref().is_some_and(|object| {
+                object.behavior == crate::object::Behavior::Vehicle
+            })
+        {
+            self.run_player_ground_scan_turn(
+                player_id,
+                inputs,
+                oracle_input,
+                trigger_events,
+                trigger_held,
+                collision_snapshot,
+            );
+            return;
+        }
         let player_projectile_spawn = if player_dead {
             None
         } else {

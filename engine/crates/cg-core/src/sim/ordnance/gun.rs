@@ -960,6 +960,15 @@ impl Sim {
         if !self.enhanced_rockets || self.selected_weapon != WeaponSlot::Rockets {
             return None;
         }
+        // The solution point follows the helicopter launch-servo lanes
+        // (rocket pitch/yaw offsets driven by the aircraft fire-control
+        // machinery). Ground platforms never drive those servos - their
+        // rockets track purely in flight - so the point would project
+        // stale helicopter math wildly off the barrel aim. The ground
+        // I-beam stays on the hull-stacked turret projection instead.
+        if self.player_platform.is_ground() {
+            return None;
+        }
         let player = self.objects.get(self.player?)?;
         let target_id = self.current_target?;
         let target = self.objects.get(target_id)?;

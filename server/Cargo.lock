@@ -214,6 +214,7 @@ dependencies = [
  "cg-mission-edit",
  "cg-netproto",
  "cg-render",
+ "cg-vehicles",
  "futures-util",
  "rand",
  "serde",
@@ -224,6 +225,14 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cg-vehicles"
+version = "0.1.0"
+dependencies = [
+ "cg-core",
+ "cg-mission",
 ]
 
 [[package]]

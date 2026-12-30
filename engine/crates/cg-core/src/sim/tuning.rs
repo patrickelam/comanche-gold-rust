@@ -116,7 +116,9 @@ pub mod weapon_toggle {
     }
 
     /// Toggle bit governing a player weapon slot. `Wingman` is a command
-    /// channel, not a weapon - it returns `None` and is never muted.
+    /// channel, not a weapon - it returns `None` and is never muted. The
+    /// clean-room `Coax` class has no oracle toggle bit either; as a
+    /// secondary gun it stays always-available like the wingman channel.
     pub fn for_weapon_slot(weapon_slot: crate::weapons::WeaponSlot) -> Option<u8> {
         use crate::weapons::WeaponSlot::*;
         Some(match weapon_slot {
@@ -126,7 +128,7 @@ pub mod weapon_toggle {
             Hellfires => HELLFIRES,
             Sidewinders => SIDEWINDERS,
             Artillery => ARTILLERY,
-            Wingman => return None,
+            Wingman | Coax => return None,
         })
     }
 }

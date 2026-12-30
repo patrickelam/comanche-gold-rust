@@ -1176,6 +1176,38 @@ pub(crate) fn build_mission_session_sized_with_loadout(
         None,
         vehicle,
         Vec::new(),
+        cg_core::PlayerPlatform::COMANCHE,
+        Vec::new(),
+    )
+}
+
+/// Interactive single-player launch with the full platform selection -
+/// the preflight aircraft page's ground rows resolve through this entry
+/// point so a BRDM/BMP-2 selection constructs the ground platform instead
+/// of falling back to an airframe.
+pub(crate) fn build_mission_session_with_platform(
+    assets: &mut dyn AssetSource,
+    stem: &str,
+    width: usize,
+    height: usize,
+    preflight_stores: Option<cg_mission::LoadoutStores>,
+    platform: cg_core::PlayerPlatform,
+) -> (MissionSession, Box<[[u8; 3]; 256]>) {
+    build_mission_session_inner(
+        assets,
+        stem,
+        width,
+        height,
+        preflight_stores,
+        1,
+        0,
+        None,
+        None,
+        None,
+        platform.aircraft_or_comanche(),
+        Vec::new(),
+        platform,
+        Vec::new(),
     )
 }
 
@@ -1208,6 +1240,8 @@ pub(crate) fn build_mission_session_with_tuning(
         // Replay/harness construction always flies the oracle airframe;
         // aircraft selection is an interactive single-player input only.
         cg_core::VehicleProfile::COMANCHE,
+        Vec::new(),
+        cg_core::PlayerPlatform::COMANCHE,
         Vec::new(),
     )
 }
@@ -1263,22 +1297,39 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
     lane_aircraft: &[Option<String>],
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     let lanes = player_count.clamp(1, 10) as usize;
-    let slot_vehicles: Vec<cg_core::VehicleProfile> = (0..lanes)
+    // Per-lane platform resolution: the START-locked ids are aircraft-roster
+    // or ground-roster keys in one shared namespace. Aircraft ids resolve
+    // first so a future overlapping key keeps the legacy interpretation;
+    // unresolved ids fall back to the oracle Comanche exactly like before.
+    let slot_platforms: Vec<cg_core::PlayerPlatform> = (0..lanes)
         .map(|lane| {
             lane_aircraft
                 .get(lane)
                 .and_then(|id| id.as_deref())
-                .and_then(cg_aircraft::resolve_profile)
-                .unwrap_or(cg_core::VehicleProfile::COMANCHE)
+                .map(|id| {
+                    if let Some(aircraft) = cg_aircraft::resolve_profile(id) {
+                        cg_core::PlayerPlatform::Aircraft(aircraft)
+                    } else if let Some(ground) = cg_vehicles::resolve_profile(id) {
+                        cg_core::PlayerPlatform::Ground(ground)
+                    } else {
+                        cg_core::PlayerPlatform::COMANCHE
+                    }
+                })
+                .unwrap_or(cg_core::PlayerPlatform::COMANCHE)
         })
         .collect();
-    // The local lane's airframe drives ownship presentation: model asset,
+    let slot_vehicles: Vec<cg_core::VehicleProfile> = slot_platforms
+        .iter()
+        .map(|platform| platform.aircraft_or_comanche())
+        .collect();
+    // The local lane's platform drives ownship presentation: model asset,
     // cockpit composition, prediction profile, and HUD geometry all key
-    // off the session-level vehicle.
-    let local_vehicle = slot_vehicles
+    // off the session-level selection.
+    let local_platform = slot_platforms
         .get(local_slot)
         .copied()
-        .unwrap_or(cg_core::VehicleProfile::COMANCHE);
+        .unwrap_or(cg_core::PlayerPlatform::COMANCHE);
+    let local_vehicle = local_platform.aircraft_or_comanche();
     let (mut session, palette) = build_mission_session_inner(
         assets,
         stem,
@@ -1292,6 +1343,8 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
         None,
         local_vehicle,
         slot_vehicles,
+        local_platform,
+        slot_platforms,
     );
     if player_count <= 1 {
         // A solo client on a server lobby still steps through
@@ -1305,6 +1358,7 @@ pub(crate) fn build_mission_session_multiplayer_with_aircraft(
     (session, palette)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mission_session_inner(
     assets: &mut dyn AssetSource,
     stem: &str,
@@ -1318,6 +1372,8 @@ fn build_mission_session_inner(
     enhanced_hellfires_override: Option<bool>,
     vehicle: cg_core::VehicleProfile,
     slot_vehicles: Vec<cg_core::VehicleProfile>,
+    platform: cg_core::PlayerPlatform,
+    slot_platforms: Vec<cg_core::PlayerPlatform>,
 ) -> (MissionSession, Box<[[u8; 3]; 256]>) {
     // configuration: tuning and keybinds are data - file first, oracle
     // defaults underneath. Frontend and pause-menu edits write back to the
@@ -1345,6 +1401,14 @@ fn build_mission_session_inner(
         .and_then(|config| config.get("camera", "view_cycle"))
         .map(camera::parse_view_cycle)
         .unwrap_or_else(|| camera::DEFAULT_VIEW_CYCLE.to_vec());
+    // Zoom presets are local presentation data for the same reason as the
+    // view cycle: optical zoom never enters the simulation input stream.
+    let zoom_presets = config
+        .as_ref()
+        .and_then(|config| config.get("zoom", "zoom_presets"))
+        .map(camera::parse_zoom_presets)
+        .filter(|presets| !presets.is_empty())
+        .unwrap_or_else(|| camera::DEFAULT_ZOOM_PRESETS.to_vec());
 
     // Gameplay enhancements install once here, before tick 0. Single-player
     // honors `[enhancements]` in comanche.cfg; multiplayer ignores local
@@ -1431,6 +1495,8 @@ fn build_mission_session_inner(
         // lanes follow each pilot's selection.
         vehicle,
         slot_vehicles,
+        platform,
+        slot_platforms,
     };
     let build = cg_mission_build::build_mission(assets, stem, &options)
         .expect("terrain must load from asset stack");
@@ -1497,7 +1563,15 @@ fn build_mission_session_inner(
     // bindings are the presentation half of that same construction pass.
     let (mut object_models, dead_object_templates) =
         mission_object_render_bindings(assets, mission.as_ref(), &palette, &spawns);
-    let player_model = load_player_model(assets, mission.as_ref(), &palette, vehicle.model_asset);
+    // Ownship presentation facts key off the full platform: a ground
+    // selection renders the vehicle's own .AI assembly (BRDM/BMP-2) and
+    // never the helicopter cockpit artwork, which is airframe-specific
+    // oracle content with no ground analogue.
+    let ground_profile = platform.ground();
+    let presentation_model_asset = ground_profile
+        .map(|ground| ground.model_asset)
+        .unwrap_or(vehicle.model_asset);
+    let player_model = load_player_model(assets, mission.as_ref(), &palette, presentation_model_asset);
     let player_damage_diagram = player_model.as_ref().and_then(|model| {
         match &model.kind {
             crate::mission_objects::PlayerModelKind::Coma(_) => None,
@@ -1698,50 +1772,71 @@ fn build_mission_session_inner(
     let cockpit_adaptation = mission_palette_adaptation(mission.as_ref());
     let cockpit_style = configured_cockpit_style(&vehicle);
     let hud_fonts = hud::HudFonts::load(assets);
-    let cockpit = load_forward_cockpit_panel(
-        assets,
-        &palette,
-        &blend_table,
-        cockpit_adaptation,
-        width,
-        height,
-        cockpit_style,
-        &hud_fonts,
-        vehicle.seat_lateral_offset,
-    );
-    let cockpit_left = load_cockpit_pair_named(
-        assets,
-        &palette,
-        &blend_table,
-        cockpit_adaptation,
-        "CC_LT.PCX",
-        "CC_LTZ.PCX",
-        width,
-        height,
-        false,
-    );
-    let cockpit_right = load_cockpit_pair_named(
-        assets,
-        &palette,
-        &blend_table,
-        cockpit_adaptation,
-        "CC_RT.PCX",
-        "CC_RTZ.PCX",
-        width,
-        height,
-        false,
-    );
-    let cockpit_close = load_cockpit_pair_named(
-        assets,
-        &palette,
-        &blend_table,
-        cockpit_adaptation,
-        "CC_WIN.PCX",
-        "CC_WINZ.PCX",
-        width,
-        height,
-        false,
-    );
+    // Ground platforms have no helicopter cockpit: the oracle panel
+    // artwork is airframe-specific content, so every cockpit surface
+    // stays unloaded and the camera starts on the external chase view
+    // instead of the pilot seat (player-ground-vehicles spec §4.7).
+    let ground_platform = ground_profile.is_some();
+    let cockpit = if ground_platform {
+        None
+    } else {
+        load_forward_cockpit_panel(
+            assets,
+            &palette,
+            &blend_table,
+            cockpit_adaptation,
+            width,
+            height,
+            cockpit_style,
+            &hud_fonts,
+            vehicle.seat_lateral_offset,
+        )
+    };
+    let cockpit_left = if ground_platform {
+        None
+    } else {
+        load_cockpit_pair_named(
+            assets,
+            &palette,
+            &blend_table,
+            cockpit_adaptation,
+            "CC_LT.PCX",
+            "CC_LTZ.PCX",
+            width,
+            height,
+            false,
+        )
+    };
+    let cockpit_right = if ground_platform {
+        None
+    } else {
+        load_cockpit_pair_named(
+            assets,
+            &palette,
+            &blend_table,
+            cockpit_adaptation,
+            "CC_RT.PCX",
+            "CC_RTZ.PCX",
+            width,
+            height,
+            false,
+        )
+    };
+    let cockpit_close = if ground_platform {
+        None
+    } else {
+        load_cockpit_pair_named(
+            assets,
+            &palette,
+            &blend_table,
+            cockpit_adaptation,
+            "CC_WIN.PCX",
+            "CC_WINZ.PCX",
+            width,
+            height,
+            false,
+        )
+    };
     println!(
         "cockpit art: forward={} left={} right={} close={}",
         cockpit.is_some(),
@@ -1944,6 +2039,24 @@ fn build_mission_session_inner(
     let mut camera_system = camera::CameraSystem::new();
     camera_system.see_blades_from_inside = see_blades_from_inside;
     camera_system.set_seat_lateral_offset(vehicle.seat_lateral_offset);
+    if let Some(ground) = ground_profile {
+        // Ground vehicles open on the external chase view: there is no
+        // cockpit to sit in, and the oracle cockpit-seat camera position
+        // has no meaning inside a ground hull. The mode bytes remain
+        // user-selectable afterwards exactly like an airframe. The boom
+        // tuning comes from the roster profile: a shorter pullback and a
+        // height raise that lifts the camera over the hull.
+        camera_system.select_mode(camera::MODE_CHASE);
+        camera_system.set_chase_tuning(ground.chase_distance, ground.camera_height);
+        camera_system.set_ground_attitude_smoothing();
+    }
+    // Gunsight magnification cap is roster data per platform; the camera's
+    // zoom floor is the scalar that cap converts to, so the manual zoom keys
+    // and the preset stepper share the same travel.
+    camera_system.set_zoom_floor(camera::zoom_preset_scalar(
+        100,
+        sim.player_platform.max_zoom_x100(),
+    ));
     let shade_table = clouds
         .as_ref()
         .map(|clouds| std::sync::Arc::new(clouds.shade_table.clone()));
@@ -1967,6 +2080,11 @@ fn build_mission_session_inner(
         menu_pad_nav: input::MenuPadNav::default(),
         camera_system,
         view_cycle,
+        // The camera opens unzoomed - already at the head of the sorted
+        // preset list - so the first step press selects the second entry
+        // rather than re-applying the unzoomed view.
+        zoom_preset_index: usize::from(zoom_presets.len() > 1),
+        zoom_presets,
         // Oracle keyboard throttle centres at 0x200 - the neutral detent
         // the recentering logic writes. Starting at full-down forced the
         // player to hold collective-up continuously.

@@ -347,6 +347,8 @@ fn helo_obstruction_hit_above_hangar_bypasses_terrain_escape() {
             horizontal_radius: radius,
             lower_extent: 0,
             upper_extent: 0,
+            half_length: radius,
+            half_width: radius,
         };
         registration.upper_extent = 0;
         sim.register_object_type(object_id, registration);
@@ -1398,6 +1400,8 @@ fn c2m1_apache_cluster_routed_pair_escapes_cube_vertically() {
             horizontal_radius: APACHE_RADIUS,
             lower_extent: -12 * 87_381,
             upper_extent: 12 * 87_381,
+            half_length: APACHE_RADIUS,
+            half_width: APACHE_RADIUS,
         };
         registration.upper_extent = 12 * 87_381;
         sim.register_object_type(object_id, registration);

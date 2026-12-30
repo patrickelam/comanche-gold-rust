@@ -234,6 +234,10 @@ pub const FREELOOK_YAW_STEP: i32 = degrees(1);
 pub const FREELOOK_PITCH_STEP: i32 = degree_fraction(3, 4);
 pub const FREELOOK_PITCH_CLAMP: i32 = degrees(35);
 pub const FREELOOK_ROLL_CLAMP: i32 = turn_fraction(17, 128) as i32;
+/// Fixed look-down angle of the ground-platform chase boom: enough to
+/// keep the ownship low-center and the driving line in frame without ever
+/// coupling hull pitch into the camera.
+pub const GROUND_CHASE_LOOKDOWN: i32 = degrees(7);
 pub const CHASE_DISTANCE_SEED: i64 = feet(47);
 pub const CHASE_VARIANT_DISTANCE: i64 = feet(52);
 pub const CHASE_TERRAIN_CLEARANCE: i64 = feet(6);
@@ -310,6 +314,44 @@ pub fn parse_view_cycle(text: &str) -> Vec<u8> {
     cycle
 }
 
+/// Default zoom-preset percentages for the non-oracle preset-step input:
+/// the unzoomed view, a halfway gunsight magnification, and the vehicle's
+/// full authored magnification. Users replace the list with
+/// `[zoom] zoom_presets` in comanche.cfg.
+pub const DEFAULT_ZOOM_PRESETS: [u32; 3] = [0, 50, 100];
+
+/// Parse a `[zoom] zoom_presets` list: comma-separated magnification
+/// percentages 0..=100. Entries are clamped into range, duplicates drop out,
+/// and the result is sorted so stepping always walks narrow-to-wide in list
+/// order regardless of how the user wrote it. Empty input yields an empty
+/// list, which disables the preset stepper.
+pub fn parse_zoom_presets(text: &str) -> Vec<u32> {
+    let mut presets = Vec::new();
+    for token in text.split(',') {
+        if let Ok(percent) = token.trim().parse::<u32>() {
+            let percent = percent.min(100);
+            if !presets.contains(&percent) {
+                presets.push(percent);
+            }
+        }
+    }
+    presets.sort_unstable();
+    presets
+}
+
+/// Zoom scalar for one preset percentage given the vehicle's maximum
+/// magnification in hundredths (173 = the oracle floor, 400 = 4x). The
+/// percentage interpolates linearly in magnification space between the
+/// unzoomed 1.0x view and the vehicle cap, then converts through the inverse
+/// oracle trig chain, so a 50% preset is perceptually halfway in rather than
+/// halfway across the angular clamp.
+pub fn zoom_preset_scalar(percent: u32, max_zoom_x100: u32) -> u32 {
+    let max_zoom_x100 = max_zoom_x100.max(100);
+    let magnification_x100 = 100 + (max_zoom_x100 - 100) * percent.min(100) / 100;
+    let target_focal_q16 = (i64::from(magnification_x100) << 16) / 100;
+    cg_render::camera::zoom_scalar_for_focal_q16(target_focal_q16)
+}
+
 /// Step the view cycle from `current`. When the active mode is in the list
 /// the neighbor in the step direction is selected, wrapping at the ends;
 /// otherwise forward steps enter at the head of the list and backward steps
@@ -374,6 +416,61 @@ fn seat_attachment_displacement(object: &ObjectSnapshot, lateral: i32) -> (i64, 
     let (disp_x, disp_z, disp_y) =
         cg_mission::attachment_displacement(attachment, SEAT_ATTACHMENT_SCALE, &entries, 1);
     (disp_x as i64, disp_z as i64, disp_y as i64)
+}
+
+/// Compose a ground vehicle's true world-space barrel direction and extract
+/// the oracle `(yaw, pitch)` Euler pair for it. The oracle's ground fire
+/// direction adds hull and turret angles before rotating, which is only
+/// correct near level ground - with the hull rolled on a slope the aim
+/// slews around the world up axis instead of the hull's deck normal. This
+/// composition rotates through the stacked transforms exactly like the
+/// player ballistic path, then extracts angles from the resulting vector:
+/// with the vector in the oracle `(x, longitudinal-z, vertical-y)` order
+/// and forward being negative-z, the unit direction is
+/// `(-cosP·sinA, -cosP·cosA, sinP)`. Presentation-only host math - the f64
+/// extraction never enters the deterministic sim.
+pub fn composed_turret_euler(
+    hull_pitch: u32,
+    hull_roll: u32,
+    hull_yaw: u32,
+    turret_yaw: u32,
+    gun_pitch: u32,
+) -> (u32, u32) {
+    // Large probe vector: rotation-product truncation is constant per op,
+    // so scaling the probe up shrinks the angular error of the extraction
+    // proportionally. 2^29 keeps the intermediate products inside i64.
+    let (x, z, y) = cg_mission::rotate_transform_stack(
+        0,
+        -0x2000_0000,
+        0,
+        &[
+            cg_mission::TransformEntry {
+                pitch: hull_pitch,
+                roll: hull_roll,
+                yaw: hull_yaw,
+            },
+            cg_mission::TransformEntry {
+                pitch: 0,
+                roll: 0,
+                yaw: turret_yaw,
+            },
+            cg_mission::TransformEntry {
+                pitch: gun_pitch,
+                roll: 0,
+                yaw: 0,
+            },
+        ],
+        3,
+    );
+    let (xf, zf, yf) = (f64::from(x), f64::from(z), f64::from(y));
+    let len = (xf * xf + zf * zf + yf * yf).sqrt();
+    if len < 1.0 {
+        return (hull_yaw.wrapping_add(turret_yaw), gun_pitch);
+    }
+    let pitch_rad = (yf / len).asin();
+    let yaw_rad = (-xf).atan2(-zf);
+    let to_units = |rad: f64| -> u32 { (rad / std::f64::consts::TAU * 4_294_967_296.0).round() as i64 as u32 };
+    (to_units(yaw_rad), to_units(pitch_rad))
 }
 
 /// Snapshot of the object state consumed by camera handlers. Positions and
@@ -621,6 +718,10 @@ pub struct CameraSystem {
     freelook_roll: i32,
 
     zoom_scalar: u32,
+    /// Narrowest field-of-view scalar the zoom lanes may reach. The oracle
+    /// floor is [`ZOOM_MIN`]; player vehicles with authored gunsight
+    /// magnification widen the usable zoom range by lowering this floor.
+    zoom_floor: u32,
 
     smooth_x: i64,
     smooth_z: i64,
@@ -665,6 +766,51 @@ pub struct CameraSystem {
     /// profile. Host extension with no oracle analogue - the oracle only
     /// ever flew the centerline Comanche.
     seat_lateral_offset: i32,
+
+    /// Chase-mode pullback seed replacing CHASE_DISTANCE_SEED when the
+    /// platform carries its own tuning. Ground vehicles sit lower and
+    /// closer than an airframe, so their profiles seed a shorter boom.
+    chase_distance_seed: i64,
+    /// Additional camera height in world units added after the terrain
+    /// clamp in the chase handler. Zero is the exact oracle behavior; a
+    /// raised camera drops the ownship low in frame so the driver sees
+    /// over the hull instead of into it.
+    chase_height: i64,
+    /// Attitude smoothing shift for the chase-tracked pitch/roll lanes.
+    /// Helicopters use the oracle 1/16 EMA (shift 4): airframe attitude is
+    /// physically continuous, so the light filter only rounds rotor
+    /// transients. Ground vehicles instead sample their attitude from the
+    /// heightfield every tick, a staircase signal whose cell-boundary
+    /// steps the lighter filter passes straight through as camera shake;
+    /// the heavier ground shift turns the same steps into slow drifts
+    /// without lagging genuine hill-scale pitch changes perceptibly.
+    attitude_smoothing_shift: u32,
+    /// Ground-platform chase behavior: the boom does not pitch with the
+    /// hull at all. Helicopter attitude is continuous flight dynamics, so
+    /// the oracle boom can afford to ride it; a ground hull samples its
+    /// pitch from the heightfield staircase and the same coupling pumps
+    /// the camera up and down over every bump. The ground chase instead
+    /// orbits horizontally at a fixed look-down angle and lets only the
+    /// heavily smoothed altitude carry vertical motion.
+    ground_chase: bool,
+    /// Per-frame player turret angles for ground platforms: `(yaw, pitch)`
+    /// where yaw is hull-relative oracle units and pitch is the physical
+    /// barrel elevation (joint servo plus the mesh-authored rest angle).
+    /// The chase boom for a ground vehicle follows the gun, not the hull:
+    /// the camera swings with the turret so the driver looks down the
+    /// barrel direction, and the gunner view (camera 1) is slaved to the
+    /// barrel outright. `None` outside ground sessions or before the
+    /// first feed; the lane is re-installed every rendered frame.
+    ground_turret_angles: Option<(u32, u32)>,
+    /// World position of the player's turret-ring pivot for this rendered
+    /// frame (ground platforms only), fed from the authoritative sim's
+    /// mount-transform chain. The gunner-sight eye rides here so it stays
+    /// fixed relative to the gun as the turret traverses: without it the
+    /// eye sits at the hull centre and the muzzle swings visibly off the
+    /// sightline. `None` falls back to the hull-centre placement.
+    ground_turret_pivot: Option<(i64, i64, i64)>,
+    /// Altitude smoothing shift, 5 (1/32) in the oracle lane.
+    alt_smoothing_shift: u32,
 }
 
 impl Default for CameraSystem {
@@ -686,6 +832,7 @@ impl CameraSystem {
             freelook_pitch: 0,
             freelook_roll: 0,
             zoom_scalar: ZOOM_INITIAL,
+            zoom_floor: ZOOM_MIN,
             smooth_x: 0,
             smooth_z: 0,
             smooth_alt: 0,
@@ -704,7 +851,51 @@ impl CameraSystem {
             teammate: None,
             see_blades_from_inside: false,
             seat_lateral_offset: 0,
+            chase_distance_seed: CHASE_DISTANCE_SEED,
+            chase_height: 0,
+            attitude_smoothing_shift: 4,
+            ground_chase: false,
+            ground_turret_angles: None,
+            ground_turret_pivot: None,
+            alt_smoothing_shift: 5,
         }
+    }
+
+    /// Install platform chase-camera tuning (player-ground-vehicles spec
+    /// §4.7): the pullback seed and the post-clamp height raise. Oracle
+    /// defaults are CHASE_DISTANCE_SEED and zero height; helicopter
+    /// sessions never call this. Ground platforms additionally switch the
+    /// attitude filter to its heavy shift.
+    pub fn set_chase_tuning(&mut self, distance_seed: i64, height: i64) {
+        self.chase_distance_seed = distance_seed;
+        self.chase_height = height;
+    }
+
+    /// Engage the ground-platform chase behavior: heavy attitude filter,
+    /// pitch-decoupled boom, and heavy altitude averaging. Separate from
+    /// `set_chase_tuning` because the choice belongs to the platform, not
+    /// the boom geometry.
+    pub fn set_ground_attitude_smoothing(&mut self) {
+        self.attitude_smoothing_shift = 6;
+        self.alt_smoothing_shift = 6;
+        self.ground_chase = true;
+    }
+
+    /// Install the player turret angles for this rendered frame (ground
+    /// platforms only): `(yaw, pitch)` with yaw hull-relative oracle units
+    /// and pitch the physical barrel elevation. Consumed by the chase
+    /// boom so the camera swings and tilts with the gun, and by the
+    /// gunner forward view. Call once per frame before `compute_pose`;
+    /// `None` when the platform or state is unavailable.
+    pub fn set_ground_turret_angles(&mut self, turret_angles: Option<(u32, u32)>) {
+        self.ground_turret_angles = turret_angles;
+    }
+
+    /// Install the player turret-ring pivot world position for this frame
+    /// (ground platforms only). Consumed by the gunner forward view so
+    /// the camera eye rides on the gun rather than the hull centre.
+    pub fn set_ground_turret_pivot(&mut self, pivot: Option<(i64, i64, i64)>) {
+        self.ground_turret_pivot = pivot;
     }
 
     /// Install the pilot seat lateral displacement for this session's
@@ -814,8 +1005,22 @@ impl CameraSystem {
         }
         if zoom_out {
             let step = if fine { ZOOM_FINE_STEP } else { ZOOM_OUT_STEP };
-            self.zoom_scalar = self.zoom_scalar.saturating_sub(step).max(ZOOM_MIN);
+            self.zoom_scalar = self.zoom_scalar.saturating_sub(step).max(self.zoom_floor);
         }
+    }
+
+    /// Per-vehicle gunsight magnification limit, expressed as the narrowest
+    /// field-of-view scalar the zoom lanes may reach. Also widens the manual
+    /// zoom keys' travel since they share the floor.
+    pub fn set_zoom_floor(&mut self, floor: u32) {
+        self.zoom_floor = floor.clamp(1, ZOOM_MIN);
+    }
+
+    /// Direct scalar selection for zoom presets: clamped into the same
+    /// floor/ceiling range the manual lanes observe, so a preset can never
+    /// park the camera somewhere the manual keys cannot recover from.
+    pub fn set_zoom_scalar(&mut self, scalar: u32) {
+        self.zoom_scalar = scalar.clamp(self.zoom_floor, ZOOM_MAX);
     }
 
     /// Relative focal scale corresponding to the zoom scalar. At the
@@ -888,8 +1093,9 @@ impl CameraSystem {
         }
 
         self.smooth_yaw = smooth_angle16(self.smooth_yaw, obj.yaw);
-        self.smooth_pitch = smooth_angle16(self.smooth_pitch, obj.pitch);
-        self.smooth_roll = smooth_angle16(self.smooth_roll, obj.roll);
+        let attitude_shift = self.attitude_smoothing_shift;
+        self.smooth_pitch = smooth_angle_shift(self.smooth_pitch, obj.pitch, attitude_shift);
+        self.smooth_roll = smooth_angle_shift(self.smooth_roll, obj.roll, attitude_shift);
         // 004b3bd0 evaluates the velocity lookahead, subtraction, rounding
         // add, shift, and smoothed-store update in dword lanes. Preserving
         // the wrap is essential at the signed object-position boundary: the
@@ -898,13 +1104,31 @@ impl CameraSystem {
         // terrain repeat.
         let target_x = cg_core::object::object_position_add(obj.x, obj.vx * 16);
         let target_z = cg_core::object::object_position_add(obj.z, obj.vz * 16);
-        let target_alt = cg_core::object::object_position_add(
-            cg_core::object::object_position_add(obj.alt, obj.vy * 16),
-            obj.vertical_offset,
-        );
         self.smooth_x = smooth_position16(self.smooth_x, target_x);
         self.smooth_z = smooth_position16(self.smooth_z, target_z);
-        self.smooth_alt = smooth_position32(self.smooth_alt, target_alt);
+        if self.ground_chase {
+            // Ground vertical tracking drops the velocity lookahead
+            // entirely: a terrain-following hull's vertical velocity is
+            // heightfield staircase noise, and sixteen ticks of it would
+            // amplify every bump into the camera. The deadband then holds
+            // the camera perfectly still inside a small vertical window -
+            // driving over gently undulating ground no longer pumps the
+            // view up and down, while genuine hill-scale motion still
+            // chases the edge of the band smoothly.
+            let target_alt = cg_core::object::object_position_add(obj.alt, obj.vertical_offset);
+            self.smooth_alt = smooth_position_deadband(
+                self.smooth_alt,
+                target_alt,
+                self.alt_smoothing_shift,
+                GROUND_ALT_DEADBAND,
+            );
+        } else {
+            let target_alt = cg_core::object::object_position_add(
+                cg_core::object::object_position_add(obj.alt, obj.vy * 16),
+                obj.vertical_offset,
+            );
+            self.smooth_alt = smooth_position_shift(self.smooth_alt, target_alt, self.alt_smoothing_shift);
+        }
     }
 
     fn seed_smoothed(&mut self, obj: &ObjectSnapshot) {
@@ -944,8 +1168,60 @@ impl CameraSystem {
             MODE_FORWARD_COCKPIT => {
                 let mut pose = self.cockpit_direct(obj);
                 pose.hud = true;
-                pose.cockpit_panel = true;
-                pose.panel_displays = true;
+                if self.ground_chase {
+                    // Ground platforms carry no cockpit artwork at all: the
+                    // panel flags would paint an empty gray shell over the
+                    // world. Camera 1 on a ground vehicle is the gunner
+                    // sight: the eye rides on top of the vehicle at the
+                    // roster camera height with the ownship hidden, and
+                    // the view is slaved to the turret - hull yaw plus
+                    // turret traverse horizontally, the physical barrel
+                    // elevation vertically - so the reticle, the sightline,
+                    // and the fired round all agree. Chassis driving stays
+                    // hull-relative in the input lane regardless of where
+                    // this camera faces.
+                    if let Some((pivot_x, pivot_z, pivot_alt)) = self.ground_turret_pivot {
+                        // The gunner eye rides the sim-computed eye anchor:
+                        // the turret-ring pivot plus the roster forward
+                        // offset and vertical lift, all rotated through the
+                        // hull and turret attitude chain. It stays fixed
+                        // relative to the gun through every traverse, so
+                        // rounds never read as originating off-screen, and
+                        // the per-vehicle lift clears roofline clutter.
+                        pose.x = pivot_x;
+                        pose.z = pivot_z;
+                        pose.alt = pivot_alt;
+                    } else {
+                        pose.alt = cg_core::object::object_position_add(pose.alt, self.chase_height);
+                    }
+                    if let Some((turret_yaw, turret_pitch)) = self.ground_turret_angles {
+                        // The view direction composes through the hull
+                        // attitude exactly like the ballistic path - on a
+                        // rolled hull the sightline pitches/yaws in the
+                        // hull frame rather than the ground frame, so the
+                        // reticle and the strike point stay married.
+                        let (yaw, pitch) = composed_turret_euler(
+                            obj.pitch,
+                            obj.roll,
+                            obj.yaw,
+                            turret_yaw,
+                            turret_pitch,
+                        );
+                        pose.yaw = yaw;
+                        pose.pitch = pitch as i32;
+                    }
+                    // The gunner sight renders the ownship: the eye rides
+                    // above the turret roofline so the barrel, roof, and
+                    // hull nose stay visible low in frame, giving the
+                    // driver the chassis-direction reference a periscope
+                    // view otherwise lacks. The barrel articulates with
+                    // the same turret servos the camera is slaved to, so
+                    // it holds still relative to the sight.
+                    pose.external = true;
+                } else {
+                    pose.cockpit_panel = true;
+                    pose.panel_displays = true;
+                }
                 pose
             }
             MODE_FULL_SCREEN | MODE_VR_TRACKING => {
@@ -978,7 +1254,7 @@ impl CameraSystem {
                     self.freelook_pitch = 0;
                     self.freelook_roll = 0;
                 }
-                self.chase_pose(obj, changed, CHASE_DISTANCE_SEED, &terrain_height)
+                self.chase_pose(obj, changed, self.chase_distance_seed, &terrain_height)
             }
             MODE_EXTERNAL_FRONT | MODE_REAR_THREE_QUARTER | MODE_FRONT_THREE_QUARTER => {
                 if changed {
@@ -1068,17 +1344,25 @@ impl CameraSystem {
         } else {
             obj
         };
-        if matches!(
-            self.mode,
-            MODE_FORWARD_COCKPIT
-                | MODE_FULL_SCREEN
-                | MODE_LEFT_COCKPIT
-                | MODE_RIGHT_COCKPIT
-                | MODE_FULL_LEFT
-                | MODE_FULL_RIGHT
-                | MODE_TEAM_MATE
-                | MODE_VR_TRACKING
-        ) {
+        // Ground platforms skip the displacement entirely: the seat
+        // attachment is COMA airframe geometry. Worse, it rotates with the
+        // hull alone, so on a turreted vehicle it pins the eye ten-plus
+        // feet ahead of the hull center no matter where the gun points -
+        // exactly the hull-fixed offset the gunner sight's pivot placement
+        // exists to eliminate.
+        if !self.ground_chase
+            && matches!(
+                self.mode,
+                MODE_FORWARD_COCKPIT
+                    | MODE_FULL_SCREEN
+                    | MODE_LEFT_COCKPIT
+                    | MODE_RIGHT_COCKPIT
+                    | MODE_FULL_LEFT
+                    | MODE_FULL_RIGHT
+                    | MODE_TEAM_MATE
+                    | MODE_VR_TRACKING
+            )
+        {
             let (dx, dz, dy) = seat_attachment_displacement(seat_obj, self.seat_lateral_offset);
             pose.x = cg_core::object::object_position_add(pose.x, dx);
             pose.z = cg_core::object::object_position_add(pose.z, dz);
@@ -1099,6 +1383,14 @@ impl CameraSystem {
         let missile_override = self.mode == MODE_MISSILE && pose.hidden_ordnance.is_some();
         let excluded = tracked_object_excluded(row.aux5, row.aux6, self.see_blades_from_inside);
         pose.external = missile_override || !tracked_is_local_player || !excluded;
+        // The ground gunner sight force-renders the ownship: the eye rides
+        // above the turret roofline so the barrel and hull nose stay
+        // visible low in frame, giving the driver the chassis-direction
+        // reference. The oracle exclusion lane would hide it unconditionally
+        // for the cockpit row, so the platform override comes after it.
+        if self.ground_chase && self.mode == MODE_FORWARD_COCKPIT {
+            pose.external = true;
+        }
         // Oracle `DAT_00449af4`: the excluded tracked object's table index.
         // The missile-view rebind already carries its own exclusion channel
         // through `hidden_ordnance`, so the tracked slot only applies when
@@ -1171,15 +1463,47 @@ impl CameraSystem {
             self.tracking_initialized = true;
         }
         let distance = self.chase_distance;
-        let yaw = self.smooth_yaw.wrapping_add(self.freelook_yaw as u32);
-        let delta = yaw.wrapping_sub(obj.yaw) as i32;
-        let (pitch, roll) = rotate_pitch_roll(
-            self.smooth_pitch as i32,
-            self.smooth_roll as i32,
-            delta,
-            self.freelook_pitch,
-            0,
-        );
+        // Ground chase follows the turret, not the hull: the boom swings
+        // with the gun so the driver always looks down the barrel
+        // direction. The turret servo is rate-limited by the sim, so the
+        // lane needs no additional smoothing of its own. Helicopter chase
+        // and turretless platforms carry no offset.
+        let (turret_yaw, turret_pitch) = if self.ground_chase {
+            self.ground_turret_angles.unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let yaw = self
+            .smooth_yaw
+            .wrapping_add(turret_yaw)
+            .wrapping_add(self.freelook_yaw as u32);
+        let (pitch, roll) = if self.ground_chase {
+            // Ground chase: the boom never pitches with the hull. The
+            // camera orbits at a fixed slight look-down so the ownship
+            // sits low-center in frame while the driver reads the ground
+            // ahead; freelook still offsets both axes. Vertical camera
+            // motion enters only through the heavily averaged altitude
+            // lane, so heightfield staircase bumps never reach the view.
+            // Half the physical barrel elevation tilts the boom with the
+            // gun: aiming up pans the view up with the shot, aiming down
+            // drops the sightline so the driver reads the depression and
+            // what the gun is actually pointing at over the hull.
+            (
+                self.freelook_pitch
+                    .wrapping_sub(GROUND_CHASE_LOOKDOWN)
+                    .wrapping_add((turret_pitch as i32) >> 1),
+                0,
+            )
+        } else {
+            let delta = yaw.wrapping_sub(obj.yaw) as i32;
+            rotate_pitch_roll(
+                self.smooth_pitch as i32,
+                self.smooth_roll as i32,
+                delta,
+                self.freelook_pitch,
+                0,
+            )
+        };
         // Object/smoothed pitch and the byte-transcribed pullback helper share
         // the oracle positive-nose-up convention.
         let (x, z, alt) = pullback(
@@ -1191,6 +1515,11 @@ impl CameraSystem {
             distance,
         );
         let alt = clamp_terrain(x, z, alt, CHASE_TERRAIN_CLEARANCE, terrain_height);
+        // Platform height raise comes after the terrain clamp so it is
+        // never absorbed: the oracle lane adds zero. The level camera
+        // orientation is unchanged, so the ownship drops low in frame
+        // and the driver sees the world ahead over the hull.
+        let alt = cg_core::object::object_position_add(alt, self.chase_height);
         let mut pose = CameraPose::direct(obj);
         pose.x = x;
         pose.z = z;
@@ -1388,8 +1717,16 @@ impl CameraSystem {
 /// wrapping 32-bit before arithmetic shift, so the filter follows the short
 /// way around the angular circle.
 fn smooth_angle16(current: u32, target: u32) -> u32 {
+    smooth_angle_shift(current, target, 4)
+}
+
+/// Oracle rounded-EMA angle smoother parameterized on the shift: the
+/// rounding addend is half the step divisor, matching smooth_angle16 at
+/// shift 4 exactly.
+fn smooth_angle_shift(current: u32, target: u32, shift: u32) -> u32 {
     let delta = target.wrapping_sub(current) as i32;
-    current.wrapping_add(((delta + 8) >> 4) as u32)
+    let rounding = 1i32 << (shift - 1);
+    current.wrapping_add(((delta + rounding) >> shift) as u32)
 }
 
 /// Oracle rounded 1/16 smoothing for one dword object-position lane.
@@ -1401,9 +1738,37 @@ fn smooth_position16(current: i64, target: i64) -> i64 {
 
 /// Oracle rounded 1/32 smoothing for the dword altitude lane.
 fn smooth_position32(current: i64, target: i64) -> i64 {
+    smooth_position_shift(current, target, 5)
+}
+
+/// Position smoother parameterized on the shift, oracle-identical at
+/// shift 4/5: the rounding addend is half the step divisor.
+fn smooth_position_shift(current: i64, target: i64, shift: u32) -> i64 {
     let delta = (target as i32).wrapping_sub(current as i32);
-    let step = delta.wrapping_add(16) >> 5;
+    let step = delta.wrapping_add(1i32 << (shift - 1)) >> shift;
     cg_core::object::object_position_add(current, i64::from(step))
+}
+
+/// Vertical deadband width for the ground chase camera, in object-position
+/// units. Two feet of hull bob is absorbed entirely; larger terrain motion
+/// is chased smoothly from the band edge so the response stays continuous.
+const GROUND_ALT_DEADBAND: i64 = cg_mission::position_units_for_feet(2);
+
+/// Deadband position smoother: motion inside the band is swallowed whole,
+/// motion beyond it chases the band edge with the same rounded-EMA step as
+/// `smooth_position_shift`. The chase is continuous at the band boundary -
+/// the effective target never jumps - so genuine hills read as the same
+/// exponential drift the oracle smoother produces.
+fn smooth_position_deadband(current: i64, target: i64, shift: u32, band: i64) -> i64 {
+    let delta = (target as i32).wrapping_sub(current as i32);
+    let delta64 = i64::from(delta);
+    if delta64.abs() <= band {
+        return current;
+    }
+    let edge = if delta64 > 0 { band } else { -band };
+    let effective = delta64 - edge;
+    let step = (effective + (1i64 << (shift - 1))) >> shift;
+    cg_core::object::object_position_add(current, step)
 }
 
 /// Signed dword subtraction in an oracle object-position lane.
@@ -1674,6 +2039,35 @@ mod tests {
             "DAT_00449af4 is reassigned to the missile, not the ownship"
         );
         assert_eq!(pose.hidden_ordnance, Some(7));
+    }
+
+    #[test]
+    fn zoom_preset_scalar_spans_unzoomed_to_cap() {
+        // 0 percent is the widest stock scalar; 100 percent is the cap,
+        // monotonically narrowing in between. Since the projection focal
+        // scale is cot(scalar/2), a smaller scalar is a stronger zoom, so
+        // the endpoints must sit at opposite ends of the clamp range.
+        let wide = zoom_preset_scalar(0, 800);
+        let cap = zoom_preset_scalar(100, 800);
+        assert_eq!(wide, ZOOM_INITIAL);
+        assert!(cap < wide);
+        let mid = zoom_preset_scalar(50, 800);
+        assert!(mid < wide && mid > cap);
+        // Helicopter default cap lands within a fraction of a percent of
+        // the oracle ceiling (1.73x vs the exact cot-half-angle 1.732x).
+        let heli = zoom_preset_scalar(100, 173) as i64;
+        assert!((heli - ZOOM_MIN as i64).abs() < ZOOM_MIN as i64 / 100);
+    }
+
+    #[test]
+    fn parse_zoom_presets_empty_disables_and_sorts() {
+        // Empty input parses to an empty list; mission setup falls back to
+        // DEFAULT_ZOOM_PRESETS only when no usable entries survive.
+        assert_eq!(parse_zoom_presets(""), Vec::<u32>::new());
+        assert_eq!(parse_zoom_presets("0,100"), vec![0, 100]);
+        assert_eq!(parse_zoom_presets("100, 0, 50"), vec![0, 50, 100]);
+        // Out-of-range percentages clamp into the 0..100 span.
+        assert_eq!(parse_zoom_presets("150"), vec![100]);
     }
 
     #[test]
@@ -2046,5 +2440,111 @@ mod tests {
         // A single-entry cycle is a stable jump target in both directions.
         assert_eq!(cycle_mode(&[1], 1, true), Some(1));
         assert_eq!(cycle_mode(&[1], 1, false), Some(1));
+    }
+
+    #[test]
+    fn ground_gunner_view_is_slaved_to_the_turret() {
+        let mut cam = CameraSystem::new();
+        cam.select_mode(MODE_FORWARD_COCKPIT);
+        cam.set_ground_attitude_smoothing();
+        let ownship = obj();
+        let turret_yaw = cg_mission::oracle_angle_degrees(90);
+        let barrel_elevation = cg_mission::oracle_angle_degrees_signed(12) as u32;
+        cam.set_ground_turret_angles(Some((turret_yaw, barrel_elevation)));
+        let pose = cam.compute_pose(&ownship, None, None, flat);
+        // The composition round-trips through fixed-point vector rotation
+        // and an f64 angle extraction, so exact bit equality is impossible -
+        // the truncation window is a few thousand angle units out of 2^32,
+        // far below one pixel of view swing. On a level hull the composed
+        // direction is mathematically the simple addition the oracle used.
+        let yaw_error = (pose.yaw.wrapping_sub(ownship.yaw.wrapping_add(turret_yaw)) as i32).abs();
+        assert!(
+            yaw_error < 1 << 12,
+            "the gunner view traverses with the turret, not just the hull: error {yaw_error}"
+        );
+        let pitch_error = (pose.pitch - barrel_elevation as i32).abs();
+        assert!(
+            pitch_error < 1 << 12,
+            "the gunner view pitches with the physical barrel elevation: error {pitch_error}"
+        );
+        assert!(!pose.cockpit_panel, "ground platforms carry no cockpit art");
+        // Turretless platforms (no feed) keep the plain hull attitude.
+        let mut plain = CameraSystem::new();
+        plain.select_mode(MODE_FORWARD_COCKPIT);
+        plain.set_ground_attitude_smoothing();
+        let unslaved = plain.compute_pose(&ownship, None, None, flat);
+        assert_ne!(unslaved.yaw, pose.yaw.wrapping_add(1));
+    }
+
+    #[test]
+    fn composed_turret_direction_is_hull_relative_on_slopes() {
+        // Hull rolled 45 degrees, zero pitch/yaw, turret centered, gun
+        // elevated 30 degrees. The barrel pitches up around the hull's
+        // lateral axis, which the roll has swung off the world horizontal:
+        // the composed world direction must show a yaw shift and less than
+        // the full elevation - the naive angle addition the oracle used
+        // would report yaw=0 pitch=30 regardless of the roll.
+        let roll45 = cg_mission::oracle_angle_degrees(45);
+        let elev30 = cg_mission::oracle_angle_degrees(30);
+        let (yaw, pitch) = composed_turret_euler(0, roll45, 0, 0, elev30);
+        let yaw_shift = (yaw as i32).abs();
+        assert!(
+            yaw_shift > cg_mission::oracle_angle_degrees(5) as i32,
+            "rolled hull must yaw the aim off the world-forward axis: shift {yaw_shift}"
+        );
+        let pitch_value = pitch as i32;
+        assert!(
+            pitch_value < elev30 as i32 - cg_mission::oracle_angle_degrees(3) as i32,
+            "rolled hull must flatten the world elevation: pitch {pitch_value}"
+        );
+        // Round-trip: rotating the forward probe through the extracted
+        // Euler pair reproduces the directly composed direction to within
+        // fixed-point truncation. This is the property that keeps the
+        // camera, the reticle, and the ballistic stream married.
+        let (dx, dz, dy) = cg_mission::rotate_transform_stack(
+            0,
+            -0x2000_0000,
+            0,
+            &[
+                cg_mission::TransformEntry { pitch: 0, roll: roll45, yaw: 0 },
+                cg_mission::TransformEntry { pitch: 0, roll: 0, yaw: 0 },
+                cg_mission::TransformEntry { pitch: elev30, roll: 0, yaw: 0 },
+            ],
+            3,
+        );
+        let (rx, rz, ry) = cg_mission::rotate_roll_pitch_yaw(
+            0,
+            -0x2000_0000,
+            0,
+            cg_mission::TransformEntry { pitch, roll: 0, yaw },
+        );
+        for (direct, roundtrip) in [(dx, rx), (dz, rz), (dy, ry)] {
+            let error = (i64::from(direct) - i64::from(roundtrip)).abs();
+            assert!(
+                error < 0x2000_0000 / 1000,
+                "round-trip component error {error} (direct {direct}, roundtrip {roundtrip})"
+            );
+        }
+    }
+
+    #[test]
+    fn ground_chase_tilts_with_barrel_elevation() {
+        let mut cam = CameraSystem::new();
+        cam.select_mode(MODE_CHASE);
+        cam.set_ground_attitude_smoothing();
+        let ownship = obj();
+        let elevation = cg_mission::oracle_angle_degrees_signed(20) as u32;
+        cam.set_ground_turret_angles(Some((0, elevation)));
+        let elevated = cam.compute_pose(&ownship, None, None, flat);
+        let mut level = CameraSystem::new();
+        level.select_mode(MODE_CHASE);
+        level.set_ground_attitude_smoothing();
+        level.set_ground_turret_angles(Some((0, 0)));
+        let level_pose = level.compute_pose(&ownship, None, None, flat);
+        assert_eq!(
+            elevated.pitch - level_pose.pitch,
+            (elevation as i32) >> 1,
+            "the chase boom pans up by half the barrel elevation"
+        );
     }
 }

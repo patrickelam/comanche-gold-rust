@@ -281,7 +281,55 @@ impl OracleControlFrame {
         self.bytes[2] = pedal;
         self.bytes[3] = collective;
     }
+
+    /// Decode the ground-vehicle reinterpretation of this control frame
+    /// (player-ground-vehicles spec §3). Byte semantics under the ground
+    /// platform: byte 0 steering (i8), byte 1 throttle (i8, positive
+    /// forward), byte 2 turret yaw delta (i8), byte 3 turret pitch delta
+    /// reinterpreted as a signed i8 - the single shared encoding selected
+    /// for the open byte-3 question, so peers cannot diverge. Byte 6 bit
+    /// 0x10 is the held brake level and bit 0x20 the turret-recenter
+    /// command; both reuse helicopter actuator bits that carry no meaning
+    /// for a ground platform. Axis bytes are scaled by 8 into the ±1016
+    /// internal-axis magnitude the host integrator produces. Special-
+    /// command frames carry no axes and decode to the neutral input.
+    pub fn ground_control_input(&self) -> crate::vehicle::GroundControlInput {
+        if self.is_command() {
+            return crate::vehicle::GroundControlInput::default();
+        }
+        crate::vehicle::GroundControlInput {
+            steering: i32::from(self.bytes[0] as i8) * 8,
+            throttle: i32::from(self.bytes[1] as i8) * 8,
+            turret_yaw: i32::from(self.bytes[2] as i8) * 8,
+            turret_pitch: i32::from(self.bytes[3] as i8) * 8,
+            brake: self.bytes[6] & GROUND_BRAKE_BIT != 0,
+            recenter_turret: self.bytes[6] & GROUND_TURRET_RECENTER_BIT != 0,
+        }
+    }
+
+    /// Encode one semantic ground-control sample into bytes 0..3 and the
+    /// byte-6 brake/recenter bits - the exact inverse of
+    /// [`Self::ground_control_input`], so host input production and the
+    /// sim decoder cannot drift apart. Other byte-6 bits (trigger held
+    /// among them) are preserved.
+    pub fn set_ground_control_input(&mut self, input: crate::vehicle::GroundControlInput) {
+        let pack = |value: i32| -> u8 { (value / 8).clamp(-128, 127) as i8 as u8 };
+        self.bytes[0] = pack(input.steering);
+        self.bytes[1] = pack(input.throttle);
+        self.bytes[2] = pack(input.turret_yaw);
+        self.bytes[3] = pack(input.turret_pitch);
+        self.bytes[6] = (self.bytes[6] & !(GROUND_BRAKE_BIT | GROUND_TURRET_RECENTER_BIT))
+            | if input.brake { GROUND_BRAKE_BIT } else { 0 }
+            | if input.recenter_turret { GROUND_TURRET_RECENTER_BIT } else { 0 };
+    }
 }
+
+/// Ground-platform byte-6 assignments: the brake level reuses the
+/// helicopter altitude-lock bit and the turret-recenter command reuses
+/// the vertical-stabilizer bit (player-ground-vehicles spec §3). Neither
+/// bit has a consumer on the ground platform.
+pub const GROUND_BRAKE_BIT: u8 = ALTITUDE_LOCK_BIT;
+pub const GROUND_TURRET_RECENTER_BIT: u8 = VERTICAL_STABILIZER_BIT;
 
 /// A packed special command. Tag semantics are oracle caseD/menu commands;
 /// the parameter occupies bytes 0..3 of the same frame.
@@ -429,6 +477,52 @@ pub fn pack_oracle_generation_control(
         | if input.target_memory_mode { TARGET_MEMORY_MODE_BIT } else { 0 }
         | if input.target_priority_mode { TARGET_PRIORITY_MODE_BIT } else { 0 };
     OracleControlFrame::new(bytes)
+}
+
+/// Pack one input generation for a ground-vehicle player
+/// (player-ground-vehicles spec §3). Bytes 0..3 carry the ground axes
+/// through [`OracleControlFrame::set_ground_control_input`]; bytes 4..7
+/// keep their platform-neutral fire/scan/waypoint/map/command/weapon/
+/// targeting meanings bit-identical to [`pack_oracle_generation_control`].
+/// The helicopter pilot-assist mapper never runs on a ground platform, so
+/// the mapper-produced control/response flag bits are zero; byte 6 instead
+/// carries the ground brake level and turret-recenter command in the two
+/// actuator bits the ground platform reuses.
+pub fn pack_ground_generation_control(
+    input: &OracleGenerationInput,
+    ground: crate::vehicle::GroundControlInput,
+) -> OracleControlFrame {
+    let mut bytes = [0u8; 8];
+    if let Some(command) = input.special_command {
+        // Special-command packets are platform-neutral: bytes 0..3 become
+        // the parameter for the two parameter commands, exactly like the
+        // helicopter mapper, and the ground axes are absent by design.
+        if matches!(
+            command.tag,
+            OracleControlFrame::COMMAND_WINGMAN_ORDER | OracleControlFrame::COMMAND_EXTERNAL_ALTITUDE_TARGET
+        ) {
+            bytes[..4].copy_from_slice(&command.parameter.to_le_bytes());
+        }
+        bytes[5] = (command.tag << 1) | 1;
+    } else {
+        bytes[5] = input.waypoint_events.min(3) << 5
+            | (input.map_mode & MAP_MODE_MASK)
+            | if input.map_zoom_out { MAP_ZOOM_OUT_BIT } else { 0 }
+            | if input.map_zoom_in { MAP_ZOOM_IN_BIT } else { 0 };
+    }
+    bytes[4] = ((input.target_scan_events & QUANTA_MASK) << 4) | (input.fire_events & QUANTA_MASK);
+    bytes[6] = if input.trigger_held { TRIGGER_HELD_BIT } else { 0 }
+        | if input.ctrl_held { CTRL_HELD_BIT } else { 0 };
+    bytes[7] = (input.weapon_class & WEAPON_CLASS_MASK)
+        | if input.target_break { TARGET_BREAK_BIT } else { 0 }
+        | if input.target_memory_scan { TARGET_MEMORY_SCAN_BIT } else { 0 }
+        | if input.target_memory_mode { TARGET_MEMORY_MODE_BIT } else { 0 }
+        | if input.target_priority_mode { TARGET_PRIORITY_MODE_BIT } else { 0 };
+    let mut frame = OracleControlFrame::new(bytes);
+    if input.special_command.is_none() {
+        frame.set_ground_control_input(ground);
+    }
+    frame
 }
 
 /// One recording sample: packed controls plus the camera-mode byte.

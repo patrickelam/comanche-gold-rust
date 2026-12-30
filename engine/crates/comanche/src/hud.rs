@@ -499,6 +499,16 @@ pub struct HudInput<'a> {
     /// primary; independent twin guns may enable both, while slaved or
     /// side-exclusive batteries enable only the reference/active mount.
     pub cannon_reticle_mounts: [bool; 2],
+    /// Ground-platform turret servo angles `(yaw, pitch)`, hull-relative in
+    /// oracle units. Ground vehicles aim the cannon with the turret servos,
+    /// not the helicopter gun-servo lane, so the cannon sight projector
+    /// consumes these instead of `dynamics.cannon_servos` when present.
+    pub ground_turret_servos: Option<(u32, u32)>,
+    /// True when the player platform is a ground vehicle. Ground hulls
+    /// inherit terrain attitude, so HUD elements that roll with the
+    /// airframe on a helicopter - the compass tape's roll shear - must pin
+    /// flat instead of tilting with every slope the hull crosses.
+    pub ground_platform: bool,
     /// Oracle optical zoom/projection scalar `DAT_00429882`. Hellfire
     /// engagement-rectangle geometry consumes this value directly; it is
     /// independent of target range or lock state.

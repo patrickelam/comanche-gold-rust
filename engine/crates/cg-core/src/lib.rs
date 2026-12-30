@@ -30,12 +30,13 @@ pub use config::{
     CYCLIC_LEFT, CYCLIC_LIMIT_OVERRIDE, CYCLIC_RIGHT, DEBRIEF_EXIT, DEBRIEF_PLAYBACK,
     DEBRIEF_RESTART, FIRE, MENU_ACCEPT, MENU_BACK, MENU_DOWN, MENU_LEFT, MENU_RIGHT, MENU_UP,
     MISSION_END, MISSION_EXIT, PEDAL_LEFT, PEDAL_RIGHT, TARGET_BREAK, TARGET_CYCLE,
-    TEAM_MATE_ORDERS,
+    TEAM_MATE_ORDERS, TURRET_DOWN, TURRET_LEFT, TURRET_RECENTER, TURRET_RIGHT, TURRET_UP,
+    VEHICLE_BRAKE, VEHICLE_FORWARD, VEHICLE_REVERSE, VEHICLE_STEER_LEFT, VEHICLE_STEER_RIGHT,
 };
 pub use flight::{flight_tick, FlightInput, SinTable};
 pub use object::{object_flags, Object, ObjectArena, ObjectId};
 pub use replay::{
-    pack_oracle_generation_control, playback_application_at_upcoming_tick,
+    pack_ground_generation_control, pack_oracle_generation_control, playback_application_at_upcoming_tick,
     playback_consumption_at_completed_tick, AppliedPlaybackFrame, DemoPlaybackMode, OracleControlFrame,
     OracleDemo, OracleDemoState, OracleGenerationInput, OracleRec, OracleReplayPump, OracleSpecialCommand,
     PlaybackConsumption, PlaybackConsumeResult, PlaybackStartError, RecFrame, RecParseError,
@@ -52,7 +53,11 @@ pub use sim::{
     GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND, MISSILE_OBJECT_SOUND_LOOP,
     WING_DIRECT_FIRE_SOUND,
 };
-pub use vehicle::{scale_fixed, VehicleProfile, FIXED_ONE};
+pub use vehicle::{
+    ground_speed_mph, muzzle_velocity_fps, scale_fixed, GroundChassisKind, GroundControlInput, GroundDischargeKind,
+    GroundDriveProfile, GroundLoadoutProfile, GroundTurretProfile, GroundVehicleProfile, GroundWeaponProfile,
+    PlayerPlatform, VehicleProfile, FIXED_ONE, GROUND_WEAPON_CAPACITY,
+};
 pub use weapons::{WeaponSlot, WeaponStores};
 
 /// The sim tick rate - locked, inviolable.

@@ -105,6 +105,8 @@ pub(super) fn register_target_visibility(sim: &mut Sim, object_id: ObjectId, typ
         horizontal_radius: type_a8,
         lower_extent: 0,
         upper_extent: 0,
+        half_length: type_a8,
+        half_width: type_a8,
     };
     sim.register_object_type(object_id, ObjectTypeRegistration {
         type_index: 0,
@@ -117,6 +119,7 @@ pub(super) fn register_target_visibility(sim: &mut Sim, object_id: ObjectId, typ
         collision,
         body_attachments: Vec::new(),
         turret_attachments: Vec::new(),
+        gun_attachments: Vec::new(),
     });
 }
 
@@ -148,6 +151,7 @@ pub(super) fn register_turret_vehicle_type(sim: &mut Sim, object_id: ObjectId) {
             [-47627, 137695, 122552],
             [-50259, 137540, 115539],
         ],
+        gun_attachments: Vec::new(),
     });
 }
 
@@ -170,6 +174,7 @@ pub(super) fn test_registration(family: MoveFamily, dead_family: Option<MoveFami
         collision,
         body_attachments: Vec::new(),
         turret_attachments: Vec::new(),
+        gun_attachments: Vec::new(),
     }
 }
 

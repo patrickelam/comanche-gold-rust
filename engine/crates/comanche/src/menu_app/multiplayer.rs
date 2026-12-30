@@ -562,6 +562,8 @@ impl GameApp {
                 flow.aircraft_enabled = true;
                 flow.aircraft_preview = None;
                 flow.loadout_band = None;
+                flow.aircraft_scroll = 0;
+                flow.scroll_aircraft_selection_into_view();
             }
         } else if let Some(flow) = self.preflight_flow.as_mut() {
             flow.aircraft_enabled = false;

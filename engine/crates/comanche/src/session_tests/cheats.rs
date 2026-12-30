@@ -83,6 +83,8 @@ fn typed_fixme_uses_fixed_phrase_table_and_marks_score_invalid() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&cheat_input));
     assert!(session.cheat_entry.is_none());
@@ -117,6 +119,8 @@ fn typed_imacow_starts_oracle_freeze_countdown() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&cheat_input));
     assert_eq!(session.cheat_counter, 1);
@@ -146,6 +150,8 @@ fn typed_x666_posts_wingman_kill_without_marking_score_invalid() {
         events: vec![Key::KeyX, Key::Digit6, Key::Digit6, Key::Digit6, Key::Enter],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&cheat_input));
     assert_eq!(session.cheat_counter, 0);
@@ -182,6 +188,8 @@ fn typed_die_team_mate_exclamation_uses_shifted_scan_ascii() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&letters_input));
     let shifted_finish_input = InputState {
@@ -189,6 +197,8 @@ fn typed_die_team_mate_exclamation_uses_shifted_scan_ascii() {
         events: vec![Key::Digit1, Key::Enter],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&shifted_finish_input));
     assert_eq!(
@@ -234,6 +244,8 @@ fn melee_mission_type_suppresses_fixed_cheat_matcher() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&cheat_input));
     assert_eq!(session.cheat_counter, 0);
@@ -280,6 +292,8 @@ fn typed_ammo_cheats_use_oracle_lane_widths_and_targets() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&loadme_input));
     assert_eq!(
@@ -315,6 +329,8 @@ fn typed_ammo_cheats_use_oracle_lane_widths_and_targets() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&pigsoink_input));
     assert_eq!(session.sim.weapons.cannon, 5000);
@@ -347,6 +363,8 @@ fn typed_ammo_cheats_use_oracle_lane_widths_and_targets() {
         ],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&harmony_input));
     assert_eq!(session.sim.weapons.sidewinders, 10);
@@ -370,6 +388,8 @@ fn modified_r_open_branch_matches_oracle_control_gate() {
         events: vec![Key::KeyR],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&alt_r_input));
     assert!(
@@ -382,6 +402,8 @@ fn modified_r_open_branch_matches_oracle_control_gate() {
         events: vec![Key::KeyR],
         quit: false,
         gamepad: Default::default(),
+        mouse_buttons: 0,
+        mouse_button_events: 0,
     };
     assert!(session.advance(&ctrl_r_input));
     assert!(

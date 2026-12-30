@@ -35,9 +35,11 @@ pub use lighting::{
     InstanceLighting,
 };
 pub use projection::{
-    oracle_roll_shear_coefficients, projection_coefficients, projection_coefficients_zoom,
-    roll_composite_transform, roll_cos30, roll_shear_coefficients,
-    rolled_projection_coefficients, rolled_projection_coefficients_zoom, RollComposite,
+    high_precision_roll_composite_transform, oracle_roll_shear_coefficients,
+    projection_coefficients, projection_coefficients_zoom, roll_composite_transform,
+    roll_cos30, roll_shear_coefficients,
+    rolled_projection_coefficients, rolled_projection_coefficients_zoom,
+    rolled_projection_coefficients_zoom_enhanced, RollComposite,
 };
 pub use render::{
     render_instance, render_instance_animated, render_instance_attitude,
@@ -384,6 +386,47 @@ mod tests {
         // Zero roll collapses to the exact identity.
         let z = roll_composite_transform(320, 240, 0);
         assert_eq!(z.fwd, [1i64 << 30, 0, 0, 1i64 << 30]);
+    }
+
+    #[test]
+    fn high_precision_roll_composite_preserves_oracle_geometry_without_integer_cliffs() {
+        let one = (1i64 << 30) as f64;
+        for roll in [0x0000_0001u32, 0x0800_0000, 0x1400_0000, 0x2000_0000, 0x2200_0000] {
+            let comp = high_precision_roll_composite_transform(roll);
+            let turns = roll as f64 / 4294967296.0;
+            let cos = (turns * 2.0 * std::f64::consts::PI).cos();
+            let m00 = comp.fwd[0] as f64 / one;
+            let m11 = comp.fwd[3] as f64 / one;
+            assert!((m00 - cos).abs() < 2e-6, "roll {roll:#x}: m00={m00} cos={cos}");
+            assert!((m11 - cos).abs() < 2e-6, "roll {roll:#x}: m11={m11} cos={cos}");
+            let det = (comp.fwd[0] as f64 * comp.fwd[3] as f64
+                - comp.fwd[1] as f64 * comp.fwd[2] as f64)
+                / (one * one);
+            assert!((det - 1.0).abs() < 2e-6, "roll {roll:#x}: det={det}");
+        }
+        // The shear/focal composite is exact rotation at the oracle's 45°
+        // fixed point, but not at arbitrary intermediate angles.
+        let forty_five = high_precision_roll_composite_transform(0x2000_0000);
+        let s = (1.0f64 / 2.0).sqrt();
+        assert!((forty_five.fwd[0] as f64 / one - s).abs() < 2e-6);
+        assert!((forty_five.fwd[3] as f64 / one - s).abs() < 2e-6);
+        assert!((forty_five.fwd[1] as f64 / one + s).abs() < 2e-6);
+        assert!((forty_five.fwd[2] as f64 / one - s).abs() < 2e-6);
+        // A small input-angle step produces a small matrix step everywhere in
+        // the clamped range: unlike the byte-decoded constant chain, there
+        // are no piecewise-constant dead zones followed by multi-pixel jumps.
+        for roll in (0x0100_0000u32..0x2200_0000).step_by(0x0100_0000) {
+            let a = high_precision_roll_composite_transform(roll);
+            let b = high_precision_roll_composite_transform(roll + 0x1000);
+            for index in 0..4 {
+                let delta = (a.fwd[index] - b.fwd[index]).abs() as f64 / one;
+                assert!(delta < 5e-5, "roll {roll:#x} matrix[{index}] delta {delta}");
+            }
+        }
+        // Zero remains an exact identity so the enhanced path does not
+        // perturb level flight.
+        let zero = high_precision_roll_composite_transform(0);
+        assert_eq!(zero.fwd, [1i64 << 30, 0, 0, 1i64 << 30]);
     }
 
     #[test]

@@ -99,6 +99,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             false,
             center_offset_ndc,
             false,
+            None,
         )
     }
 
@@ -110,7 +111,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         fxaa: bool,
     ) -> Option<Vec<u8>> {
         render_test_frame_sequence_full(
-            passes, palette, with_tads, sample_count, fxaa, 0.0, false,
+            passes, palette, with_tads, sample_count, fxaa, 0.0, false, None,
         )
     }
 
@@ -122,6 +123,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         fxaa: bool,
         center_offset_ndc: f32,
         disable_intermediate_rejection: bool,
+        clouds: Option<&cg_render::CloudLayer>,
     ) -> Option<Vec<u8>> {
         let _gpu_lock = gpu_test_lock();
         let (_adapter, device, queue) = test_device()?;
@@ -175,7 +177,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                     center_offset_ndc,
                     pass_terrain,
                     pass_scene,
-                    None,
+                    clouds,
                     palette,
                 )
                 .expect("test GPU render");
@@ -202,7 +204,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                     },
                     inset_terrain,
                     inset_scene,
-                    None,
+                    clouds,
                     palette,
                 )
                 .expect("test GPU TADS inset render");
@@ -403,6 +405,8 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                 face_offset: 0,
                 world_vertices: None,
                 camera_vertices: None,
+                alpha_override: None,
+                post_cloud: false,
             }],
         };
         let center_offset_ndc = super::projection::aperture_center_offset_ndc(64, 48);
@@ -690,6 +694,8 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
                 [4.0, center_y + 4.0, 50.0],
                 [-4.0, center_y + 4.0, 50.0],
             ]),
+            alpha_override: None,
+            post_cloud: false,
         };
         let scene = GpuScene {
             camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
@@ -722,6 +728,134 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         assert!(
             red_positions.iter().all(|&(_, row)| row < 30),
             "the second far card lies behind terrain and must be depth-occluded below the horizon: {red_positions:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_post_cloud_object_is_composited_after_cloud_plane() {
+        let size = 16usize;
+        let terrain = Terrain::from_oracle_maps(
+            size,
+            &vec![1u8; size * size],
+            &vec![3u8; size * size],
+            &vec![0u8; size * size],
+            19,
+        );
+        let mut palette = [[0u8; 3]; 256];
+        palette[1] = [255, 0, 0];
+        palette[3] = [0, 255, 0];
+        palette[4] = [240, 240, 240];
+        palette[5] = [78, 116, 174];
+        let cloud_texels = vec![63u8; 8 * 8];
+        let clouds = cg_render::CloudLayer::new(
+            8,
+            5 * WORLD_UNITS_PER_CELL as i32,
+            &cloud_texels,
+            false,
+            vec![0; 64 * 256],
+        );
+        let model = Rc::new(centered_billboard_model(1));
+        let scene_for_layer = |post_cloud| GpuScene {
+            camera_x: 8 * WORLD_UNITS_PER_CELL as i64,
+            camera_z: 12 * WORLD_UNITS_PER_CELL as i64,
+            camera_alt: 2 * WORLD_UNITS_PER_CELL as i64,
+            yaw: 0,
+            pitch: 0x2000_0000,
+            roll: 0,
+            zoom_focal_scale: 1.0,
+            max_distance_cells: 50.0,
+            terrain_detail_mip0_cells: 176.0,
+            terrain_detail_cutoff_cells: 176.0,
+            fog_color_index: 4,
+            sky_color_index: 5,
+            sun_light: [0.0, 0.0, 1.0],
+            shade_table: None,
+            blend_table: None,
+            object_lighting: None,
+            sun_glare_level: 0,
+            objects: vec![GpuSceneObjectPart {
+                model: model.clone(),
+                x: 8 * WORLD_UNITS_PER_CELL as i64,
+                z: 12 * WORLD_UNITS_PER_CELL as i64,
+                y: 2 * WORLD_UNITS_PER_CELL as i64,
+                entries: Vec::new(),
+                anim_regs: [0; 8],
+                scale: OBJECT_SCALE,
+                face_offset: 0,
+                world_vertices: None,
+                camera_vertices: Some(vec![
+                    [-0.8, -0.8, 6.0],
+                    [0.8, -0.8, 6.0],
+                    [0.8, 0.8, 6.0],
+                    [-0.8, 0.8, 6.0],
+                ]),
+                alpha_override: None,
+                post_cloud,
+            }],
+        };
+        let pre_scene = scene_for_layer(false);
+        let post_scene = scene_for_layer(true);
+        let mut cloud_only_scene = scene_for_layer(false);
+        cloud_only_scene.objects.clear();
+        let cloud_only_passes = [(&terrain, &cloud_only_scene)];
+        let pre_passes = [(&terrain, &pre_scene)];
+        let post_passes = [(&terrain, &post_scene)];
+        let Some(cloud_only_pixels) = render_test_frame_sequence_full(
+            &cloud_only_passes,
+            &palette,
+            false,
+            1,
+            false,
+            0.0,
+            false,
+            Some(&clouds),
+        ) else {
+            return;
+        };
+        let Some(pre_pixels) = render_test_frame_sequence_full(
+            &pre_passes,
+            &palette,
+            false,
+            1,
+            false,
+            0.0,
+            false,
+            Some(&clouds),
+        ) else {
+            return;
+        };
+        let Some(post_pixels) = render_test_frame_sequence_full(
+            &post_passes,
+            &palette,
+            false,
+            1,
+            false,
+            0.0,
+            false,
+            Some(&clouds),
+        ) else {
+            return;
+        };
+        let center = 4 * (32 * 64 + 32);
+        let cloud_only = &cloud_only_pixels[center..center + 4];
+        let pre = &pre_pixels[center..center + 4];
+        let post = &post_pixels[center..center + 4];
+        assert!(
+            cloud_only[0] > 100 && cloud_only[1] > 100 && cloud_only[2] > 100,
+            "cloud-only control must show fog-colored cloud coverage at the probe pixel: {cloud_only:?}"
+        );
+        assert_eq!(
+            post,
+            &[255, 0, 0, 255],
+            "post-cloud ordnance/effect imagery must replace the already-composited cloud layer"
+        );
+        assert_ne!(
+            pre, post,
+            "the pre-cloud control must show the cloud plane blended over the same object"
+        );
+        assert!(
+            pre[1] > 80 && pre[2] > 80,
+            "pre-cloud control should contain strong fog-colored cloud coverage: pre={pre:?} post={post:?}"
         );
     }
 
@@ -1085,6 +1219,8 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             face_offset: 0,
             world_vertices: None,
             camera_vertices: None,
+            alpha_override: None,
+            post_cloud: false,
         }
     }
 
@@ -1290,12 +1426,12 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         };
         let passes = [(&terrain, &scene)];
         let Some(rejected) =
-            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, false)
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, false, None)
         else {
             return;
         };
         let Some(reference) =
-            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, true)
+            render_test_frame_sequence_full(&passes, &palette, false, 4, false, 0.0, true, None)
         else {
             return;
         };

@@ -207,10 +207,8 @@ impl FrameSource for GameApp {
                     }
                 }
                 if gpu_renderer_dirty {
-                    if let Err(error) = config_store::persist_gpu_renderer(
-                        session.renderer_mode == crate::cli_config::RendererMode::Gpu,
-                    ) {
-                        eprintln!("warning: could not write comanche.cfg GPU renderer: {error}");
+                    if let Err(error) = config_store::persist_renderer_mode(session.renderer_mode) {
+                        eprintln!("warning: could not write comanche.cfg renderer: {error}");
                     }
                 }
                 if anti_aliasing_dirty {

@@ -60,7 +60,7 @@ fn mission_scenario_digest(
         height,
         ticks,
         combat,
-        RendererMode::Cpu,
+        RendererMode::CpuOriginal,
     )
         .map(|(sim, frame, ordnance, _)| (sim, frame, ordnance))
 }

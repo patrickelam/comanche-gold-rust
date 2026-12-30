@@ -10,7 +10,8 @@ use super::parallel::{
 };
 use super::sky::{
     inverse_roll_screen_uv, lateral_from_screen_u_q16, oracle_roll_planar_basis,
-    oracle_roll_raster, oracle_sky_row_step, oracle_sky_scanline_geometry, oracle_sky_seed,
+    oracle_roll_raster, oracle_sky_row_step_precision,
+    oracle_sky_scanline_geometry, oracle_sky_seed,
     planar_column_ray, planar_ray_from_lateral_trig, voxel_sky_depth_clear,
 };
 use super::{cos32, sin32, Camera, Frame, POS_FRAC, RenderParams, VoxelRenderTiming};
@@ -106,6 +107,16 @@ fn render_full_impl(
     let setup_start = std::time::Instant::now();
     let width = frame.width as i64;
     let height = frame.height as i64;
+    let projection_width = if params.projection_width > 0 {
+        params.projection_width
+    } else {
+        width
+    };
+    let projection_height = if params.projection_height > 0 {
+        params.projection_height
+    } else {
+        height
+    };
     let viewport_x = if params.viewport_width == 0 { 0 } else { params.viewport_x };
     let viewport_y = if params.viewport_height == 0 { 0 } else { params.viewport_y };
     let viewport_width = if params.viewport_width == 0 { width } else { params.viewport_width };
@@ -129,13 +140,23 @@ fn render_full_impl(
     // consumes the full framebuffer dimensions even when the cockpit world
     // viewport is vertically clipped. Viewport height enters the centered
     // ray seeds below, not the aspect ratio.
-    let projection = crate::camera::presentation_projection(
-        width,
-        height,
-        params.fov_num,
-        params.fov_den,
-        camera.roll,
-    );
+    let projection = if params.enhanced_projection_precision {
+        crate::camera::presentation_projection_enhanced(
+            projection_width,
+            projection_height,
+            params.fov_num,
+            params.fov_den,
+            camera.roll,
+        )
+    } else {
+        crate::camera::presentation_projection(
+            projection_width,
+            projection_height,
+            params.fov_num,
+            params.fov_den,
+            camera.roll,
+        )
+    };
     let terrain_pitch_ca = crate::camera::terrain_pitch_ray_height(
         projection.forward_step,
         params.camera_pitch,
@@ -160,13 +181,14 @@ fn render_full_impl(
         parallel_fill_u8(&mut frame.pixels, 0, parallel);
     }
     if let Some(sky) = sky {
-        let sky_row_step = oracle_sky_row_step(
-            width,
-            height,
-            viewport_width,
+        let sky_row_step = oracle_sky_row_step_precision(
+            projection_width,
+            projection_height,
+            projection_width,
             params.fov_num,
             params.fov_den,
             camera.roll,
+            params.enhanced_projection_precision,
         );
         // Byte decode of voxel_sky_depth_clear (0042de7d): the oracle writes
         // one sheared scanline per accumulator iteration. The group walk's
@@ -176,7 +198,8 @@ fn render_full_impl(
         // including the alternating byte parity - shear with roll instead of
         // staying screen-horizontal. Pixel (x,y) is written by iteration
         // y + leading + 1 - d(x), where d(x) is the carry staircase.
-        let sky_shear_error = oracle_cloud_shear_error(width, height, &projection);
+        let sky_shear_error =
+            oracle_cloud_shear_error(projection_width, projection_height, &projection);
         // DAT_0042988e for this pass is DAT_004298ca + 3*DAT_0042989a:
         // camera_ray_setup runs with DAT_00429932 == 0, and the skyprobe
         // oracle capture verifies 2988e = 8696 = 7472 + 3*408. The earlier
@@ -248,15 +271,15 @@ fn render_full_impl(
         // centers its rays across the shear-extended column span and walks a
         // packed 8.8 framebuffer offset upward by `DAT_004298b6`.
         let roll_raster = oracle_roll_raster(
-            width,
-            height,
+            projection_width,
+            projection_height,
             viewport_width,
             viewport_height,
             &projection,
         );
         let optical_roll_raster = oracle_roll_raster(
-            width,
-            height,
+            projection_width,
+            projection_height,
             viewport_width,
             optical_viewport_height,
             &projection,
@@ -1045,19 +1068,31 @@ fn render_full_impl(
         // pixel of each quad. Both are exactly group_width/2 in zero-based
         // group coordinates.
         let read_offset = group_width / 2;
-        let tangent_quantum = crate::camera::presentation_projection(
-            width,
-            height,
-            params.fov_num,
-            params.fov_den,
-            camera.roll,
-        ).q as i64;
+        let tangent_quantum = if params.enhanced_projection_precision {
+            crate::camera::presentation_projection_enhanced(
+                projection_width,
+                projection_height,
+                params.fov_num,
+                params.fov_den,
+                camera.roll,
+            )
+        } else {
+            crate::camera::presentation_projection(
+                projection_width,
+                projection_height,
+                params.fov_num,
+                params.fov_den,
+                camera.roll,
+            )
+        }
+        .q as i64;
         let sin_yaw = sin32(camera.angle);
         let cos_yaw = cos32(camera.angle);
         let signed_roll = camera.roll as i32;
         let clamped_roll = signed_roll.clamp(-570425344, 570425344);
         let direct_roll = clamped_roll != 0;
-        let roll_composite = crate::poly::roll_composite_transform(width, height, camera.roll);
+        let roll_composite =
+            crate::poly::roll_composite_transform(projection_width, projection_height, camera.roll);
         let center_x = width / 2;
         let center_y = height / 2;
         let base_v_offset_q16 = (camera.horizon as i64 - center_y) << 16;
@@ -1067,16 +1102,18 @@ fn render_full_impl(
         // that accumulator with the byte-decoded sky seed/step so far cloud
         // rows retain fine texture detail instead of collapsing to the
         // coarsest mip.
-        let cloud_sky_step = oracle_sky_row_step(
-            width,
-            height,
-            viewport_width,
+        let cloud_sky_step = oracle_sky_row_step_precision(
+            projection_width,
+            projection_height,
+            projection_width,
             params.fov_num,
             params.fov_den,
             camera.roll,
+            params.enhanced_projection_precision,
         );
         let cloud_centered_ray = terrain_pitch_ca;
-        let cloud_sky_shear = oracle_cloud_shear_error(width, height, &projection);
+        let cloud_sky_shear =
+            oracle_cloud_shear_error(projection_width, projection_height, &projection);
         let (cloud_sky_scanline_count, _) =
             oracle_sky_scanline_geometry(viewport_width, viewport_height, cloud_sky_shear);
         let cloud_sky_seed = oracle_sky_seed(

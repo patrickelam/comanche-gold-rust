@@ -730,6 +730,60 @@ larger integer dead-zone/cliff response is considered. High resolution does
 not create new oracle arithmetic, but it makes the arithmetic's truncation
 error visible at modern pixel scales.
 
+## CPU Enhanced presentation mode
+
+`[enhancements] renderer = cpu-enhanced` is a presentation-only software
+renderer variant. CPU Original remains the canonical oracle implementation:
+it keeps the direct byte-decoded rolled terrain/object/cloud ray seeds and
+all of the quantization behavior described above. CPU Enhanced keeps the
+same indexed software rasterizers and simulation inputs, but changes only
+presentation arithmetic:
+
+- the width-tangent quantum uses the nearest representable value rather
+  than the oracle width floor, avoiding most of the large static focal
+  error at modern non-divisor widths;
+- when camera roll is nonzero, terrain, objects, clouds, celestial imagery,
+  ordnance, precipitation, and flare imagery render without roll into an
+  overscanned scratch frame whose center is the same unpitched projection
+  pivot as the output aperture;
+- the completed indexed world is then mapped into the output viewport by
+  one continuous version of the oracle shear/focal composite;
+- in-cloud/glare whiteout, cockpit art, and HUD drawing remain post-world
+  passes. World-anchored HUD points are projected in the unrolled source
+  space and then receive the same forward composite transform as the
+  framebuffer.
+
+This removes roll-dependent integer cliffs from the direct ray-seed chains
+and keeps terrain, objects, effects, and HUD anchors mutually coherent at
+high resolution. It is not byte-exact oracle rendering: nearest-neighbor
+indexed resampling still aliases, pitch/yaw/terrain-mip quantization still
+exists, and even the continuous oracle shear composite is not exact pinhole
+camera rotation away from its 45-degree fixed point. GPU presentation
+remains the geometrically smooth interactive renderer; CPU Enhanced is the
+higher-precision software presentation option, not a replacement reference
+implementation.
+
+## GPU presentation compositing
+
+The GPU presentation path uses one shared terrain/object depth target, but
+retains the oracle's painter-order effect layers. Terrain, ordinary mission
+objects, and the celestial disc render before the translucent cloud plane;
+ordnance imagery, precipitation, and lens-flare ghosts are marked as
+post-cloud scene parts and render afterward in scene insertion order. The
+celestial card sits fractionally inside the hardware far clip boundary rather
+than exactly at `z == w`; exact-boundary coordinates can be clipped away by
+the hardware pipeline even though the oracle software depth representation
+uses maximum depth for open sky. The sun-glare whiteout is a final world
+postprocess. The cloud plane depth-tests
+against terrain and opaque objects but does not write depth, so post-cloud
+effects are not physically occluded by the translucent plane itself.
+
+This is narrower than the oracle object compositor: the high/low object
+cloud-plane crossover described above remains unimplemented in the GPU path.
+Ordinary object translucency is still grouped with the pre-cloud object pass,
+while the post-cloud split exists specifically to preserve the oracle
+ordnance → precipitation → flare → whiteout ordering.
+
 ## Byte-level projection and trig facts
 
 Confidence: [BYTES] for the instruction dataflow; [INFER] for naming the

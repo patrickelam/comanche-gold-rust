@@ -68,6 +68,16 @@ cargo run -p comanche -- fort-rucker 2
 
 Resizing the window changes presentation scale only. It does not change simulation behavior or the internal mission resolution.
 
+## Interactive renderer
+
+`[enhancements] renderer` selects the interactive world renderer:
+
+- `gpu` (default): hardware presentation, recommended for smooth interactive flight.
+- `cpu`: byte-decoded oracle software renderer, including its integer banking quantization. This remains the canonical reference path for replay/headless validation.
+- `cpu-enhanced`: software indexed renderer with a rounded width-tangent quantum and high-precision overscan roll compositing. It reduces high-resolution banking artifacts but is not byte-exact oracle output.
+
+The Video options page and in-mission VIDEO menu cycle the same setting. Existing legacy `gpu_renderer` booleans are still read when `renderer` is absent.
+
 ## Replay validation
 
 Basic form:
@@ -132,7 +142,7 @@ With `debug-frame`, `--debrief` captures the debrief panel after a latched playe
 Other diagnostic entry points:
 
 - `debug-assets <mission>`: report atmosphere files, archive contents, decoders, placements, and models.
-- `debug-gpu-frame <mission> <ticks> <out.png>`: capture the experimental GPU presentation path.
+- `debug-gpu-frame <mission> <ticks> <out.png>`: capture the GPU world presentation path without the CPU cockpit overlay. Optional key/value flags are `--camera-mode <0..23>`, `--yaw <angle>`, `--pitch <angle>`, and `--weather <1|2>`; angles may be decimal or `0x`-prefixed oracle 32-bit angle units, weather mode 1 is snow, and mode 2 is rain. Example: `debug-gpu-frame C1M1 1 ../analysis/gpu-rain.png --camera-mode 1 --weather 2`.
 - `debug-menu <pff> <record> <out.png|out.ppm>`: capture a menu record.
 - `gamepad-probe [seconds]`: list connected gamepad/joystick/HOTAS devices — numeric id, name, UUID, axis/button counts — then print a live line for every axis motion and button press, identifying the physical `aN`/`bN` element indexes used by `sdl:` bindings. With no argument it runs until `Ctrl+C`; a number exits after that many seconds. The probe is part of the game binary (on Windows PowerShell run it as `.\comanche.exe gamepad-probe`). See [Gamepad controls](controls.md#gamepad) and [joystick setup](joystick-setup.md).
 - `dump-frontend <pff> <outdir>`: dump frontend/menu data for analysis.

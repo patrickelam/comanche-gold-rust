@@ -141,11 +141,18 @@ impl GpuWorldRenderer {
             &mut self.object_scratch,
             &mut self.object_opaque_bytes,
             &mut self.object_translucent_bytes,
+            &mut self.object_post_opaque_bytes,
+            &mut self.object_post_translucent_bytes,
         );
         let opaque_count = (self.object_opaque_bytes.len() / 60) as u32;
         let translucent_count = (self.object_translucent_bytes.len() / 60) as u32;
-        let required_capacity = (self.object_opaque_bytes.len() + self.object_translucent_bytes.len())
-            .max(INITIAL_VERTEX_CAPACITY);
+        let post_opaque_count = (self.object_post_opaque_bytes.len() / 60) as u32;
+        let post_translucent_count = (self.object_post_translucent_bytes.len() / 60) as u32;
+        let required_capacity = (self.object_opaque_bytes.len()
+            + self.object_translucent_bytes.len()
+            + self.object_post_opaque_bytes.len()
+            + self.object_post_translucent_bytes.len())
+        .max(INITIAL_VERTEX_CAPACITY);
         let vertex_slot = if tads_slot {
             &mut self.tads_vertex_buffer
         } else {
@@ -167,14 +174,31 @@ impl GpuWorldRenderer {
         let Some((vertex_buffer, _)) = vertex_slot.as_ref() else {
             return Err("GPU object vertex buffer was not created".to_string());
         };
+        let translucent_offset = self.object_opaque_bytes.len();
+        let post_opaque_offset = translucent_offset + self.object_translucent_bytes.len();
+        let post_translucent_offset = post_opaque_offset + self.object_post_opaque_bytes.len();
         if !self.object_opaque_bytes.is_empty() {
             queue.write_buffer(vertex_buffer, 0, &self.object_opaque_bytes);
         }
         if !self.object_translucent_bytes.is_empty() {
             queue.write_buffer(
                 vertex_buffer,
-                self.object_opaque_bytes.len() as u64,
+                translucent_offset as u64,
                 &self.object_translucent_bytes,
+            );
+        }
+        if !self.object_post_opaque_bytes.is_empty() {
+            queue.write_buffer(
+                vertex_buffer,
+                post_opaque_offset as u64,
+                &self.object_post_opaque_bytes,
+            );
+        }
+        if !self.object_post_translucent_bytes.is_empty() {
+            queue.write_buffer(
+                vertex_buffer,
+                post_translucent_offset as u64,
+                &self.object_post_translucent_bytes,
             );
         }
         let bind_group_slot = if tads_slot {
@@ -240,20 +264,37 @@ impl GpuWorldRenderer {
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_pipeline(&self.terrain_pipeline);
         pass.draw(0..3, 0..1);
-        if opaque_count != 0 || translucent_count != 0 {
+        let any_objects = opaque_count != 0
+            || translucent_count != 0
+            || post_opaque_count != 0
+            || post_translucent_count != 0;
+        if any_objects {
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            if opaque_count != 0 {
-                pass.set_pipeline(&self.object_opaque_pipeline);
-                pass.draw(0..opaque_count, 0..1);
-            }
-            if translucent_count != 0 {
-                pass.set_pipeline(&self.object_transparent_pipeline);
-                pass.draw(opaque_count..opaque_count + translucent_count, 0..1);
-            }
+        }
+        if opaque_count != 0 {
+            pass.set_pipeline(&self.object_opaque_pipeline);
+            pass.draw(0..opaque_count, 0..1);
+        }
+        if translucent_count != 0 {
+            pass.set_pipeline(&self.object_transparent_pipeline);
+            pass.draw(opaque_count..opaque_count + translucent_count, 0..1);
         }
         if clouds.is_some_and(|clouds| clouds.altitude != 0 && !clouds.mips.is_empty()) {
             pass.set_pipeline(&self.cloud_pipeline);
             pass.draw(0..3, 0..1);
+        }
+        let first_post_opaque = opaque_count + translucent_count;
+        if post_opaque_count != 0 {
+            pass.set_pipeline(&self.object_opaque_pipeline);
+            pass.draw(first_post_opaque..first_post_opaque + post_opaque_count, 0..1);
+        }
+        if post_translucent_count != 0 {
+            let first_post_translucent = first_post_opaque + post_opaque_count;
+            pass.set_pipeline(&self.object_transparent_pipeline);
+            pass.draw(
+                first_post_translucent..first_post_translucent + post_translucent_count,
+                0..1,
+            );
         }
         if !tads_slot && scene.sun_glare_level > 0 {
             pass.set_pipeline(&self.glare_pipeline);

@@ -262,9 +262,13 @@ pub(crate) fn push_object_vertices(
     scratch: &mut GpuObjectScratch,
     opaque: &mut Vec<u8>,
     translucent: &mut Vec<u8>,
+    post_opaque: &mut Vec<u8>,
+    post_translucent: &mut Vec<u8>,
 ) {
     opaque.clear();
     translucent.clear();
+    post_opaque.clear();
+    post_translucent.clear();
     let focal_x = scene.zoom_focal_scale.max(0.1);
     let focal_y = focal_x * (viewport_width.max(1.0) / viewport_height.max(1.0));
     for part in &scene.objects {
@@ -355,7 +359,9 @@ pub(crate) fn push_object_vertices(
             let texture_rect = atlas.ensure_face(queue, model_rc, face_index);
             let hi_filter = face.flags & (1 << 7) != 0 && texture_rect.is_some();
             let color_index = face_color_index(face, palette);
-            let alpha = if hi_filter {
+            let alpha = if let Some(alpha_override) = part.alpha_override {
+                alpha_override
+            } else if hi_filter {
                 0.35
             } else {
                 match face.flags & ((1 << 9) | (1 << 10)) {
@@ -377,10 +383,13 @@ pub(crate) fn push_object_vertices(
             // not alpha coverage. Hardware depth must still be written for
             // those opaque vehicle/building panels. True transparent/filter
             // families are hi-color 0x80 plus the 0x100/0x200/0x400 classes.
-            let vertex_target = if hi_filter || face.flags & ((1 << 8) | (1 << 9) | (1 << 10)) != 0 {
-                &mut *translucent
-            } else {
-                &mut *opaque
+            let transparent_family =
+                hi_filter || face.flags & ((1 << 8) | (1 << 9) | (1 << 10)) != 0;
+            let vertex_target = match (part.post_cloud, transparent_family) {
+                (false, false) => &mut *opaque,
+                (false, true) => &mut *translucent,
+                (true, false) => &mut *post_opaque,
+                (true, true) => &mut *post_translucent,
             };
             let double_sided = face.flags & (1 << 6) != 0;
             let mut source_positions = [[0.0; 3]; 3];

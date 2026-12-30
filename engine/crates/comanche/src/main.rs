@@ -195,9 +195,39 @@ fn main() {
                 .get(4)
                 .map(|s| s.as_str())
                 .unwrap_or("work/comanche-gpu-frame.png");
-            if let Err(error) =
-                debug_tools::debug_gpu_frame(&mut assets, mission_stem, 640, 480, ticks, out)
-            {
+            let parse_u32 = |text: &str| {
+                text.strip_prefix("0x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| text.parse().ok())
+            };
+            let mut camera_mode = None;
+            let mut camera_yaw = None;
+            let mut camera_pitch = None;
+            let mut weather_mode = None;
+            let mut option_index = 5;
+            while option_index + 1 < args.len() {
+                let value = &args[option_index + 1];
+                match args[option_index].as_str() {
+                    "--camera-mode" => camera_mode = parse_u32(value).map(|mode| mode as u8),
+                    "--yaw" => camera_yaw = parse_u32(value),
+                    "--pitch" => camera_pitch = parse_u32(value).map(|pitch| pitch as i32),
+                    "--weather" => weather_mode = value.parse().ok(),
+                    _ => {}
+                }
+                option_index += 2;
+            }
+            if let Err(error) = debug_tools::debug_gpu_frame(
+                &mut assets,
+                mission_stem,
+                640,
+                480,
+                ticks,
+                out,
+                camera_mode,
+                camera_yaw,
+                camera_pitch,
+                weather_mode,
+            ) {
                 eprintln!("debug-gpu-frame: {error}");
                 std::process::exit(2);
             }

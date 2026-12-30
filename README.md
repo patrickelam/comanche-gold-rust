@@ -26,8 +26,8 @@ The retail executable is used only as a behavior reference during development. I
 
 - Loads retail missions, terrain, objects, triggers, audio, HUD, cockpit art, and MFDs.
 - Deterministic 60 Hz simulation with replay-based validation.
-- Software voxel/polygon renderer used as the validation reference.
-- Optional experimental GPU renderer.
+- Software voxel/polygon renderer used as the oracle validation reference.
+- GPU renderer enabled by default for interactive presentation, with byte-faithful CPU Original and higher-precision CPU Enhanced software modes.
 - Higher internal resolutions, window scaling, configurable keyboard controls, and gamepad support.
 - Optional tuning for health, ammo, detection range, weapon availability, and enemy density.
 - Optional gameplay enhancements for the cannon, rockets, Hellfires, and flyable aircraft roster.

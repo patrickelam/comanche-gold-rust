@@ -33,9 +33,10 @@
 //! - VIDEO (BAR6): the oracle's live `|Y.0` Full Screen toggle and `|L+6`
 //!   cyclic gamma row, plus the resolution row - the oracle's `|Z=n`
 //!   variable write that rebuilds the framebuffer/cockpit allocations
-//!   mid-flight and persists the chosen geometry. A host-only GPU Renderer
-//!   row switches the presentation backend live and persists the same
-//!   `[enhancements] gpu_renderer` preference as the frontend Video page.
+//!   mid-flight and persists the chosen geometry. A host-only Renderer row
+//!   cycles CPU Original, CPU Enhanced, and GPU presentation live and
+//!   persists the same `[enhancements] renderer` preference as the frontend
+//!   Video page.
 //!   Host-only terrain/object distance rows mirror the frontend Video
 //!   enhancement levels and apply their presentation-only visibility scaling
 //!   immediately.
@@ -160,10 +161,10 @@ pub enum PauseCommand {
     /// bank's gamma index 0..=6; the host applies it to the presented
     /// palette.
     AdjustGamma(bool),
-    /// Host-only BAR6 renderer-backend row. GPU/CPU selection is live
-    /// presentation state and is persisted through `[enhancements]` by the
-    /// host shell.
-    ToggleGpuRenderer,
+    /// Host-only BAR6 renderer-backend row. CPU Original/CPU Enhanced/GPU
+    /// selection is live presentation state and is persisted through
+    /// `[enhancements]` by the host shell.
+    CycleRenderer,
     /// Host-only BAR6 MSAA row. The hardware world renderer rebuilds at the
     /// newly selected sample count on the next presented frame and persists
     /// through `[enhancements]`.
@@ -257,7 +258,7 @@ impl PauseCommand {
             | Self::ToggleCyclicLimit
             | Self::ToggleSeeBladesFromInside
             | Self::ToggleFullScreen
-            | Self::ToggleGpuRenderer
+            | Self::CycleRenderer
             | Self::ToggleFxaa
             | Self::ToggleCheat(_) => Some(self),
             _ => None,
@@ -301,9 +302,9 @@ pub struct OptionsState {
     pub fullscreen: bool,
     /// Oracle `L`: the runtime video-variable bank's gamma index, 0..=6.
     pub gamma_index: u8,
-    /// Host-only presentation backend selection shown by the GPU Renderer
-    /// row. This is not an oracle menu variable.
-    pub gpu_renderer: bool,
+    /// Host-only presentation backend selection shown by the Renderer row.
+    /// This is not an oracle menu variable.
+    pub renderer_mode: crate::config_store::RendererMode,
     /// Host-only MSAA mode shown by the MSAA row, plus the adapter-visible
     /// choices for the active presentation format. These are not oracle menu
     /// variables.
@@ -426,7 +427,7 @@ fn always_enabled(_: &OptionsState) -> bool {
 /// Hardware anti-aliasing controls exist only while the GPU presentation
 /// backend is active. They stay visible but disabled on the CPU backend.
 fn gpu_renderer_only(options: &OptionsState) -> bool {
-    options.gpu_renderer
+    options.renderer_mode == crate::config_store::RendererMode::Gpu
 }
 
 /// MSAA is useful only when the active adapter exposes at least one
@@ -616,7 +617,7 @@ const VIDEO_ITEMS: &[BarItem] = &[
     item("Full Screen", "FSCR", PauseCommand::ToggleFullScreen),
     item("Gamma (+/-)", "GAMA", PauseCommand::AdjustGamma(true)),
     item("Resolution", "VRES", PauseCommand::AdjustResolution(true)),
-    item("GPU Renderer", "GPUR", PauseCommand::ToggleGpuRenderer),
+    item("Renderer", "REND", PauseCommand::CycleRenderer),
     BarItem {
         label: "MSAA",
         token: "MSAA",
@@ -1475,7 +1476,7 @@ fn option_state_text(command: PauseCommand, options: &OptionsState) -> Option<(S
         )),
         PauseCommand::ToggleFullScreen => Some(onoff(options.fullscreen)),
         PauseCommand::AdjustGamma(_) => Some(level(options.gamma_index)),
-        PauseCommand::ToggleGpuRenderer => Some(onoff(options.gpu_renderer)),
+        PauseCommand::CycleRenderer => Some((options.renderer_mode.label().to_string(), true)),
         PauseCommand::AdjustMsaa(_) => {
             let mode = options
                 .gpu_msaa
@@ -1584,7 +1585,7 @@ mod tests {
             resolution_height: 400,
             fullscreen: false,
             gamma_index: GAMMA_INDEX_DEFAULT,
-            gpu_renderer: false,
+            renderer_mode: crate::config_store::RendererMode::CpuOriginal,
             gpu_msaa: crate::config_store::GpuMsaaMode::Off,
             msaa_2x_supported: false,
             msaa_4x_supported: true,
@@ -2074,8 +2075,8 @@ mod tests {
             "BAR2 sound row routes to the persisted G control"
         );
         assert_eq!(
-            overlay.dispatch.lookup("GPUR"),
-            Some(&PauseCommand::ToggleGpuRenderer),
+            overlay.dispatch.lookup("REND"),
+            Some(&PauseCommand::CycleRenderer),
             "the host-only BAR6 renderer row dispatches through the same table"
         );
     }
@@ -2213,7 +2214,7 @@ mod tests {
             resolution_height: 400,
             fullscreen: false,
             gamma_index: GAMMA_INDEX_DEFAULT,
-            gpu_renderer: true,
+            renderer_mode: crate::config_store::RendererMode::Gpu,
             gpu_msaa: crate::config_store::GpuMsaaMode::X2,
             msaa_2x_supported: true,
             msaa_4x_supported: true,
@@ -2260,9 +2261,23 @@ mod tests {
             Some(("6".to_string(), true))
         );
         assert_eq!(
-            option_state_text(PauseCommand::ToggleGpuRenderer, &options),
-            Some(("ON".to_string(), true))
+            option_state_text(PauseCommand::CycleRenderer, &options),
+            Some(("GPU".to_string(), true))
         );
+        for (mode, label) in [
+            (crate::config_store::RendererMode::CpuOriginal, "CPU (Original)"),
+            (crate::config_store::RendererMode::CpuEnhanced, "CPU Enhanced"),
+        ] {
+            let cpu_options = OptionsState {
+                renderer_mode: mode,
+                ..options
+            };
+            assert_eq!(
+                option_state_text(PauseCommand::CycleRenderer, &cpu_options),
+                Some((label.to_string(), true)),
+                "every renderer mode is an active tri-state value, not a disabled boolean state"
+            );
+        }
         assert_eq!(option_state_text(PauseCommand::Resume, &options), None);
     }
 }

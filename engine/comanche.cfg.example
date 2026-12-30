@@ -130,9 +130,10 @@ invert_roll = false
 invert_yaw = false
 
 [enhancements]
-# Host enhancements - every key defaults to stock oracle behavior. These are
-# not retail features. Oracle replays and mapped-field comparisons run stock
-# unless enhancement behavior is explicitly requested for that replay.
+# Host enhancements. Gameplay and render-distance enhancements default to
+# stock oracle behavior; the GPU presentation backend defaults on for new
+# installations. Oracle replays and mapped-field comparisons run stock unless
+# enhancement behavior is explicitly requested for that replay.
 # enhanced_rockets: adds a bounded rocket launch-aim offset (±1.5° pitch,
 # ±0.5° yaw) refreshed every four ticks, solves that aim from the actual next
 # launch rail, and launches on the fire-control solution. The rocket I-beam
@@ -166,10 +167,20 @@ object_distance = 0
 # read it as a migration source when either new key is absent, but new
 # configurations should use terrain_distance/object_distance instead.
 #enhanced_render_distance = 0
-# Experimental hardware world renderer. CPU rendering remains the default
-# and the canonical renderer for replay/headless validation.
-gpu_renderer = false
-# MSAA mode for the experimental hardware world renderer: off, 2x, or 4x.
+# Interactive world renderer: gpu, cpu, or cpu-enhanced. GPU is the
+# preferred default for new installations. `cpu` is the byte-decoded oracle
+# reference renderer, including its integer quantization and banking
+# artifacts. `cpu-enhanced` keeps the software/indexed renderer but rounds
+# the width tangent quantum, renders banked frames through an overscanned
+# unrolled source, and applies a higher-precision oracle shear/focal
+# composite; it is smoother at modern resolutions but is not byte-exact.
+# CPU Original remains canonical for replay/headless validation regardless
+# of this interactive presentation choice.
+renderer = gpu
+# Legacy hardware-renderer boolean. Existing configurations are still read
+# when `renderer` is absent: false selects CPU Original and true selects GPU.
+#gpu_renderer = true
+# MSAA mode for the hardware world renderer: off, 2x, or 4x.
 # Unsupported sample counts fall back to the nearest mode the display
 # adapter and surface format support.
 gpu_msaa = off

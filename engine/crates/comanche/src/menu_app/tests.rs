@@ -1608,9 +1608,19 @@ use super::*;
             .expect("terrain distance row");
         assert!(terrain.0.contains("OFF"), "row shows OFF: {}", terrain.0);
 
-        // GPU rendering and its independent MSAA/FXAA rows are Video menu
-        // entries. While the CPU renderer is selected the AA rows remain
-        // visible in the disabled markup and reject activation.
+        // Renderer selection and its independent MSAA/FXAA rows are Video
+        // menu entries. GPU is the shipping default; first cycle to CPU
+        // Original so the disabled AA-row contract remains covered.
+        assert_eq!(
+            app.enhancements.renderer_mode,
+            config_store::RendererMode::Gpu
+        );
+        app.options_selected = 6; // Renderer
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(
+            app.enhancements.renderer_mode,
+            config_store::RendererMode::CpuOriginal
+        );
         app.options_page = OptionsPage::Video;
         let rows = app.options_record_lines();
         let msaa_row = rows
@@ -1630,11 +1640,20 @@ use super::*;
         app.advance(&key_tap(Key::ArrowRight));
         assert!(!app.enhancements.gpu_fxaa);
 
-        // They default off and are resolved at mission construction; the
-        // legacy boolean MSAA key migrates to the new mode key.
-        app.options_selected = 6; // GPU Renderer
+        // MSAA/FXAA default off and are resolved at mission construction;
+        // the legacy boolean MSAA key migrates to the new mode key. The
+        // renderer row cycles CPU Original -> CPU Enhanced -> GPU.
+        app.options_selected = 6; // Renderer
         app.advance(&key_tap(Key::ArrowRight));
-        assert!(app.enhancements.gpu_renderer);
+        assert_eq!(
+            app.enhancements.renderer_mode,
+            config_store::RendererMode::CpuEnhanced
+        );
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(
+            app.enhancements.renderer_mode,
+            config_store::RendererMode::Gpu
+        );
         app.gpu_capabilities.msaa_2x = false;
         app.gpu_capabilities.msaa_4x = false;
         let rows = app.options_record_lines();
@@ -1669,11 +1688,14 @@ use super::*;
         app.advance(&key_tap(Key::ArrowRight));
         assert!(app.enhancements.gpu_fxaa);
         let text = std::fs::read_to_string(&cfg).expect("GPU rows must persist");
-        assert!(text.contains("gpu_renderer = true"), "{text}");
+        assert!(text.contains("renderer = gpu"), "{text}");
         assert!(text.contains("gpu_msaa = 4x"), "{text}");
         assert!(text.contains("gpu_fxaa = true"), "{text}");
         app.enter_options(Some(MenuScreen::Main));
-        assert!(app.enhancements.gpu_renderer);
+        assert_eq!(
+            app.enhancements.renderer_mode,
+            config_store::RendererMode::Gpu
+        );
         assert_eq!(app.enhancements.gpu_msaa, config_store::GpuMsaaMode::X4);
         assert!(app.enhancements.gpu_fxaa);
 

@@ -180,6 +180,26 @@ impl WeatherSystem {
             .map(|particle| (particle.x, particle.z, particle.alt))
     }
 
+    /// Palette byte selected for the active precipitation mode. Disabled and
+    /// unrecognized modes have no presentable color.
+    pub fn active_color(&self) -> Option<u8> {
+        match self.mode {
+            MODE_SNOW => Some(self.colors.snow),
+            MODE_RAIN => Some(self.colors.rain),
+            _ => None,
+        }
+    }
+
+    /// Exact visibility-frustum forward depth for one active particle. This
+    /// exposes the same dword depth that selects the oracle painter size tier
+    /// without exposing the private parallel-array particle representation.
+    pub fn particle_forward_depth(&self, index: usize, cam: &PolyCamera) -> Option<i32> {
+        self.particles
+            .get(index)
+            .filter(|_| index < self.active_count)
+            .and_then(|particle| visibility_forward(particle, cam))
+    }
+
     /// Per-simulation-tick movement, oracle call site `00450a07` into
     /// `00457860`. Both modes add `wind_x << 7` to x, subtract
     /// `wind_z << 7` from z, and subtract the mode fall step from altitude.
@@ -465,14 +485,14 @@ fn write_blend(frame: &mut Frame, index: usize, color: u8, table: &[u8]) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnowTier {
+pub enum SnowTier {
     NearCross,
     Solid,
     SingleBlend,
     DoubleBlend,
 }
 
-fn snow_tier(forward_depth: i32) -> SnowTier {
+pub fn snow_tier(forward_depth: i32) -> SnowTier {
     if forward_depth <= feet(8) as i32 {
         SnowTier::NearCross
     } else if forward_depth <= feet(14) as i32 {
@@ -512,13 +532,13 @@ fn draw_snow(frame: &mut Frame, center: usize, forward_depth: i32, color: u8, ta
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RainTier {
+pub enum RainTier {
     NearStreak,
     MiddleThree,
     FarTwo,
 }
 
-fn rain_tier(forward_depth: i32) -> RainTier {
+pub fn rain_tier(forward_depth: i32) -> RainTier {
     if forward_depth <= feet(12) as i32 {
         RainTier::NearStreak
     } else if forward_depth <= feet(20) as i32 {

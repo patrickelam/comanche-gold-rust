@@ -39,6 +39,43 @@ pub(crate) fn render_scene_offscreen(
     clouds: Option<&cg_render::CloudLayer>,
     palette: &[[u8; 3]; 256],
 ) -> Result<Vec<u8>, String> {
+    render_scene_offscreen_viewport(
+        width,
+        height,
+        terrain,
+        scene,
+        clouds,
+        palette,
+        GpuWorldViewport {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            surface_width: width,
+            surface_height: height,
+            source_x: 0,
+            source_y: 0,
+            source_width: width as i32,
+            source_height: height as i32,
+        },
+        0.0,
+    )
+}
+
+/// Render one extracted mission world through an explicit source aperture.
+/// This mirrors interactive cockpit presentation, where the world viewport is
+/// often shorter than the indexed framebuffer rather than the full target.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_scene_offscreen_viewport(
+    width: u32,
+    height: u32,
+    terrain: &Terrain,
+    scene: &GpuScene,
+    clouds: Option<&cg_render::CloudLayer>,
+    palette: &[[u8; 3]; 256],
+    viewport: GpuWorldViewport,
+    aperture_center_offset_ndc: f32,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("offscreen GPU frame dimensions must be nonzero".to_string());
     }
@@ -91,19 +128,8 @@ pub(crate) fn render_scene_offscreen(
         &queue,
         &mut encoder,
         &target,
-        GpuWorldViewport {
-            x: 0,
-            y: 0,
-            width,
-            height,
-            surface_width: width,
-            surface_height: height,
-            source_x: 0,
-            source_y: 0,
-            source_width: width as i32,
-            source_height: height as i32,
-        },
-        0.0,
+        viewport,
+        aperture_center_offset_ndc,
         terrain,
         scene,
         clouds,

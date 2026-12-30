@@ -1,6 +1,6 @@
 use super::parallel::parallel_independent;
 use super::sky::{
-    lateral_from_screen_u_q16, oracle_roll_raster, oracle_sky_row_step,
+    lateral_from_screen_u_q16, oracle_roll_raster, oracle_sky_row_step_precision,
     planar_ray_from_lateral_trig,
 };
 use super::{cos32, sin32, Camera, Frame, POS_FRAC, RenderParams};
@@ -83,6 +83,16 @@ pub(crate) fn render_cloud_plane_oracle(
 ) {
     let width = frame.width as i64;
     let height = frame.height as i64;
+    let projection_width = if params.projection_width > 0 {
+        params.projection_width
+    } else {
+        width
+    };
+    let projection_height = if params.projection_height > 0 {
+        params.projection_height
+    } else {
+        height
+    };
     if width <= 0 || height <= 0 || clouds.altitude == 0 || clouds.mips.is_empty() {
         return;
     }
@@ -172,8 +182,14 @@ pub(crate) fn render_cloud_plane_oracle(
     let top_limit = (viewport_y as i32).wrapping_mul(row_pitch);
     let mut row_cursor = bottom_limit.wrapping_add(viewport_x as i32);
 
-    let shear_error = oracle_cloud_shear_error(width, height, projection);
-    let roll_raster = oracle_roll_raster(width, height, viewport_width, viewport_height, projection);
+    let shear_error = oracle_cloud_shear_error(projection_width, projection_height, projection);
+    let roll_raster = oracle_roll_raster(
+        projection_width,
+        projection_height,
+        viewport_width,
+        viewport_height,
+        projection,
+    );
     let cb94 = ((viewport_width as u32) >> viewport_width_shift) as i32;
     let shear_product =
         (cb94.wrapping_shl(shear_product_shift) as i64) * shear_error as i64;
@@ -193,13 +209,14 @@ pub(crate) fn render_cloud_plane_oracle(
     let leading_rows_initial = leading_shear_rows;
     let row_cursor_initial = row_cursor;
 
-    let sky_step = oracle_sky_row_step(
-        width,
-        height,
-        viewport_width,
+    let sky_step = oracle_sky_row_step_precision(
+        projection_width,
+        projection_height,
+        projection_width,
         params.fov_num,
         params.fov_den,
         camera.roll,
+        params.enhanced_projection_precision,
     ) as i32;
     let vertical_seed_count =
         shear_rows.wrapping_add(viewport_height as i32).wrapping_add(10);

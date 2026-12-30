@@ -58,6 +58,29 @@ pub fn rolled_projection_coefficients_zoom(
     )
 }
 
+/// CPU Enhanced counterpart of [`rolled_projection_coefficients_zoom`].
+/// The projection focal chain uses the rounded horizontal tangent quantum;
+/// the roll shear pair remains the byte-decoded projection-site pair for
+/// callers that need direct-roll object rendering. The enhanced mission
+/// compositor ordinarily passes zero roll here and applies
+/// [`high_precision_roll_composite_transform`] to the completed world.
+pub fn rolled_projection_coefficients_zoom_enhanced(
+    viewport_width: i64,
+    viewport_height: i64,
+    fov_num: u32,
+    fov_den: u32,
+    roll: u32,
+) -> (i64, i64, i32, i32) {
+    let projection = crate::camera::presentation_projection_enhanced(viewport_width, viewport_height, fov_num, fov_den, roll);
+    let (shear_a, shear_b) = roll_shear_coefficients(viewport_width, viewport_height, roll);
+    (
+        projection.kx as i64,
+        projection.ky as i64,
+        shear_a,
+        shear_b,
+    )
+}
+
 #[inline]
 fn imul_pair_i32(first: i32, second: i32) -> (i32, i32) {
     let product = first as i64 * second as i64;
@@ -261,6 +284,50 @@ pub fn roll_composite_transform(viewport_width: i64, viewport_height: i64, roll:
 
     // Inverse of a determinant-1 matrix is its adjugate; the integer
     // truncation residue in det is divided back out for accuracy.
+    let determinant = ((fwd_00 * fwd_11) - (fwd_01 * fwd_10)) >> 30;
+    let determinant = determinant.max(1);
+    let inv = [
+        (fwd_11 << 30) / determinant,
+        ((-fwd_01) << 30) / determinant,
+        ((-fwd_10) << 30) / determinant,
+        (fwd_00 << 30) / determinant,
+    ];
+    RollComposite {
+        fwd: [fwd_00, fwd_01, fwd_10, fwd_11],
+        inv,
+    }
+}
+
+/// Higher-precision form of the oracle shear/focal composite used by CPU
+/// Enhanced. This is intentionally not byte-exact oracle arithmetic: the
+/// byte-decoded renderer rounds the secant, tangent, shear constants, and
+/// intermediate products through integer cliffs. Those cliffs are negligible
+/// at native-resolution pixels but become multi-pixel discontinuities at
+/// modern internal resolutions. The continuous form preserves the oracle's
+/// shear/focal geometry while removing those intermediate quantization
+/// steps. It still is not exact pinhole rotation except at the oracle's
+/// 45-degree fixed point.
+pub fn high_precision_roll_composite_transform(roll: u32) -> RollComposite {
+    let (sin30, cos30) = roll_sin_cos30(roll);
+    let cos30 = cos30.max(1);
+    // Oracle-shaped continuous shear rates in 2.30:
+    //   vertical rate   = sin(roll)·sqrt(2)/2
+    //   horizontal rate = sin(roll)·sqrt(2)
+    // These are the unrounded limits of the byte-decoded aspect-unity chains.
+    const INV_SQRT2_Q30: i64 = 759_250_125; // round(sqrt(1/2) * 2^30)
+    const SQRT2_Q30: i64 = 1_518_500_250; // round(sqrt(2) * 2^30)
+    let shear_a_2_30 = (sin30 * INV_SQRT2_Q30) >> 30;
+    let shear_b_2_30 = (sin30 * SQRT2_Q30) >> 30;
+    // Continuous secant in 2.30. Roll is clamped well away from ±90 degrees,
+    // so the positive reciprocal cannot overflow i64 in the intermediate
+    // numerator.
+    let sec30 = (1i64 << 60) / cos30;
+    let one_2_30 = 1i64 << 30;
+    let shear_product = (shear_a_2_30 * shear_b_2_30) >> 30;
+    let fwd_00 = (sec30 * (one_2_30 - shear_product)) >> 30;
+    let fwd_01 = -((shear_b_2_30 * cos30) >> 30);
+    let fwd_10 = (shear_a_2_30 * sec30) >> 30;
+    let fwd_11 = cos30;
     let determinant = ((fwd_00 * fwd_11) - (fwd_01 * fwd_10)) >> 30;
     let determinant = determinant.max(1);
     let inv = [

@@ -22,7 +22,7 @@ pub mod voxel;
 pub mod weather;
 pub mod world_load;
 
-pub use camera::{normalized_terrain_depth, object_depth_scale_normalized, oracle_projection, OracleProjection, ORACLE_FORWARD_STEP};
+pub use camera::{normalized_terrain_depth, object_depth_scale_normalized, object_depth_scale_normalized_enhanced, oracle_projection, OracleProjection, ORACLE_FORWARD_STEP};
 pub use palette::{
     adapt_color, adapt_palette, build_palette_adaptation_tables, build_palette_blend_table,
     build_primary_shade_table, build_secondary_shade_table, insert_protected_sky_ramp,
@@ -42,11 +42,11 @@ pub use text::{
     draw_glyph_indexed, draw_text, draw_text_baseline, draw_text_baseline_indexed,
     draw_text_indexed, measure_text, TextCursor, TextError,
 };
-pub use voxel::{object_delta32, object_position32, render, render_full, render_full_profiled, render_full_profiled_with_pre_terrain, render_full_serial, render_full_serial_profiled, rotate_crop_frame, rotate_frame, roll_overscan_size, shear_roll_forward_point, shear_roll_frame, sin32 as voxel_sin, cos32 as voxel_cos, Camera, Frame, RenderParams, VoxelRenderTiming, POS_FRAC, OBJECT_WORLD_WRAP};
+pub use voxel::{object_delta32, object_position32, render, render_full, render_full_profiled, render_full_profiled_with_pre_terrain, render_full_serial, render_full_serial_profiled, rotate_crop_frame, rotate_frame, roll_overscan_size, roll_overscan_viewport_geometry, shear_roll_forward_point, shear_roll_frame, shear_roll_viewport_into, sin32 as voxel_sin, cos32 as voxel_cos, Camera, Frame, RenderParams, VoxelRenderTiming, POS_FRAC, OBJECT_WORLD_WRAP};
 pub use weather::{
-    particle_count as weather_particle_count, VisualRng as WeatherVisualRng, WeatherColors,
-    WeatherSystem, WeatherViewport, RAIN_FALL_STEP, RAIN_RGB, SNOW_FALL_STEP, SNOW_RGB,
-    VISUAL_RNG_SEED,
+    particle_count as weather_particle_count, rain_tier, snow_tier, RainTier, SnowTier,
+    VisualRng as WeatherVisualRng, WeatherColors, WeatherSystem, WeatherViewport,
+    RAIN_FALL_STEP, RAIN_RGB, SNOW_FALL_STEP, SNOW_RGB, VISUAL_RNG_SEED, WEATHER_NEAR_DEPTH,
     WEATHER_PARTICLE_CAPACITY, WEATHER_PARTICLE_COUNT_SMALL,
 };
 pub use world_load::{

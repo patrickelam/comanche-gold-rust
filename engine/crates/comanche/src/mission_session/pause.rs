@@ -195,20 +195,17 @@ impl MissionSession {
                     crate::cli_config::cycle_resolution_option(self.configured_resolution, forward);
                 self.video_config_dirty = true;
             }
-            bar0::PauseCommand::ToggleGpuRenderer => {
+            bar0::PauseCommand::CycleRenderer => {
                 // Host-only BAR6 presentation write: the backend changes at
                 // the next render boundary without rebuilding the mission.
-                // Dropping the GPU renderer on the CPU path releases its
+                // Dropping the GPU renderer on a CPU path releases its
                 // mission-specific textures; switching back performs a fresh
                 // synchronous upload. In single player the shell excludes
                 // that upload interval from simulation time so the fixed
                 // timestep does not fast-forward afterward. Networked sessions
                 // keep normal time; this pause request is single-player-only
                 // presentation behavior.
-                self.renderer_mode = match self.renderer_mode {
-                    RendererMode::Cpu => RendererMode::Gpu,
-                    RendererMode::Gpu => RendererMode::Cpu,
-                };
+                self.renderer_mode = self.renderer_mode.cycle(true);
                 if self.renderer_mode == RendererMode::Gpu {
                     self.gpu_fallback_reported = false;
                     self.presentation_time_pause_pending =
@@ -368,7 +365,7 @@ impl MissionSession {
             resolution_height: self.configured_resolution.1,
             fullscreen: bar0::fullscreen_requested(),
             gamma_index: bar0::gamma_index(),
-            gpu_renderer: self.renderer_mode == RendererMode::Gpu,
+            renderer_mode: self.renderer_mode,
             gpu_msaa: self.gpu_msaa,
             msaa_2x_supported: self.gpu_capabilities.msaa_2x,
             msaa_4x_supported: self.gpu_capabilities.msaa_4x,

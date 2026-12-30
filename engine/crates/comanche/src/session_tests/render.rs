@@ -509,7 +509,7 @@ fn cpu_object_pass_consumes_remote_player_lane_efams() {
 #[test]
 fn gpu_renderer_mode_preserves_scripted_sim_while_overlay_frame_differs() {
     let Some(cpu) =
-        mission_scenario_digest_with_renderer("C1M2", 640, 480, 60, true, RendererMode::Cpu)
+        mission_scenario_digest_with_renderer("C1M2", 640, 480, 60, true, RendererMode::CpuOriginal)
     else {
         return;
     };
@@ -542,6 +542,60 @@ fn gpu_renderer_mode_preserves_scripted_sim_while_overlay_frame_differs() {
 }
 
 #[test]
+fn cpu_enhanced_banked_render_uses_deterministic_overscan_compositing() {
+    let Some(mut vfs) = regression_asset_vfs() else {
+        return;
+    };
+    let width = 640usize;
+    let height = 480usize;
+    let roll = 0x1000_0000u32 as i32;
+    let mut build = |renderer_mode| {
+        let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", width, height);
+        session.renderer_mode = renderer_mode;
+        session.view.roll = roll;
+        session
+    };
+    let mut original = build(RendererMode::CpuOriginal);
+    let mut enhanced = build(RendererMode::CpuEnhanced);
+    let mut enhanced_repeat = build(RendererMode::CpuEnhanced);
+
+    let mut original_indexed = vec![0u8; width * height];
+    original.render(&mut original_indexed);
+    let mut enhanced_indexed = vec![0u8; width * height];
+    enhanced.render(&mut enhanced_indexed);
+    let mut enhanced_repeat_indexed = vec![0u8; width * height];
+    enhanced_repeat.render(&mut enhanced_repeat_indexed);
+
+    assert_eq!(
+        (original.enhanced_roll_frame.width, original.enhanced_roll_frame.height),
+        (1, 1),
+        "CPU Original must never allocate or populate the enhanced overscan frame"
+    );
+    assert!(
+        enhanced.enhanced_roll_frame.width > width && enhanced.enhanced_roll_frame.height > height,
+        "banked CPU Enhanced rendering must use an overscanned unrolled source frame; source={}x{} output={width}x{height}",
+        enhanced.enhanced_roll_frame.width,
+        enhanced.enhanced_roll_frame.height
+    );
+    let _ = session_frame_digest(&original, &original_indexed);
+    assert_eq!(
+        session_frame_digest(&enhanced, &enhanced_indexed),
+        session_frame_digest(&enhanced_repeat, &enhanced_repeat_indexed),
+        "fresh identical CPU Enhanced sessions must composite identical banked frames"
+    );
+    let finite_depth = enhanced
+        .frame
+        .depth
+        .iter()
+        .filter(|depth| **depth != u32::MAX)
+        .count();
+    assert!(
+        finite_depth > width * height / 10,
+        "the compositor must carry substantial world depth into the output frame; finite_depth={finite_depth}"
+    );
+}
+
+#[test]
 fn gpu_direct_target_box_uses_live_position_without_changing_cpu_or_memory_semantics() {
     let cached = (10, 20, 30);
     let live = (110, 120, 130);
@@ -551,7 +605,7 @@ fn gpu_direct_target_box_uses_live_position_without_changing_cpu_or_memory_seman
         "GPU direct-lock presentation tracks the same live object position as the GPU world"
     );
     assert_eq!(
-        hud_target_position_for_renderer(RendererMode::Cpu, false, cached, live),
+        hud_target_position_for_renderer(RendererMode::CpuOriginal, false, cached, live),
         cached,
         "CPU rendering preserves the oracle owner-target cache"
     );

@@ -362,13 +362,14 @@ pub fn aspect_y(_viewport_width: i64, _viewport_height: i64) -> i32 {
     1 << 16
 }
 
-fn projection_with_aspects(
+fn projection_with_aspects_precision(
     viewport_width: i64,
     fov_num: u32,
     fov_den: u32,
     roll: u32,
     aspect_x: i32,
     aspect_y: i32,
+    round_horizontal_tangent_quantum: bool,
 ) -> OracleProjection {
     let width = viewport_width.max(1);
     let zoom_scalar = zoom_scalar_from_fraction(fov_num, fov_den);
@@ -379,7 +380,11 @@ fn projection_with_aspects(
     // tan_q17 = floor((sinf << 17) / cosf), then one truncating division by
     // viewport width. This integer floor is part of the terrain focal length.
     let tangent_q17 = ((sinf as i64) << 17) / cosf as i64;
-    let horizontal_tangent_quantum = (tangent_q17 / width) as i32;
+    let horizontal_tangent_quantum = if round_horizontal_tangent_quantum {
+        ((tangent_q17 + width / 2) / width) as i32
+    } else {
+        (tangent_q17 / width) as i32
+    };
 
     let (roll_sin, roll_cos_raw) = clamped_roll_trig31(roll);
     let roll_cos = roll_cos_raw.max(1);
@@ -446,6 +451,25 @@ fn projection_with_aspects(
     }
 }
 
+fn projection_with_aspects(
+    viewport_width: i64,
+    fov_num: u32,
+    fov_den: u32,
+    roll: u32,
+    aspect_x: i32,
+    aspect_y: i32,
+) -> OracleProjection {
+    projection_with_aspects_precision(
+        viewport_width,
+        fov_num,
+        fov_den,
+        roll,
+        aspect_x,
+        aspect_y,
+        false,
+    )
+}
+
 /// Compute the byte-decoded zoom/q/S/KX/KY/object-depth chain with the retail
 /// mode-setup aspect corrections. With a nonzero denominator `fov_num/fov_den`
 /// is the compatibility fractional form of the oracle zoom scalar; with
@@ -490,6 +514,30 @@ pub fn presentation_projection(
     )
 }
 
+/// Enhanced presentation projection: the same oracle focal chain, except
+/// the width-divided horizontal tangent quantum is rounded instead of
+/// floor-truncated. Flooring was an inexpensive oracle approximation whose
+/// error is subpixel at native resolutions but produces a visible focal
+/// mismatch at modern widths. This is used only by CPU Enhanced; CPU
+/// Original keeps the truncating byte chain above.
+pub fn presentation_projection_enhanced(
+    viewport_width: i64,
+    viewport_height: i64,
+    fov_num: u32,
+    fov_den: u32,
+    roll: u32,
+) -> OracleProjection {
+    projection_with_aspects_precision(
+        viewport_width,
+        fov_num,
+        fov_den,
+        roll,
+        aspect_x(viewport_width, viewport_height),
+        aspect_y(viewport_width, viewport_height),
+        true,
+    )
+}
+
 /// Convenience object-depth-scale chain for frame setup code: the value to
 /// install in `PolyCamera::depth_scale` when using cg-render's normalized
 /// shared depth buffer. This is projection-dependent and includes the
@@ -504,6 +552,19 @@ pub fn object_depth_scale_normalized(
     roll: u32,
 ) -> u32 {
     presentation_projection(viewport_width, viewport_height, fov_num, fov_den, roll)
+        .object_depth_scale_normalized
+}
+
+/// CPU Enhanced counterpart of [`object_depth_scale_normalized`], using the
+/// rounded horizontal tangent quantum instead of the byte-exact floor.
+pub fn object_depth_scale_normalized_enhanced(
+    viewport_width: i64,
+    viewport_height: i64,
+    fov_num: u32,
+    fov_den: u32,
+    roll: u32,
+) -> u32 {
+    presentation_projection_enhanced(viewport_width, viewport_height, fov_num, fov_den, roll)
         .object_depth_scale_normalized
 }
 
@@ -528,6 +589,25 @@ pub fn normalized_terrain_depth(distance_accumulator: i64, s: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enhanced_projection_rounds_only_the_width_tangent_quantum() {
+        let oracle = presentation_projection(1900, 1200, 1, 4, 0);
+        let enhanced = presentation_projection_enhanced(1900, 1200, 1, 4, 0);
+        assert_eq!(oracle.q, 68);
+        assert_eq!(enhanced.q, 69);
+        assert_eq!(oracle.roll_cos31, enhanced.roll_cos31);
+        assert_eq!(oracle.roll_sin31, enhanced.roll_sin31);
+
+        // At oracle-class widths the rounded result often differs by only
+        // one quantum; CPU Enhanced is a presentation mode, not a byte-exact
+        // oracle mode, but the geometric correction remains subpixel-scale
+        // there while becoming significant at modern widths.
+        let oracle_320 = presentation_projection(320, 200, 1, 4, 0);
+        let enhanced_320 = presentation_projection_enhanced(320, 200, 1, 4, 0);
+        assert_eq!(oracle_320.q, 409);
+        assert_eq!(enhanced_320.q, 410);
+    }
 
     #[test]
     fn default_width640_chain_matches_captured_oracle_values() {

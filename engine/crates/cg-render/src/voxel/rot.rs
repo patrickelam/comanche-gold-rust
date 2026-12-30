@@ -142,6 +142,133 @@ pub fn roll_overscan_size(
     (width, height)
 }
 
+/// Geometry of an overscanned source frame for one output viewport and
+/// arbitrary projection pivot. `origin_x/origin_y` are the output-frame
+/// coordinates represented by source pixel `(0,0)`. Both axes are centered
+/// exactly on the pivot: the scratch frame is not a newly centered camera
+/// view, it is an enlarged canvas around the same pilot-eye ray fan. Keeping
+/// quantization slack symmetric is important because the sky, cloud, terrain,
+/// and object seed chains all derive their vertical phase from that center.
+///
+/// The returned rectangle covers the inverse-mapped corners of the clipped
+/// output viewport with two pixels of slack. Since the compositor inverse
+/// is affine, those corner extremes bound every interior sample.
+#[allow(clippy::too_many_arguments)]
+pub fn roll_overscan_viewport_geometry(
+    output_width: usize,
+    output_height: usize,
+    viewport_x: i64,
+    viewport_y: i64,
+    viewport_width: i64,
+    viewport_height: i64,
+    pivot_x: i64,
+    pivot_y: i64,
+    composite: &crate::poly::RollComposite,
+) -> Option<(usize, usize, i64, i64)> {
+    let frame_width = output_width as i64;
+    let frame_height = output_height as i64;
+    let left = viewport_x.max(0);
+    let top = viewport_y.max(0);
+    let right = (viewport_x + viewport_width).min(frame_width);
+    let bottom = (viewport_y + viewport_height).min(frame_height);
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let [inv_00, inv_01, inv_10, inv_11] = composite.inv;
+    let mut min_x = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut min_y = i64::MAX;
+    let mut max_y = i64::MIN;
+    for corner_x in [left, right - 1] {
+        for corner_y in [top, bottom - 1] {
+            let offset_x = corner_x - pivot_x;
+            let offset_y = corner_y - pivot_y;
+            let sample_x = pivot_x
+                + ((inv_00 * offset_x + inv_01 * offset_y + (1i64 << 29)) >> 30);
+            let sample_y = pivot_y
+                + ((inv_10 * offset_x + inv_11 * offset_y + (1i64 << 29)) >> 30);
+            min_x = min_x.min(sample_x);
+            max_x = max_x.max(sample_x);
+            min_y = min_y.min(sample_y);
+            max_y = max_y.max(sample_y);
+        }
+    }
+    min_x -= 2;
+    max_x += 2;
+    min_y -= 2;
+    max_y += 2;
+
+    // The voxel zero-roll fan centers its columns at the physical viewport
+    // center. Expand symmetrically about the output projection pivot so the
+    // scratch frame's center is the same world-ray center, then quantize the
+    // allocation to avoid shape thrashing during smooth roll motion.
+    let horizontal_radius = (pivot_x - min_x).max(max_x - pivot_x).max(1) + 1;
+    let vertical_radius = (pivot_y - min_y).max(max_y - pivot_y).max(1) + 1;
+    let quantize = |extent: i64| ((extent as usize) + 31) & !31;
+    let source_width = quantize(horizontal_radius * 2).max(2);
+    let source_height = quantize(vertical_radius * 2).max(2);
+    let origin_x = pivot_x - (source_width as i64) / 2;
+    let origin_y = pivot_y - (source_height as i64) / 2;
+    Some((source_width, source_height, origin_x, origin_y))
+}
+
+/// Composite one viewport from an overscanned source frame directly into an
+/// existing output frame. `source_origin_x/y` are the output-frame
+/// coordinates represented by source pixel `(0,0)`, and `pivot_x/y` are the
+/// unpitched oracle projection-center coordinates in output-frame space.
+/// Pixels outside the clipped destination viewport are untouched so cockpit
+/// or overlay content is preserved. Unmapped samples become transparent sky
+/// (pixel zero, far depth); the overscan geometry helper is sized to make
+/// that a rounding safeguard rather than an ordinary edge case.
+#[allow(clippy::too_many_arguments)]
+pub fn shear_roll_viewport_into(
+    source: &Frame,
+    dest: &mut Frame,
+    composite: &crate::poly::RollComposite,
+    viewport_x: i64,
+    viewport_y: i64,
+    viewport_width: i64,
+    viewport_height: i64,
+    source_origin_x: i64,
+    source_origin_y: i64,
+    pivot_x: i64,
+    pivot_y: i64,
+) {
+    let dest_width = dest.width as i64;
+    let dest_height = dest.height as i64;
+    let src_width = source.width as i64;
+    let src_height = source.height as i64;
+    let left = viewport_x.max(0);
+    let top = viewport_y.max(0);
+    let right = (viewport_x + viewport_width).min(dest_width);
+    let bottom = (viewport_y + viewport_height).min(dest_height);
+    if left >= right || top >= bottom {
+        return;
+    }
+    let [inv_00, inv_01, inv_10, inv_11] = composite.inv;
+    for y in top..bottom {
+        let offset_y = y - pivot_y;
+        let row_base_x = inv_01 * offset_y + (1i64 << 29);
+        let row_base_y = inv_11 * offset_y + (1i64 << 29);
+        for x in left..right {
+            let offset_x = x - pivot_x;
+            let output_sample_x = pivot_x + ((inv_00 * offset_x + row_base_x) >> 30);
+            let output_sample_y = pivot_y + ((inv_10 * offset_x + row_base_y) >> 30);
+            let sample_x = output_sample_x - source_origin_x;
+            let sample_y = output_sample_y - source_origin_y;
+            let dest_index = (y * dest_width + x) as usize;
+            if sample_x >= 0 && sample_x < src_width && sample_y >= 0 && sample_y < src_height {
+                let src_index = (sample_y * src_width + sample_x) as usize;
+                dest.pixels[dest_index] = source.pixels[src_index];
+                dest.depth[dest_index] = source.depth[src_index];
+            } else {
+                dest.pixels[dest_index] = 0;
+                dest.depth[dest_index] = u32::MAX;
+            }
+        }
+    }
+}
+
 /// Forward mapping of one point in the overscanned source frame to
 /// its position in the cropped output frame - the exact inverse of the
 /// per-pixel mapping `shear_roll_frame` applies, in the same integer
@@ -209,6 +336,146 @@ pub fn rotate_frame(frame: &mut Frame, angle: u32) {
                 } else {
                     0
                 };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inverse_output_sample(
+        composite: &crate::poly::RollComposite,
+        pivot_x: i64,
+        pivot_y: i64,
+        x: i64,
+        y: i64,
+    ) -> (i64, i64) {
+        let offset_x = x - pivot_x;
+        let offset_y = y - pivot_y;
+        let [inv_00, inv_01, inv_10, inv_11] = composite.inv;
+        (
+            pivot_x + ((inv_00 * offset_x + inv_01 * offset_y + (1i64 << 29)) >> 30),
+            pivot_y + ((inv_10 * offset_x + inv_11 * offset_y + (1i64 << 29)) >> 30),
+        )
+    }
+
+    #[test]
+    fn overscan_viewport_geometry_covers_every_inverse_mapped_pixel() {
+        for roll in [0x0100_0000u32, 0x0800_0000, 0x1000_0000, 0xf000_0000] {
+            let composite = crate::poly::roll_composite_transform(160, 120, roll);
+            let viewport = (17i64, 23i64, 101i64, 61i64);
+            let pivot = (80i64, 53i64);
+            let Some((source_width, source_height, origin_x, origin_y)) =
+                roll_overscan_viewport_geometry(
+                    160,
+                    120,
+                    viewport.0,
+                    viewport.1,
+                    viewport.2,
+                    viewport.3,
+                    pivot.0,
+                    pivot.1,
+                    &composite,
+                )
+            else {
+                panic!("nonempty viewport must produce overscan geometry")
+            };
+            assert_eq!(
+                origin_x + source_width as i64 / 2,
+                pivot.0,
+                "the scratch horizontal center must remain the output projection pivot"
+            );
+            assert_eq!(
+                origin_y + source_height as i64 / 2,
+                pivot.1,
+                "the scratch vertical center must remain the output projection pivot"
+            );
+            for y in viewport.1..viewport.1 + viewport.3 {
+                for x in viewport.0..viewport.0 + viewport.2 {
+                    let (sample_x, sample_y) =
+                        inverse_output_sample(&composite, pivot.0, pivot.1, x, y);
+                    let source_x = sample_x - origin_x;
+                    let source_y = sample_y - origin_y;
+                    assert!(
+                        source_x >= 0
+                            && source_x < source_width as i64
+                            && source_y >= 0
+                            && source_y < source_height as i64,
+                        "roll {roll:#x} output ({x},{y}) samples source ({source_x},{source_y}) outside {source_width}x{source_height} at origin ({origin_x},{origin_y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forward_point_round_trips_through_the_viewport_inverse_map() {
+        let composite = crate::poly::high_precision_roll_composite_transform(0x1000_0000);
+        let pivot_x = 80i64;
+        let pivot_y = 53i64;
+        for source_y in pivot_y - 30..=pivot_y + 30 {
+            for source_x in pivot_x - 40..=pivot_x + 40 {
+                let (dest_x, dest_y) = shear_roll_forward_point(
+                    source_x,
+                    source_y,
+                    pivot_x,
+                    pivot_y,
+                    pivot_x,
+                    pivot_y,
+                    &composite,
+                );
+                let (round_trip_x, round_trip_y) = inverse_output_sample(
+                    &composite,
+                    pivot_x,
+                    pivot_y,
+                    dest_x as i64,
+                    dest_y as i64,
+                );
+                assert!(
+                    (round_trip_x - source_x).abs() <= 1
+                        && (round_trip_y - source_y).abs() <= 1,
+                    "source ({source_x},{source_y}) forward-mapped to ({dest_x},{dest_y}) and inverse-mapped to ({round_trip_x},{round_trip_y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_compositor_preserves_pixels_outside_the_clip_rect() {
+        let mut source = Frame::new(32, 32);
+        for y in 0..32usize {
+            for x in 0..32usize {
+                source.pixels[y * 32 + x] = (x + y) as u8;
+                source.depth[y * 32 + x] = (x * 32 + y) as u32;
+            }
+        }
+        let mut dest = Frame::new(40, 30);
+        dest.pixels.fill(99);
+        dest.depth.fill(77);
+        let composite = crate::poly::roll_composite_transform(40, 30, 0x0800_0000);
+        shear_roll_viewport_into(
+            &source,
+            &mut dest,
+            &composite,
+            5,
+            4,
+            20,
+            10,
+            -3,
+            -2,
+            20,
+            15,
+        );
+        for y in 0..30usize {
+            for x in 0..40usize {
+                let inside = x >= 5 && x < 25 && y >= 4 && y < 14;
+                let index = y * 40 + x;
+                if !inside {
+                    assert_eq!(dest.pixels[index], 99);
+                    assert_eq!(dest.depth[index], 77);
+                }
+            }
         }
     }
 }

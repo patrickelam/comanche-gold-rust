@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use cg_asset::three_do::Model;
+use cg_asset::three_do::{Face, Model, Triangle, Vertex};
 use cg_mission::TransformEntry;
 
 use crate::mission_objects::{
@@ -280,6 +280,8 @@ fn append_assembly_parts(
             face_offset: 0,
             world_vertices: None,
             camera_vertices: None,
+            alpha_override: None,
+            post_cloud: false,
         });
     }
 }
@@ -373,7 +375,9 @@ fn append_coma_ownship_parts(
                 scale: OBJECT_SCALE,
                 face_offset: 0,
                 world_vertices: None,
-            camera_vertices: None,
+                camera_vertices: None,
+                alpha_override: None,
+                post_cloud: false,
             });
         }
     };
@@ -583,6 +587,8 @@ fn push_gpu_part(
         face_offset,
         world_vertices,
         camera_vertices: None,
+        alpha_override: None,
+        post_cloud: true,
     });
 }
 
@@ -668,7 +674,7 @@ fn screen_billboard_camera_vertices(
 /// compositor. Positions are irrelevant to the screen-space billboard but the
 /// yaw, focal coefficients, pitch displacement, roll shear, and aperture
 /// pivot are all behaviorally significant.
-fn gpu_celestial_poly_camera(
+pub(crate) fn gpu_celestial_poly_camera(
     session: &MissionSession,
     viewport_y: i32,
     optical_viewport_height: i32,
@@ -714,10 +720,11 @@ fn gpu_celestial_poly_camera(
 }
 
 /// Append the mission sun/moon as the oracle's screen-space celestial
-/// billboard. The generated card is placed at the GPU far plane; terrain and
-/// opaque objects therefore occlude it through the same depth target as the
-/// CPU compositor, while untouched sky at depth one still compares equal and
-/// leaves the disc visible.
+/// billboard. The generated card is placed just inside the GPU far plane;
+/// terrain and opaque objects therefore occlude it through the same depth
+/// target as the CPU compositor, while untouched sky at depth one still
+/// leaves the disc visible. Exact far-plane coordinates can clip away on
+/// hardware because the object shader maps them to `z == w`.
 fn append_gpu_celestial_object(
     session: &MissionSession,
     scene: &mut GpuScene,
@@ -756,7 +763,7 @@ fn append_gpu_celestial_object(
         viewport_height,
         optical_viewport_height,
         scene.zoom_focal_scale,
-        scene.max_distance_cells,
+        scene.max_distance_cells * 0.99999,
     );
     scene.objects.push(GpuSceneObjectPart {
         model,
@@ -769,6 +776,8 @@ fn append_gpu_celestial_object(
         face_offset: 0,
         world_vertices: None,
         camera_vertices: Some(vertices),
+        alpha_override: None,
+        post_cloud: false,
     });
 }
 
@@ -1000,6 +1009,8 @@ fn append_gpu_sun_lens_flare(
             face_offset: 0,
             world_vertices: None,
             camera_vertices: Some(vertices),
+            alpha_override: None,
+            post_cloud: true,
         });
     }
     let last = ghosts[5];
@@ -1010,6 +1021,313 @@ fn append_gpu_sun_lens_flare(
         screen_center_y8,
         base_frame,
         frame_width as u32,
+    );
+}
+
+#[derive(Default)]
+struct GpuWeatherQuads {
+    solid: Vec<[f32; 3]>,
+    single_blend: Vec<[f32; 3]>,
+    double_blend: Vec<[f32; 3]>,
+}
+
+/// Project one precipitation particle through the same continuous pinhole
+/// camera used by GPU objects. The returned depth is camera-space forward
+/// cells; the screen coordinates are source-framebuffer pixels.
+#[allow(clippy::too_many_arguments)]
+fn gpu_weather_screen_position(
+    scene: &GpuScene,
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+    world_x: i32,
+    world_z: i32,
+    world_alt: i32,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) -> Option<(f32, f32, f32)> {
+    let world = [
+        cg_render::object_delta32(i64::from(world_x) - scene.camera_x) as f32 / WORLD_UNITS_PER_CELL,
+        cg_render::object_delta32(i64::from(world_z) - scene.camera_z) as f32 / WORLD_UNITS_PER_CELL,
+        (i64::from(world_alt) - scene.camera_alt) as f32 / WORLD_UNITS_PER_CELL,
+    ];
+    let camera_x = world[0] * right[0] + world[1] * right[1] + world[2] * right[2];
+    let camera_y = world[0] * up[0] + world[1] * up[1] + world[2] * up[2];
+    let depth = world[0] * forward[0] + world[1] * forward[1] + world[2] * forward[2];
+    let oracle_near_cells = cg_render::WEATHER_NEAR_DEPTH as f32 / WORLD_UNITS_PER_CELL;
+    if depth < oracle_near_cells {
+        return None;
+    }
+    let width = viewport_width.max(1) as f32;
+    let height = viewport_height.max(1) as f32;
+    let focal_x = scene.zoom_focal_scale.max(0.1);
+    let focal_y = focal_x * width / height;
+    let center_offset_ndc = aperture_center_offset_ndc(viewport_height, optical_viewport_height);
+    let ndc_x = camera_x * focal_x / depth;
+    let ndc_y = camera_y * focal_y / depth + center_offset_ndc;
+    Some((
+        viewport_x as f32 + (ndc_x + 1.0) * width * 0.5,
+        viewport_y as f32 + (1.0 - ndc_y) * height * 0.5,
+        depth,
+    ))
+}
+
+/// Inverse-project one logical oracle precipitation pixel into a camera-
+/// parallel card. At high internal resolutions the logical pixel is scaled
+/// up so rain and snow remain visible instead of collapsing to subpixel
+/// specks; at oracle-class resolutions the scale is one framebuffer pixel.
+#[allow(clippy::too_many_arguments)]
+fn append_gpu_weather_pixel(
+    positions: &mut Vec<[f32; 3]>,
+    center_x: f32,
+    center_y: f32,
+    offset_x: i32,
+    offset_y: i32,
+    scale: f32,
+    depth_cells: f32,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+    zoom_focal_scale: f32,
+) {
+    let x0 = center_x + (offset_x as f32 - 0.5) * scale;
+    let x1 = center_x + (offset_x as f32 + 0.5) * scale;
+    let y0 = center_y + (offset_y as f32 - 0.5) * scale;
+    let y1 = center_y + (offset_y as f32 + 0.5) * scale;
+    let corners8 = [
+        ((x0 * 256.0) as i64, (y0 * 256.0) as i64),
+        ((x1 * 256.0) as i64, (y0 * 256.0) as i64),
+        ((x1 * 256.0) as i64, (y1 * 256.0) as i64),
+        ((x0 * 256.0) as i64, (y1 * 256.0) as i64),
+    ];
+    positions.extend(screen_billboard_camera_vertices(
+        &corners8,
+        viewport_x,
+        viewport_y,
+        viewport_width,
+        viewport_height,
+        optical_viewport_height,
+        zoom_focal_scale,
+        depth_cells,
+    ));
+}
+
+fn gpu_weather_model(
+    name: &str,
+    vertex_count: usize,
+    color: u8,
+    palette: &[[u8; 3]; 256],
+) -> Rc<Model> {
+    let quad_count = vertex_count / 4;
+    let mut triangles = Vec::with_capacity(quad_count * 2);
+    for quad in 0..quad_count {
+        let base = quad * 4;
+        triangles.push(Triangle {
+            flags: 0,
+            face: 0,
+            verts: [base, base + 1, base + 2],
+            normals: [0; 3],
+        });
+        triangles.push(Triangle {
+            flags: 0,
+            face: 0,
+            verts: [base, base + 2, base + 3],
+            normals: [0; 3],
+        });
+    }
+    Rc::new(Model {
+        name: name.to_string(),
+        header_dwords: [0; 7],
+        faces: vec![Face {
+            texture: String::new(),
+            tex_wlog2: 0,
+            tex_hlog2: 0,
+            transparency_key: 0,
+            rgb: palette[color as usize],
+            specular_enable: 0,
+            specular_cache_index: 0,
+            // Double-sided plus a transparency class keeps every precipitation
+            // card in the non-depth-writing translucent object pass. The part's
+            // alpha override supplies the oracle blend-tier approximation.
+            flags: (1 << 6) | (1 << 9),
+            flat_color: color,
+            texture_pixels: None,
+            texture_width: 0,
+            texture_height: 0,
+            anim_frames: 0,
+            anim_register: 0,
+        }],
+        vertices: (0..vertex_count)
+            .map(|_| Vertex { x: 0, y: 0, z: 0, u: 0, v: 0 })
+            .collect(),
+        triangles,
+        normals: Vec::new(),
+        attachments: Vec::new(),
+    })
+}
+
+fn push_gpu_weather_batch(
+    scene: &mut GpuScene,
+    name: &str,
+    positions: Vec<[f32; 3]>,
+    color: u8,
+    palette: &[[u8; 3]; 256],
+    alpha: f32,
+) {
+    if positions.is_empty() {
+        return;
+    }
+    let model = gpu_weather_model(name, positions.len(), color, palette);
+    scene.objects.push(GpuSceneObjectPart {
+        model,
+        x: scene.camera_x,
+        z: scene.camera_z,
+        y: scene.camera_alt,
+        entries: Vec::new(),
+        anim_regs: [0; 8],
+        scale: OBJECT_SCALE,
+        face_offset: 0,
+        world_vertices: None,
+        camera_vertices: Some(positions),
+        alpha_override: Some(alpha),
+        post_cloud: true,
+    });
+}
+
+/// Append oracle precipitation as depth-tested screen-space cards. Particle
+/// motion, respawn state, tier distances, colors, and counts remain owned by
+/// the canonical CPU weather system; this is only the GPU rasterization of
+/// that state. Scene insertion orders these after ordnance and before the
+/// near-depth lens-flare cards, matching the oracle compositor's purpose if
+/// not its indexed blend-table arithmetic.
+#[allow(clippy::too_many_arguments)]
+fn append_gpu_weather(
+    session: &MissionSession,
+    scene: &mut GpuScene,
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_width: i32,
+    viewport_height: i32,
+    optical_viewport_height: i32,
+) {
+    let mode = session.weather.mode();
+    let Some(color) = session.weather.active_color() else {
+        return;
+    };
+    let particles: Vec<_> = session.weather.particle_positions().enumerate().collect();
+    if particles.is_empty() {
+        return;
+    }
+    let weather_cam = gpu_celestial_poly_camera(session, viewport_y, optical_viewport_height);
+    let (right, up, forward) = camera_basis(scene.yaw, scene.pitch, scene.roll);
+    let scale = (session.frame.width as f32 / 640.0).max(1.0);
+    let clip_margin = scale * 4.0;
+    let mut quads = GpuWeatherQuads::default();
+    for (index, (world_x, world_z, world_alt)) in particles {
+        let Some(forward_depth) = session.weather.particle_forward_depth(index, &weather_cam) else {
+            continue;
+        };
+        let Some((center_x, center_y, depth_cells)) = gpu_weather_screen_position(
+            scene,
+            right,
+            up,
+            forward,
+            world_x,
+            world_z,
+            world_alt,
+            viewport_x,
+            viewport_y,
+            viewport_width,
+            viewport_height,
+            optical_viewport_height,
+        ) else {
+            continue;
+        };
+        if center_x < viewport_x as f32 - clip_margin
+            || center_x > (viewport_x + viewport_width) as f32 + clip_margin
+            || center_y < viewport_y as f32 - clip_margin
+            || center_y > (viewport_y + viewport_height) as f32 + clip_margin
+        {
+            continue;
+        }
+        let append = |offset_x, offset_y, target: &mut Vec<[f32; 3]>| {
+            append_gpu_weather_pixel(
+                target,
+                center_x,
+                center_y,
+                offset_x,
+                offset_y,
+                scale,
+                depth_cells,
+                viewport_x,
+                viewport_y,
+                viewport_width,
+                viewport_height,
+                optical_viewport_height,
+                scene.zoom_focal_scale,
+            );
+        };
+        if mode == 1 {
+            match cg_render::snow_tier(forward_depth) {
+                cg_render::SnowTier::NearCross => {
+                    append(0, 0, &mut quads.solid);
+                    for (offset_x, offset_y) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        append(offset_x, offset_y, &mut quads.single_blend);
+                    }
+                }
+                cg_render::SnowTier::Solid => append(0, 0, &mut quads.solid),
+                cg_render::SnowTier::SingleBlend => append(0, 0, &mut quads.single_blend),
+                cg_render::SnowTier::DoubleBlend => append(0, 0, &mut quads.double_blend),
+            }
+        } else if mode == 2 {
+            match cg_render::rain_tier(forward_depth) {
+                cg_render::RainTier::NearStreak => {
+                    append(0, 1, &mut quads.solid);
+                    for offset_y in [0, -1, -2] {
+                        append(0, offset_y, &mut quads.single_blend);
+                    }
+                }
+                cg_render::RainTier::MiddleThree => {
+                    for offset_y in [1, 0, -1] {
+                        append(0, offset_y, &mut quads.single_blend);
+                    }
+                }
+                cg_render::RainTier::FarTwo => {
+                    for offset_y in [0, 1] {
+                        append(0, offset_y, &mut quads.single_blend);
+                    }
+                }
+            }
+        }
+    }
+    push_gpu_weather_batch(
+        scene,
+        "gpu-weather-solid",
+        quads.solid,
+        color,
+        &session.palette,
+        1.0,
+    );
+    push_gpu_weather_batch(
+        scene,
+        "gpu-weather-single-blend",
+        quads.single_blend,
+        color,
+        &session.palette,
+        0.5,
+    );
+    push_gpu_weather_batch(
+        scene,
+        "gpu-weather-double-blend",
+        quads.double_blend,
+        color,
+        &session.palette,
+        0.25,
     );
 }
 
@@ -1534,6 +1852,15 @@ impl MissionSession {
             self.camera_system.zoom_scalar(),
             object_viewport_width,
         );
+        append_gpu_weather(
+            self,
+            &mut scene,
+            world_viewport.x,
+            world_viewport.y,
+            world_viewport.w,
+            world_viewport.h,
+            optical_viewport_height,
+        );
         append_gpu_sun_lens_flare(
             self,
             &mut scene,
@@ -1646,6 +1973,8 @@ impl MissionSession {
 
 #[cfg(test)]
 mod tests {
+    use cg_shell::FrameSource;
+
     use super::*;
 
     const FOOT: i64 = cg_mission::POSITION_UNITS_PER_FOOT;
@@ -1830,6 +2159,155 @@ mod tests {
         Some(crate::asset_stack::build_vfs(archive.to_str().unwrap()))
     }
 
+    fn prepare_visible_snow_session(session: &mut MissionSession) {
+        session.weather.set_mode(1);
+        session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+        session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
+        session.player_world.1 = session.view.alt;
+        let viewport = session.world_viewport_rect();
+        let optical_height = session.optical_aperture_height(viewport.h);
+        let cam = gpu_celestial_poly_camera(session, viewport.y, optical_height);
+        let mut rng = cg_render::WeatherVisualRng::new();
+        session.weather.advance_visibility(&cam, &mut rng);
+    }
+
+    #[test]
+    fn gpu_scene_extracts_weather_as_tiered_camera_space_cards() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        prepare_visible_snow_session(&mut session);
+
+        let scene = session.extract_gpu_scene();
+        let weather_parts: Vec<_> = scene
+            .objects
+            .iter()
+            .filter(|part| part.model.name.starts_with("gpu-weather-"))
+            .collect();
+        assert!(
+            !weather_parts.is_empty(),
+            "active oracle precipitation must produce GPU weather batches"
+        );
+        assert!(
+            weather_parts.iter().all(|part| {
+                part.post_cloud
+                    && part.camera_vertices.as_ref().is_some_and(|vertices| {
+                        vertices.len() % 4 == 0
+                            && vertices.iter().all(|vertex| vertex[2] > 0.0 && vertex[2] < 8.0)
+                    })
+            }),
+            "weather batches are post-cloud camera-space quads at near precipitation depths"
+        );
+        let alphas: std::collections::BTreeSet<_> = weather_parts
+            .iter()
+            .filter_map(|part| part.alpha_override.map(|alpha| alpha.to_bits()))
+            .collect();
+        assert!(
+            alphas.len() >= 2,
+            "distance tiers must preserve distinct oracle blend coverage groups: {alphas:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_render_draws_extracted_weather_cards() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        prepare_visible_snow_session(&mut session);
+
+        let with_weather = session.extract_gpu_scene();
+        if !with_weather
+            .objects
+            .iter()
+            .any(|part| part.model.name.starts_with("gpu-weather-"))
+        {
+            return;
+        }
+        let mut without_weather = with_weather.clone();
+        without_weather
+            .objects
+            .retain(|part| !part.model.name.starts_with("gpu-weather-"));
+        let render = |scene: &GpuScene| {
+            match crate::mission_gpu::render_scene_offscreen(
+                session.frame.width as u32,
+                session.frame.height as u32,
+                &session.terrain,
+                scene,
+                session.clouds.as_ref(),
+                &session.palette,
+            ) {
+                Ok(pixels) => Some(pixels),
+                Err(error) if error.contains("no wgpu adapter") => None,
+                Err(error) => panic!("GPU weather validation render failed: {error}"),
+            }
+        };
+        let Some(with_pixels) = render(&with_weather) else { return };
+        let Some(without_pixels) = render(&without_weather) else { return };
+        let changed = with_pixels
+            .chunks_exact(4)
+            .zip(without_pixels.chunks_exact(4))
+            .filter(|(with, without)| with != without)
+            .count();
+        assert!(
+            changed >= 32,
+            "extracted precipitation must visibly alter the GPU frame; changed={changed}"
+        );
+    }
+
+    #[test]
+    fn gpu_scene_extracts_actual_c1m1_sun_when_camera_faces_it() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        assert!(session.celestial_object.is_some(), "C1M1 must bind a celestial object");
+        assert!(session.ordnance_assets.flare.is_some(), "C1M1 assets must bind FLARE.3DO");
+        session.cam.angle = 0x4000_0000;
+        session.view.yaw = 0x4000_0000;
+        session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+        session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
+
+        let scene = session.extract_gpu_scene();
+        let viewport = session.world_viewport_rect();
+        let optical_height = session.optical_aperture_height(viewport.h);
+        let celestial_cam = gpu_celestial_poly_camera(&session, viewport.y, optical_height);
+        assert!(
+            cg_render::project_sun_flare_billboard(
+                &celestial_cam,
+                session.view.roll as u32,
+                session.sun_bearing,
+                session.sun_pitch_angle,
+                session.frame.width as i64,
+                session.frame.height as i64,
+            )
+            .is_some(),
+            "the real C1M1 sun must project in front of the camera for this regression pose"
+        );
+        let camera_cards = scene
+            .objects
+            .iter()
+            .filter(|part| part.camera_vertices.is_some())
+            .count();
+        assert_eq!(
+            camera_cards,
+            7,
+            "facing the actual C1M1 sun in full-screen mode should extract the disc plus six ghosts; glare={}",
+            scene.sun_glare_level
+        );
+
+        session.camera_system.select_mode(crate::camera::MODE_FORWARD_COCKPIT);
+        let cockpit_scene = session.extract_gpu_scene();
+        let cockpit_cards = cockpit_scene
+            .objects
+            .iter()
+            .filter(|part| part.camera_vertices.is_some())
+            .count();
+        assert_eq!(
+            cockpit_cards,
+            1,
+            "forward cockpit keeps the celestial disc but oracle camera metadata gates the flare chain"
+        );
+    }
+
     #[test]
     fn gpu_scene_extracts_celestial_disc_and_six_flare_ghosts_as_camera_space_cards() {
         let Some(mut vfs) = asset_vfs() else { return };
@@ -1856,20 +2334,213 @@ mod tests {
             "one celestial billboard plus six oracle lens-flare ghosts should be extracted"
         );
         assert!(
-            camera_cards[0]
-                .camera_vertices
-                .as_ref()
-                .is_some_and(|vertices| vertices.len() == 4
-                    && vertices.iter().all(|vertex| vertex[2] == scene.max_distance_cells)),
-            "the celestial card uses the far-depth sky layer"
+            !camera_cards[0].post_cloud
+                && camera_cards[0]
+                    .camera_vertices
+                    .as_ref()
+                    .is_some_and(|vertices| vertices.len() == 4
+                        && vertices.iter().all(|vertex| {
+                            vertex[2] < scene.max_distance_cells
+                                && vertex[2] > scene.max_distance_cells * 0.9999
+                        })),
+            "the celestial card uses the pre-cloud far-depth sky layer just inside the hardware clip boundary"
         );
         assert!(
             camera_cards[1..].iter().all(|part| {
-                part.camera_vertices
-                    .as_ref()
-                    .is_some_and(|vertices| vertices.len() == 4 && vertices.iter().all(|vertex| vertex[2] == 1.0))
+                part.post_cloud
+                    && part.camera_vertices
+                        .as_ref()
+                        .is_some_and(|vertices| vertices.len() == 4 && vertices.iter().all(|vertex| vertex[2] == 1.0))
             }),
-            "the six flare ghosts use the oracle near-depth overlay layer"
+            "the six flare ghosts use the oracle post-cloud near-depth overlay layer"
+        );
+    }
+
+    #[test]
+    fn gpu_scene_extracts_centered_visible_sun_glare_level() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        assert!(session.ordnance_assets.flare.is_some(), "C1M1 assets must bind FLARE.3DO");
+        session.sun_bearing = session.cam.angle.wrapping_add(0x8000_0000);
+        session.sun_pitch_angle = 0;
+        session.celestial_is_sun = true;
+        session.camera_system.select_mode(crate::camera::MODE_FULL_SCREEN);
+        session.view.pitch = 0;
+        session.view.roll = 0;
+        session.view.alt = 1024 * WORLD_UNITS_PER_CELL as i64;
+
+        let scene = session.extract_gpu_scene();
+        assert_eq!(
+            scene.sun_glare_level, 60,
+            "a centered unobstructed sun must reproduce the oracle glare row"
+        );
+    }
+
+    #[test]
+    fn gpu_render_draws_actual_c1m1_sun_in_forward_cockpit() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 640, 480);
+        assert!(session.celestial_object.is_some(), "C1M1 must bind a celestial object");
+        session.advance(&cg_shell::InputState {
+            pressed: Vec::new(),
+            events: Vec::new(),
+            quit: false,
+            gamepad: Default::default(),
+            mouse_buttons: 0,
+            mouse_button_events: 0,
+        });
+        session.cam.angle = 0x4000_0000;
+        session.view.yaw = 0x4000_0000;
+        session.camera_system.select_mode(crate::camera::MODE_FORWARD_COCKPIT);
+
+        let scene = session.extract_gpu_scene();
+        assert_eq!(
+            scene.objects.iter().filter(|part| part.camera_vertices.is_some()).count(),
+            1,
+            "forward cockpit must extract only the real celestial card"
+        );
+        let viewport = session.world_viewport_rect();
+        let optical_height = session.optical_aperture_height(viewport.h);
+        let gpu_viewport = cg_shell::GpuWorldViewport {
+            x: viewport.x as u32,
+            y: viewport.y as u32,
+            width: viewport.w as u32,
+            height: viewport.h as u32,
+            surface_width: session.frame.width as u32,
+            surface_height: session.frame.height as u32,
+            source_x: viewport.x,
+            source_y: viewport.y,
+            source_width: viewport.w,
+            source_height: viewport.h,
+        };
+        let aperture_offset = crate::mission_gpu::projection::aperture_center_offset_ndc(
+            viewport.h,
+            optical_height,
+        );
+        let render = |scene: &GpuScene| {
+            match crate::mission_gpu::render_scene_offscreen_viewport(
+                session.frame.width as u32,
+                session.frame.height as u32,
+                &session.terrain,
+                scene,
+                None,
+                &session.palette,
+                gpu_viewport,
+                aperture_offset,
+            ) {
+                Ok(pixels) => Some(pixels),
+                Err(error) if error.contains("no wgpu adapter") => None,
+                Err(error) => panic!("GPU real-celestial validation render failed: {error}"),
+            }
+        };
+        let mut without_card = scene.clone();
+        without_card.objects.retain(|part| part.camera_vertices.is_none());
+        let Some(with_pixels) = render(&scene) else { return };
+        let Some(without_pixels) = render(&without_card) else { return };
+        let changed = with_pixels
+            .chunks_exact(4)
+            .zip(without_pixels.chunks_exact(4))
+            .filter(|(with, without)| with != without)
+            .count();
+        assert!(
+            changed >= 100,
+            "the real C1M1 sun must remain rasterizable at the far-depth sky layer; changed={changed}"
+        );
+    }
+
+    #[test]
+    fn gpu_render_draws_celestial_disc_without_flare_in_forward_cockpit() {
+        let Some(mut vfs) = asset_vfs() else { return };
+        let (mut session, _palette) =
+            crate::mission_setup::build_mission_session_sized(&mut vfs, "C1M1", 320, 200);
+        assert!(session.celestial_object.is_some(), "C1M1 must bind a celestial object");
+        session.sun_bearing = session.cam.angle.wrapping_add(0x8000_0000);
+        session.sun_pitch_angle = 0xf000_0000;
+        session.celestial_is_sun = true;
+        session.camera_system.select_mode(crate::camera::MODE_FORWARD_COCKPIT);
+        session.view.pitch = 0;
+        session.view.roll = 0;
+        session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
+
+        let scene = session.extract_gpu_scene();
+        assert_eq!(
+            scene.objects.iter().filter(|part| part.camera_vertices.is_some()).count(),
+            1,
+            "forward cockpit must extract only the celestial card; the oracle camera gate suppresses flare ghosts"
+        );
+        let viewport = session.world_viewport_rect();
+        let optical_height = session.optical_aperture_height(viewport.h);
+        let celestial_cam = gpu_celestial_poly_camera(&session, viewport.y, optical_height);
+        let projected = cg_render::project_celestial_billboard(
+            &celestial_cam,
+            session.view.roll as u32,
+            session.sun_bearing,
+            session.sun_pitch_angle,
+            session.frame.width as i64,
+            session.frame.height as i64,
+        )
+        .expect("the artificial high sun must project in the cockpit aperture");
+        assert!(
+            projected.center_y8 >= viewport.y as i64 * 256
+                && projected.center_y8 < (viewport.y + viewport.h) as i64 * 256,
+            "test setup must place the disc inside the cockpit aperture: {projected:?} viewport={viewport:?}"
+        );
+
+        let mut without_card = scene.clone();
+        without_card.objects.retain(|part| part.camera_vertices.is_none());
+        let gpu_viewport = cg_shell::GpuWorldViewport {
+            x: viewport.x as u32,
+            y: viewport.y as u32,
+            width: viewport.w as u32,
+            height: viewport.h as u32,
+            surface_width: session.frame.width as u32,
+            surface_height: session.frame.height as u32,
+            source_x: viewport.x,
+            source_y: viewport.y,
+            source_width: viewport.w,
+            source_height: viewport.h,
+        };
+        let aperture_offset = crate::mission_gpu::projection::aperture_center_offset_ndc(
+            viewport.h,
+            optical_height,
+        );
+        let render = |scene: &GpuScene| {
+            match crate::mission_gpu::render_scene_offscreen_viewport(
+                session.frame.width as u32,
+                session.frame.height as u32,
+                &session.terrain,
+                scene,
+                None,
+                &session.palette,
+                gpu_viewport,
+                aperture_offset,
+            ) {
+                Ok(pixels) => Some(pixels),
+                Err(error) if error.contains("no wgpu adapter") => None,
+                Err(error) => panic!("GPU cockpit celestial validation render failed: {error}"),
+            }
+        };
+        let Some(with_pixels) = render(&scene) else { return };
+        let Some(without_pixels) = render(&without_card) else { return };
+        let center_x = projected.center_x8.div_euclid(256);
+        let center_y = projected.center_y8.div_euclid(256);
+        let mut changed = 0usize;
+        for y in center_y - 4..=center_y + 4 {
+            for x in center_x - 4..=center_x + 4 {
+                if x < 0 || y < 0 || x >= session.frame.width as i64 || y >= session.frame.height as i64 {
+                    continue;
+                }
+                let offset = (y as usize * session.frame.width + x as usize) * 4;
+                if with_pixels[offset..offset + 4] != without_pixels[offset..offset + 4] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(
+            changed != 0,
+            "the cockpit celestial card must alter the GPU frame when no flare ghosts are present"
         );
     }
 
@@ -1888,15 +2559,11 @@ mod tests {
         session.view.alt = 32 * WORLD_UNITS_PER_CELL as i64;
 
         let scene = session.extract_gpu_scene();
-        if scene
-            .objects
-            .iter()
-            .filter(|part| part.camera_vertices.is_some())
-            .count()
-            != 7
-        {
-            return;
-        }
+        assert_eq!(
+            scene.objects.iter().filter(|part| part.camera_vertices.is_some()).count(),
+            7,
+            "the full-screen artificial sun pose must extract one disc plus six flare cards"
+        );
         let viewport = session.world_viewport_rect();
         let optical_height = session.optical_aperture_height(viewport.h);
         let celestial_cam = gpu_celestial_poly_camera(&session, viewport.y, optical_height);
@@ -2022,8 +2689,8 @@ mod tests {
             scene
                 .objects
                 .iter()
-                .any(|part| std::rc::Rc::ptr_eq(&part.model, bullet_model)),
-            "mission-view cannon ordnance is absent from the GPU scene"
+                .any(|part| std::rc::Rc::ptr_eq(&part.model, bullet_model) && part.post_cloud),
+            "mission-view cannon ordnance is absent from the GPU post-cloud scene layer"
         );
     }
 

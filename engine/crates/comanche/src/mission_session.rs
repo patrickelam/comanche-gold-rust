@@ -176,6 +176,10 @@ pub(crate) struct MissionSession {
     pub(crate) base_horizon: i32,
     pub(crate) cam: Camera,
     pub(crate) frame: Frame,
+    /// Reused overscanned world frame for CPU Enhanced roll compositing.
+    /// The allocation is resized around the current roll magnitude; the
+    /// direct CPU Original path never touches it.
+    pub(crate) enhanced_roll_frame: Frame,
     /// Reused backing store for the pre-cockpit sensor image. Ownership is
     /// moved into a local during render so the live framebuffer can mutate
     /// independently; only capacity persists across frames.
@@ -569,13 +573,13 @@ pub(crate) struct MissionSession {
     /// reconciliation: DEST markers have been replaced by the initial unit
     /// census, while KILL operands remain their byte count. Death bookkeeping
     /// is applied dynamically by subtracting the sim kill count.
-    /// Interactive presentation backend selected by the Video options. CPU is
-    /// the default; GPU affects only shell presentation hooks and never the
-    /// simulation or canonical headless framebuffer bytes.
+    /// Interactive presentation backend selected by the Video options. GPU is
+    /// the preferred default; both backends affect only shell presentation
+    /// hooks and never the simulation or canonical headless framebuffer bytes.
     pub(crate) renderer_mode: RendererMode,
-    /// MSAA mode for the experimental hardware world renderer.
+    /// MSAA mode for the hardware world renderer.
     pub(crate) gpu_msaa: crate::config_store::GpuMsaaMode,
-    /// FXAA post-process selection for the experimental hardware world renderer.
+    /// FXAA post-process selection for the hardware world renderer.
     pub(crate) gpu_fxaa: bool,
     /// Sample counts supported by the active presentation adapter/format.
     /// Until the shell reports capabilities, only the portable 1x/4x baseline
@@ -2816,6 +2820,10 @@ impl FrameSource for MissionSession {
             0
         };
         let world_viewport = self.world_viewport_rect();
+        let output_frame_width = self.frame.width;
+        let output_frame_height = self.frame.height;
+        let output_width_i64 = output_frame_width as i64;
+        let output_height_i64 = output_frame_height as i64;
         // Direct output-sized camera. Roll enters the voxel seed chain. The
         // horizon is the zero-pitch level reference centered on the SLID
         // viewport height (004b5441 + camera_ray_setup); pitch is passed
@@ -2827,13 +2835,69 @@ impl FrameSource for MissionSession {
         // continue the scanline fan without re-sloping the overlap.
         let projection_center_h = self.optical_aperture_height(world_viewport.h);
         let live_center = projection_center_h / 2;
+        // The byte-decoded horizontal fan and object projector both pivot at
+        // half the physical framebuffer width, independently of any lateral
+        // aperture displacement.
+        let projection_pivot_x = output_width_i64 / 2;
+        let projection_pivot_y = world_viewport.y as i64 + live_center as i64;
+        let clamped_roll = (roll as i32).clamp(-570425344, 570425344);
+        let cpu_enhanced_mode = render_cpu_world && self.renderer_mode == RendererMode::CpuEnhanced;
+        let cpu_enhanced_roll = cpu_enhanced_mode && clamped_roll != 0;
+        let roll_composite = if cpu_enhanced_roll {
+            cg_render::poly::high_precision_roll_composite_transform(roll)
+        } else {
+            cg_render::poly::roll_composite_transform(
+                output_width_i64,
+                output_height_i64,
+                roll,
+            )
+        };
+        let roll_overscan = cpu_enhanced_roll.then(|| {
+            cg_render::roll_overscan_viewport_geometry(
+                output_frame_width,
+                output_frame_height,
+                world_viewport.x as i64,
+                world_viewport.y as i64,
+                world_viewport.w as i64,
+                world_viewport.h as i64,
+                projection_pivot_x,
+                projection_pivot_y,
+                &roll_composite,
+            )
+        });
+        let mut source_origin_x = 0i64;
+        let mut source_origin_y = 0i64;
+        let mut render_world_viewport = world_viewport;
+        let mut world_render_roll = roll;
+        if let Some(Some((source_width, source_height, origin_x, origin_y))) = roll_overscan {
+            self.enhanced_roll_frame.set_size(source_width, source_height);
+            self.enhanced_roll_frame.blend_table = Some(self.blend_table.clone());
+            self.enhanced_roll_frame.shade_table = self.shade_table.clone();
+            std::mem::swap(&mut self.frame, &mut self.enhanced_roll_frame);
+            source_origin_x = origin_x;
+            source_origin_y = origin_y;
+            render_world_viewport = mfd::Rect {
+                x: 0,
+                y: 0,
+                w: source_width as i32,
+                h: source_height as i32,
+            };
+            // CPU Enhanced removes roll from the quantized terrain/object
+            // seed chains and applies the oracle shear-composite afterward.
+            world_render_roll = 0;
+        }
+        let cpu_roll_frame_active = world_render_roll == 0 && roll != 0 && cpu_enhanced_roll;
         let render_cam = Camera {
             x: self.cam.x,
             z: self.cam.z,
             alt: self.cam.alt,
             angle: self.cam.angle,
-            roll,
-            horizon: live_center.max(0),
+            roll: world_render_roll,
+            horizon: if cpu_roll_frame_active {
+                (projection_pivot_y - source_origin_y).max(0) as i32
+            } else {
+                live_center.max(0)
+            },
         };
         // DAT_00429882 optical-zoom scalar. Pass the exact angular scalar to
         // the shared renderer chain. Terrain and polygon projection both use
@@ -2847,11 +2911,18 @@ impl FrameSource for MissionSession {
             fov_num: zoom_scalar,
             fov_den: 0,
             camera_pitch: view.pitch as u32,
-            viewport_x: world_viewport.x as i64,
-            viewport_y: world_viewport.y as i64,
-            viewport_width: world_viewport.w as i64,
-            viewport_height: world_viewport.h as i64,
-            optical_viewport_height: projection_center_h as i64,
+            viewport_x: render_world_viewport.x as i64,
+            viewport_y: render_world_viewport.y as i64,
+            viewport_width: render_world_viewport.w as i64,
+            viewport_height: render_world_viewport.h as i64,
+            optical_viewport_height: if cpu_roll_frame_active {
+                render_world_viewport.h as i64
+            } else {
+                projection_center_h as i64
+            },
+            projection_width: output_width_i64,
+            projection_height: output_height_i64,
+            enhanced_projection_precision: cpu_enhanced_mode,
             cloud_scroll_x: (mission_view.tick as i32).wrapping_mul(131_072),
             ..Default::default()
         };
@@ -2860,22 +2931,32 @@ impl FrameSource for MissionSession {
         // rely on the later heightfield pass to occlude below-horizon pixels.
         // Projection constants are pure functions of the frame/view state, so
         // this camera is identical to the object camera constructed below.
-        let celestial_out_w = self.frame.width as i64;
-        let celestial_out_h = self.frame.height as i64;
+        let celestial_out_w = output_width_i64;
+        let celestial_out_h = output_height_i64;
         let (celestial_kx, celestial_ky, celestial_shear_a, celestial_shear_b) =
-            cg_render::poly::rolled_projection_coefficients_zoom(
-                celestial_out_w,
-                celestial_out_h,
-                zoom_scalar,
-                0,
-                roll,
-            );
+            if cpu_enhanced_mode {
+                cg_render::poly::rolled_projection_coefficients_zoom_enhanced(
+                    celestial_out_w,
+                    celestial_out_h,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            } else {
+                cg_render::poly::rolled_projection_coefficients_zoom(
+                    celestial_out_w,
+                    celestial_out_h,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            };
         let celestial_pitch8 = cg_render::camera::presentation_object_pitch_displacement8(
             celestial_out_w,
             celestial_out_h,
             zoom_scalar,
             0,
-            roll,
+            world_render_roll,
             view.pitch as u32,
         );
         let celestial_cam = cg_render::poly::PolyCamera {
@@ -2886,11 +2967,14 @@ impl FrameSource for MissionSession {
             object_lighting: None,
             kx: celestial_kx,
             ky: celestial_ky,
-            center_x8: self.frame.width as i64 * 128,
-            center_y8: world_viewport.y as i64 * 256
+            center_x8: (projection_pivot_x - source_origin_x) * 256,
+            center_y8: (world_viewport.y as i64 * 256
                 + projection_center_h as i64 * 128
-                + celestial_pitch8 as i64,
-            shear_pivot_y8: world_viewport.y as i64 * 256 + projection_center_h as i64 * 128,
+                + celestial_pitch8 as i64)
+                - source_origin_y * 256,
+            shear_pivot_y8: (world_viewport.y as i64 * 256
+                + projection_center_h as i64 * 128)
+                - source_origin_y * 256,
             depth_scale: 0,
             pitch_roll_cos: 1 << 30,
             roll_shear_a: celestial_shear_a,
@@ -2918,10 +3002,10 @@ impl FrameSource for MissionSession {
                         star_field,
                         star_seed,
                         &celestial_cam,
-                        world_viewport.x as i64,
-                        world_viewport.y as i64,
-                        world_viewport.w as i64,
-                        world_viewport.h as i64,
+                        render_world_viewport.x as i64,
+                        render_world_viewport.y as i64,
+                        render_world_viewport.w as i64,
+                        render_world_viewport.h as i64,
                     );
                 }
                 if let Some(model) = celestial_object {
@@ -2929,13 +3013,13 @@ impl FrameSource for MissionSession {
                         frame,
                         model.as_ref(),
                         &celestial_cam,
-                        roll,
+                        world_render_roll,
                         celestial_sun_bearing,
                         celestial_sun_pitch_angle,
-                        world_viewport.x as i64,
-                        world_viewport.y as i64,
-                        world_viewport.w as i64,
-                        world_viewport.h as i64,
+                        render_world_viewport.x as i64,
+                        render_world_viewport.y as i64,
+                        render_world_viewport.w as i64,
+                        render_world_viewport.h as i64,
                     );
                 }
             },
@@ -2952,22 +3036,32 @@ impl FrameSource for MissionSession {
         // DAT_00429936 while terrain consumes the independent width-floored
         // V/S and CA quanta, but both chains now share the same presentation
         // aspect policy.
-        let frame_width_i64 = self.frame.width as i64;
-        let frame_height_i64 = self.frame.height as i64;
+        let frame_width_i64 = output_width_i64;
+        let frame_height_i64 = output_height_i64;
         let (projection_kx, projection_ky, roll_shear_a, roll_shear_b) =
-            cg_render::poly::rolled_projection_coefficients_zoom(
-                frame_width_i64,
-                frame_height_i64,
-                zoom_scalar,
-                0,
-                roll,
-            );
+            if cpu_enhanced_mode {
+                cg_render::poly::rolled_projection_coefficients_zoom_enhanced(
+                    frame_width_i64,
+                    frame_height_i64,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            } else {
+                cg_render::poly::rolled_projection_coefficients_zoom(
+                    frame_width_i64,
+                    frame_height_i64,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            };
         let object_pitch8 = cg_render::camera::presentation_object_pitch_displacement8(
             frame_width_i64,
             frame_height_i64,
             zoom_scalar,
             0,
-            roll,
+            world_render_roll,
             view.pitch as u32,
         );
         let poly_camera = cg_render::poly::PolyCamera {
@@ -2984,13 +3078,14 @@ impl FrameSource for MissionSession {
             }),
             kx: projection_kx,
             ky: projection_ky,
-            center_x8: self.frame.width as i64 * 128,
+            center_x8: (projection_pivot_x - source_origin_x) * 256,
             // Oracle center `[00424478]` is `(viewport_y<<8)+(viewport_h<<7)`
             // before pitch is added. Keep odd-height half rows in 8.8 rather
             // than truncating through the integer terrain horizon first.
-            center_y8: world_viewport.y as i64 * 256
+            center_y8: (world_viewport.y as i64 * 256
                 + projection_center_h as i64 * 128
-                + object_pitch8 as i64,
+                + object_pitch8 as i64)
+                - source_origin_y * 256,
             // DAT_00424478: the unpitched aperture-center row. Under roll it
             // is the horizontal-shear pivot shared with the terrain seed
             // chain; the full framebuffer center is 40+ rows lower in the
@@ -2998,14 +3093,26 @@ impl FrameSource for MissionSession {
             // terrain contact columns. Chin-window aperture extension clips
             // additional rows below without moving this center: the shear
             // pivot is a property of the pilot eye, not the clipped region.
-            shear_pivot_y8: world_viewport.y as i64 * 256 + projection_center_h as i64 * 128,
-            depth_scale: cg_render::object_depth_scale_normalized(
-                frame_width_i64,
-                frame_height_i64,
-                zoom_scalar,
-                0,
-                roll,
-            ),
+            shear_pivot_y8: (world_viewport.y as i64 * 256
+                + projection_center_h as i64 * 128)
+                - source_origin_y * 256,
+            depth_scale: if cpu_enhanced_mode {
+                cg_render::object_depth_scale_normalized_enhanced(
+                    frame_width_i64,
+                    frame_height_i64,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            } else {
+                cg_render::object_depth_scale_normalized(
+                    frame_width_i64,
+                    frame_height_i64,
+                    zoom_scalar,
+                    0,
+                    world_render_roll,
+                )
+            },
             // DAT_00429936 already carries the byte-chain roll cosine; do
             // not multiply that factor a second time at the projection site.
             pitch_roll_cos: 1 << 30,
@@ -3054,10 +3161,10 @@ impl FrameSource for MissionSession {
             .map(|clouds| (clouds.shade_table.as_slice(), self.object_fog_max_dist()));
         let object_lod_scale = object_lod_depth_scale(
             zoom_scalar,
-            self.frame.width as i64,
+            output_width_i64,
             world_viewport.w as i64,
         );
-        let object_view_plane_scale = object_view_plane_scale(zoom_scalar, roll);
+        let object_view_plane_scale = object_view_plane_scale(zoom_scalar, world_render_roll);
         let object_range_scale = self.object_range_scale();
         // Painter-ordered object pass, strictly serial. The former "parallel"
         // branch dispatched a single full-frame band through
@@ -3187,7 +3294,6 @@ impl FrameSource for MissionSession {
                 )
             })
             .collect();
-        let frame_width_i64 = self.frame.width as i64;
         // Ordnance effects are polygon objects in the oracle. Copy the exact
         // polygon camera projection state - including rolled KX/KY, the
         // pitch-displaced center, the unpitched viewport shear pivot, and the
@@ -3543,18 +3649,22 @@ impl FrameSource for MissionSession {
         // Oracle compositor order: precipitation is the final world-space
         // pass (`00457e08` -> `00457895`), after terrain/object/cloud and
         // ordnance imagery but before the sun-flare/whiteout screen effects.
-        // It consumes the same object projection camera and depth buffer.
+        // In CPU Enhanced these passes render into the unrolled source frame
+        // using the same unrolled projection and depth ordering as the world
+        // beneath them; the compositor then rotates precipitation and ghosts
+        // coherently with that world. CPU Original uses the direct output
+        // frame, so `render_world_viewport` is then the ordinary aperture.
+        self.weather
+            .advance_visibility(&poly_camera, &mut self.weather_visual_rng);
         if render_cpu_world {
-            self.weather
-                .advance_visibility(&poly_camera, &mut self.weather_visual_rng);
             self.weather.paint(
                 &mut self.frame,
                 &poly_camera,
                 cg_render::WeatherViewport {
-                    x: world_viewport.x,
-                    y: world_viewport.y,
-                    width: world_viewport.w,
-                    height: world_viewport.h,
+                    x: render_world_viewport.x,
+                    y: render_world_viewport.y,
+                    width: render_world_viewport.w,
+                    height: render_world_viewport.h,
                 },
             );
         }
@@ -3573,13 +3683,13 @@ impl FrameSource for MissionSession {
                         &mut self.frame,
                         flare,
                         &poly_camera,
-                        roll,
+                        world_render_roll,
                         self.sun_bearing,
                         self.sun_pitch_angle,
-                        world_viewport.x as i64,
-                        world_viewport.y as i64,
-                        world_viewport.w as i64,
-                        world_viewport.h as i64,
+                        render_world_viewport.x as i64,
+                        render_world_viewport.y as i64,
+                        render_world_viewport.w as i64,
+                        render_world_viewport.h as i64,
                         self.celestial_is_sun && flare_camera_gate,
                     )
                 })
@@ -3590,10 +3700,34 @@ impl FrameSource for MissionSession {
         };
         let ordnance_elapsed = ordnance_start.elapsed();
         let rotate_start = std::time::Instant::now();
-        // There is deliberately no finished-frame roll/crop pass. The world
-        // was sampled directly in the rolled frame by the terrain seed chain
-        // and direct polygon/ordnance projection, so this timing slot remains
-        // only as a zero-cost diagnostic compatibility counter.
+        // CPU Enhanced renders terrain, objects, clouds, celestial imagery,
+        // ordnance, precipitation, and flare imagery into an unrolled
+        // overscan frame, then applies the continuous oracle shear-composite
+        // once to the completed indexed world. That keeps the oracle's
+        // screen-space compositor while removing roll quantization from the
+        // terrain/object ray-seed chains. CPU Original keeps the direct
+        // rolled seeds and skips this pass entirely.
+        if cpu_roll_frame_active {
+            std::mem::swap(&mut self.frame, &mut self.enhanced_roll_frame);
+            // The output frame was not cleared while ownership was swapped
+            // into the overscan renderer. Regions outside the clipped world
+            // aperture must not retain last frame's pixels/depth.
+            self.frame.pixels.fill(0);
+            self.frame.depth.fill(u32::MAX);
+            cg_render::shear_roll_viewport_into(
+                &self.enhanced_roll_frame,
+                &mut self.frame,
+                &roll_composite,
+                world_viewport.x as i64,
+                world_viewport.y as i64,
+                world_viewport.w as i64,
+                world_viewport.h as i64,
+                source_origin_x,
+                source_origin_y,
+                projection_pivot_x,
+                projection_pivot_y,
+            );
+        }
         let rotate_elapsed = rotate_start.elapsed();
         let whiteout_start = std::time::Instant::now();
         // In-cloud whiteout is a whole-scene framebuffer remap in the oracle:
@@ -3964,16 +4098,33 @@ impl FrameSource for MissionSession {
                 roll_shear_a,
                 roll_shear_b,
             };
+            let composite_hud_point = |(screen_x, screen_y): (i32, i32)| {
+                if cpu_roll_frame_active {
+                    cg_render::shear_roll_forward_point(
+                        screen_x as i64,
+                        screen_y as i64,
+                        projection_pivot_x,
+                        projection_pivot_y,
+                        projection_pivot_x,
+                        projection_pivot_y,
+                        &roll_composite,
+                    )
+                } else {
+                    (screen_x, screen_y)
+                }
+            };
             let project_hud = |world_x: i64, world_y: i64, world_z: i64| {
                 hud_projection
                     .project(world_x, world_y, world_z)
-                    .map(|(screen_x, screen_y, _)| (screen_x, screen_y))
+                    .map(|(screen_x, screen_y, _)| composite_hud_point((screen_x, screen_y)))
             };
             // `00425aa0` rotated-record form for the pitch ladder
             // (`004afb10`), which sweeps a lateral parameter at fixed depth
             // rather than projecting world points.
             let project_hud_rotated = |lateral: i32, depth: i32, vertical: i32| {
-                hud_projection.project_rotated(lateral, depth, vertical)
+                hud_projection
+                    .project_rotated(lateral, depth, vertical)
+                    .map(composite_hud_point)
             };
             // GPU object rendering rotates points with the full floating-point
             // camera basis and lets the hardware viewport/output scaler place
@@ -5336,10 +5487,8 @@ impl FrameSource for DirectMissionHost<'_> {
             }
         }
         if gpu_renderer_dirty {
-            if let Err(error) = crate::config_store::persist_gpu_renderer(
-                self.session.renderer_mode == RendererMode::Gpu,
-            ) {
-                eprintln!("warning: could not write comanche.cfg GPU renderer: {error}");
+            if let Err(error) = crate::config_store::persist_renderer_mode(self.session.renderer_mode) {
+                eprintln!("warning: could not write comanche.cfg renderer: {error}");
             }
         }
         if anti_aliasing_dirty {

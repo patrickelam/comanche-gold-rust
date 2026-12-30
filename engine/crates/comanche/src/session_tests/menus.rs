@@ -265,25 +265,27 @@ fn gamepad_bumpers_step_bar0_tabs_and_dpad_adjusts_option_values() {
 }
 
 #[test]
-fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause() {
+fn escape_menu_renderer_row_cycles_live_backend_and_marks_shell_time_pause() {
     let Some(mut vfs) = regression_asset_vfs() else {
         return;
     };
     let (mut session, _) = build_mission_session_sized(&mut vfs, "C1M1", 32, 20);
     session.keybinds = Keybinds::defaults();
     assert!(session.advance(&empty_input()));
-    assert_eq!(session.renderer_mode, RendererMode::Cpu);
+    assert_eq!(session.renderer_mode, RendererMode::CpuOriginal);
 
     // Open BAR0 on the tab bar and step across GAME/CONTROL/OPTIONS/DETAIL
-    // to VIDEO. VIDEO rows are Full Screen, Gamma, Resolution, GPU Renderer,
+    // to VIDEO. VIDEO rows are Full Screen, Gamma, Resolution, Renderer,
     // MSAA, FXAA, Terrain Distance, Object Detail/Dist; the first Down
-    // enters item focus and the next three reach GPU Renderer.
+    // enters item focus and the next three reach Renderer.
     open_pause_category(&mut session, 4);
     for _ in 0..4 {
         press_key(&mut session, Key::ArrowDown);
     }
 
     let before_toggle_tick = session.sim.tick;
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.renderer_mode, RendererMode::CpuEnhanced);
     assert!(session.advance(&key_edge_input(Key::Enter)));
     assert_eq!(session.renderer_mode, RendererMode::Gpu);
     assert!(
@@ -297,7 +299,7 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     );
     assert_eq!(
         session.sim.tick,
-        before_toggle_tick + 1,
+        before_toggle_tick + 2,
         "the pause is a fixed-timestep timebase adjustment, not a dropped menu quantum"
     );
     let flags = session.take_config_persistence_flags();
@@ -311,14 +313,14 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
     // Toggling back is immediate, drops the hardware renderer resources,
     // and does not request another upload pause.
     assert!(session.advance(&key_edge_input(Key::Enter)));
-    assert_eq!(session.renderer_mode, RendererMode::Cpu);
+    assert_eq!(session.renderer_mode, RendererMode::CpuOriginal);
     assert!(session.gpu_renderer.is_none());
     assert!(!session.presentation_time_pause_pending);
     assert!(session.gpu_renderer_config_dirty);
     let _ = session.take_config_persistence_flags();
 
-    // The MSAA row sits immediately below GPU Renderer. While the CPU backend
-    // is active it is visible but disabled: activation neither changes the
+    // The MSAA row sits immediately below Renderer. While a CPU backend is
+    // active it is visible but disabled: activation neither changes the
     // setting nor raises a persistence write.
     assert_eq!(session.gpu_msaa, crate::config_store::GpuMsaaMode::Off);
     assert!(session.advance(&key_edge_input(Key::ArrowDown)));
@@ -334,6 +336,8 @@ fn escape_menu_gpu_renderer_row_toggles_live_backend_and_marks_shell_time_pause(
         msaa_4x: true,
     };
     assert!(session.advance(&key_edge_input(Key::ArrowUp)));
+    assert!(session.advance(&key_edge_input(Key::Enter)));
+    assert_eq!(session.renderer_mode, RendererMode::CpuEnhanced);
     assert!(session.advance(&key_edge_input(Key::Enter)));
     assert_eq!(session.renderer_mode, RendererMode::Gpu);
     assert!(session.advance(&key_edge_input(Key::ArrowDown)));

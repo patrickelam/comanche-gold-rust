@@ -856,10 +856,9 @@ pub trait FrameSource {
     /// responsible for forwarding the value into any later mission session.
     fn set_gpu_display_capabilities(&mut self, _capabilities: GpuDisplayCapabilities) {}
 
-    /// Whether this source wants the experimental GPU world path for the
-    /// current frame. CPU rendering remains the default implementation of
-    /// `render`; GPU-capable sources still produce the same indexed frame so
-    /// cockpit/HUD/menu chrome can be composited over the hardware world.
+    /// Whether this source wants the GPU world path for the current frame.
+    /// GPU-capable sources still produce the same indexed frame so cockpit,
+    /// HUD, and menu chrome can be composited over the hardware world.
     fn gpu_world_requested(&self) -> bool {
         false
     }

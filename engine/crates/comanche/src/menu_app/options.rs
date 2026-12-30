@@ -33,7 +33,7 @@ impl GameApp {
     const OPTION_TERRAIN_DISTANCE: usize = 17;
     const OPTION_OBJECT_DISTANCE: usize = 18;
     const OPTION_SHOW_FPS: usize = 19;
-    const OPTION_GPU_RENDERER: usize = 20;
+    const OPTION_RENDERER: usize = 20;
     const OPTION_GPU_MSAA: usize = 21;
     const OPTION_GPU_FXAA: usize = 22;
     const OPTION_AIRCRAFT_SELECTION: usize = 23;
@@ -165,8 +165,8 @@ impl GameApp {
                     adjust(Self::OPTION_OBJECT_DISTANCE),
                 ),
                 (
-                    "GPU Renderer".to_string(),
-                    adjust(Self::OPTION_GPU_RENDERER),
+                    "Renderer".to_string(),
+                    adjust(Self::OPTION_RENDERER),
                 ),
                 ("GPU MSAA".to_string(), adjust(Self::OPTION_GPU_MSAA)),
                 ("GPU FXAA".to_string(), adjust(Self::OPTION_GPU_FXAA)),
@@ -248,10 +248,12 @@ impl GameApp {
     fn options_row_enabled(&self, row: usize) -> bool {
         match row {
             Self::OPTION_GPU_MSAA => {
-                self.enhancements.gpu_renderer
+                self.enhancements.renderer_mode == config_store::RendererMode::Gpu
                     && (self.gpu_capabilities.msaa_2x || self.gpu_capabilities.msaa_4x)
             }
-            Self::OPTION_GPU_FXAA => self.enhancements.gpu_renderer,
+            Self::OPTION_GPU_FXAA => {
+                self.enhancements.renderer_mode == config_store::RendererMode::Gpu
+            }
             _ => true,
         }
     }
@@ -333,7 +335,7 @@ impl GameApp {
             Self::OPTION_OBJECT_DISTANCE => {
                 render_distance_level_label(self.enhancements.object_distance_level).to_string()
             }
-            Self::OPTION_GPU_RENDERER => on_off_label(self.enhancements.gpu_renderer).to_string(),
+            Self::OPTION_RENDERER => self.enhancements.renderer_mode.label().to_string(),
             Self::OPTION_GPU_MSAA => self
                 .enhancements
                 .gpu_msaa
@@ -393,7 +395,7 @@ impl GameApp {
         }
         if self.options_page == OptionsPage::Video {
             rows.push((
-                "|.|0|dGPU renderer experimental; distances extend stock range".to_string(),
+                "|.|0|dGPU renderer preferred; distances extend stock range".to_string(),
                 None,
             ));
         }
@@ -634,8 +636,9 @@ impl GameApp {
                 };
                 self.persist_enhancement_settings();
             }
-            Self::OPTION_GPU_RENDERER => {
-                self.enhancements.gpu_renderer = !self.enhancements.gpu_renderer;
+            Self::OPTION_RENDERER => {
+                self.enhancements.renderer_mode =
+                    self.enhancements.renderer_mode.cycle(forward);
                 self.persist_enhancement_settings();
             }
             Self::OPTION_GPU_MSAA => {

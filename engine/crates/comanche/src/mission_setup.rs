@@ -1948,10 +1948,11 @@ fn build_mission_session_inner(
     let shade_table = clouds
         .as_ref()
         .map(|clouds| std::sync::Arc::new(clouds.shade_table.clone()));
-    // Direct-projection architecture: terrain, sky, clouds, objects, and
-    // ordnance all consume roll in their ray/projection seeds, so the world
-    // renders straight into the output-sized frame. There is no overscanned
-    // intermediate or finished-frame shear warp to resample detail.
+    // CPU Original renders terrain, sky, clouds, objects, and ordnance
+    // straight into the output-sized frame with roll in their ray/projection
+    // seeds. CPU Enhanced owns a separate lazily resized overscan frame for
+    // its unrolled source image; leaving it 1x1 here keeps the canonical CPU
+    // and GPU paths from paying that allocation.
     let mut world_frame = Frame::new(width, height);
     world_frame.blend_table = Some(blend_table.clone());
     world_frame.shade_table = shade_table.clone();
@@ -2002,6 +2003,7 @@ fn build_mission_session_inner(
             horizon: base_horizon,
         },
         frame: world_frame,
+        enhanced_roll_frame: Frame::new(1, 1),
         pre_panel_scratch: Vec::new(),
         blend_table,
         shade_table,
@@ -2182,7 +2184,11 @@ fn build_mission_session_inner(
         fps_frames: 0,
         fps_value: 0,
         frame_timing: crate::mission_session::FrameTimingAccum::default(),
-        renderer_mode: crate::cli_config::RendererMode::Cpu,
+        // Mission construction is canonical/headless-safe CPU Original.
+        // Interactive shell constructors immediately overlay the configured
+        // presentation renderer; replay and diagnostic callers must not
+        // inherit that interactive default here.
+        renderer_mode: crate::cli_config::RendererMode::CpuOriginal,
         gpu_msaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_msaa,
         gpu_fxaa: config_store::EnhancementSettings::from_config(config.as_ref()).gpu_fxaa,
         gpu_capabilities: cg_shell::GpuDisplayCapabilities::default(),

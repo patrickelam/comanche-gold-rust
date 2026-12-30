@@ -137,9 +137,9 @@ pub(crate) fn debug_assets(assets: &mut dyn AssetSource, stem: &str) {
     }
 }
 
-/// Render the experimental GPU world for one real mission scene without a
-/// window. This validation command intentionally excludes the CPU cockpit
-/// overlay so terrain/object color and occlusion can be inspected directly.
+/// Render the GPU world for one real mission scene without a window. This
+/// validation command intentionally excludes the CPU cockpit overlay so
+/// terrain/object color and occlusion can be inspected directly.
 pub(crate) fn debug_gpu_frame(
     assets: &mut dyn AssetSource,
     stem: &str,
@@ -147,8 +147,15 @@ pub(crate) fn debug_gpu_frame(
     height: usize,
     ticks: usize,
     out: &str,
+    camera_mode: Option<u8>,
+    camera_yaw: Option<u32>,
+    camera_pitch: Option<i32>,
+    weather_mode: Option<i32>,
 ) -> Result<(), String> {
     let (mut session, palette) = build_mission_session_sized(assets, stem, width, height);
+    if let Some(mode) = weather_mode {
+        session.weather.set_mode(mode);
+    }
     if ticks > 1 {
         session.collective = 1023;
         for _ in 1..ticks {
@@ -171,14 +178,55 @@ pub(crate) fn debug_gpu_frame(
         mouse_button_events: 0,
     };
     session.advance(&input);
+    if let Some(mode) = camera_mode {
+        session.camera_system.select_mode(mode);
+    }
+    if let Some(yaw) = camera_yaw {
+        session.cam.angle = yaw;
+        session.view.yaw = yaw;
+    }
+    if let Some(pitch) = camera_pitch {
+        session.view.pitch = pitch;
+    }
+    if weather_mode.is_some() {
+        let weather_viewport = session.world_viewport_rect();
+        let weather_optical_height = session.optical_aperture_height(weather_viewport.h);
+        let weather_cam = crate::mission_gpu::scene::gpu_celestial_poly_camera(
+            &session,
+            weather_viewport.y,
+            weather_optical_height,
+        );
+        session
+            .weather
+            .advance_visibility(&weather_cam, &mut session.weather_visual_rng);
+    }
     let scene = session.extract_gpu_scene();
-    let rgba = crate::mission_gpu::render_scene_offscreen(
+    let world_viewport = session.world_viewport_rect();
+    let optical_height = session.optical_aperture_height(world_viewport.h);
+    let aperture_offset = crate::mission_gpu::projection::aperture_center_offset_ndc(
+        world_viewport.h,
+        optical_height,
+    );
+    let rgba = crate::mission_gpu::render_scene_offscreen_viewport(
         width as u32,
         height as u32,
         &session.terrain,
         &scene,
         session.clouds.as_ref(),
         palette.as_ref(),
+        cg_shell::GpuWorldViewport {
+            x: world_viewport.x as u32,
+            y: world_viewport.y as u32,
+            width: world_viewport.w as u32,
+            height: world_viewport.h as u32,
+            surface_width: width as u32,
+            surface_height: height as u32,
+            source_x: world_viewport.x,
+            source_y: world_viewport.y,
+            source_width: world_viewport.w,
+            source_height: world_viewport.h,
+        },
+        aperture_offset,
     )?;
     let mut rgb = Vec::with_capacity(width * height * 3);
     for pixel in rgba.chunks_exact(4) {
@@ -227,8 +275,13 @@ pub(crate) fn debug_gpu_frame(
             )
         })
         .collect();
+    let weather_parts = scene
+        .objects
+        .iter()
+        .filter(|part| part.model.name.starts_with("gpu-weather-"))
+        .count();
     println!(
-        "debug-gpu-frame {stem}: {}x{} ticks={} objects={} triangles={} sky={} {:?} fog={} {:?} ordnance={:?} -> {out}",
+        "debug-gpu-frame {stem}: {}x{} ticks={} objects={} triangles={} sky={} {:?} fog={} {:?} ordnance={:?} weather_parts={} weather_mode={} active_particles={} -> {out}",
         width,
         height,
         ticks,
@@ -239,6 +292,9 @@ pub(crate) fn debug_gpu_frame(
         scene.fog_color_index,
         palette[scene.fog_color_index as usize],
         ordnance_names,
+        weather_parts,
+        session.weather.mode(),
+        session.weather.active_count(),
     );
     println!(
         "debug-gpu-frame altitude: camera={} cloud={:?}",

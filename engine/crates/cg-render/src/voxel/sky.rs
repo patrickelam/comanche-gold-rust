@@ -13,6 +13,7 @@ pub(crate) fn sky_row_step(width: i64, fov_num: u32, fov_den: u32) -> i64 {
 /// Byte chain: `t=(q*AX)>>14`, then `step=-high32(t*roll_cos)`. The
 /// framebuffer dimensions determine mode aspect AX; the viewport width
 /// determines the width-floored q quantum.
+#[allow(dead_code)]
 pub(crate) fn oracle_sky_row_step(
     screen_width: i64,
     screen_height: i64,
@@ -21,11 +22,40 @@ pub(crate) fn oracle_sky_row_step(
     fov_den: u32,
     roll: u32,
 ) -> i64 {
+    oracle_sky_row_step_precision(
+        screen_width,
+        screen_height,
+        viewport_width,
+        fov_num,
+        fov_den,
+        roll,
+        false,
+    )
+}
+
+/// CPU Enhanced form of the sky row step. Only the width-divided tangent
+/// quantum changes: it is rounded rather than floor-truncated. The rest of
+/// the byte-decoded aspect/roll chain remains intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn oracle_sky_row_step_precision(
+    screen_width: i64,
+    screen_height: i64,
+    viewport_width: i64,
+    fov_num: u32,
+    fov_den: u32,
+    roll: u32,
+    round_horizontal_tangent_quantum: bool,
+) -> i64 {
     let half_fov_angle = crate::camera::zoom_scalar_from_fraction(fov_num, fov_den) >> 1;
     let (sin_half, cos_half) = crate::camera::trig31(half_fov_angle);
     let cos_half = (cos_half as i64).max(1);
     let tangent_q17 = ((sin_half as i64) << 17) / cos_half;
-    let tangent_quantum = tangent_q17 / viewport_width.max(1);
+    let width = viewport_width.max(1);
+    let tangent_quantum = if round_horizontal_tangent_quantum {
+        (tangent_q17 + width / 2) / width
+    } else {
+        tangent_q17 / width
+    };
     let aspect_x_q16 = crate::camera::aspect_x(screen_width, screen_height) as i64;
     let scaled_tangent = (tangent_quantum * aspect_x_q16) >> 14;
     let (_, roll_cos) = crate::camera::clamped_roll_trig31(roll);

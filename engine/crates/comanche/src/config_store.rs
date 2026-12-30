@@ -324,12 +324,88 @@ pub(crate) const TERRAIN_DISTANCE_KEY: &str = "terrain_distance";
 /// Object channel: scales object LOD transitions, the visibility cull
 /// window, and the matching object fog range.
 pub(crate) const OBJECT_DISTANCE_KEY: &str = "object_distance";
-/// Experimental hardware world-renderer toggle. This is presentation-only:
-/// CPU remains the canonical/headless renderer and the default.
+/// Interactive renderer selection key: `cpu`, `cpu-enhanced`, or `gpu`.
+/// This is presentation-only: CPU Original remains the canonical
+/// oracle/headless renderer while GPU is the preferred interactive default.
+pub(crate) const RENDERER_KEY: &str = "renderer";
+/// Legacy hardware world-renderer boolean. New configurations use
+/// `renderer`; this key remains a read-only migration source when the
+/// explicit renderer key is absent.
 pub(crate) const GPU_RENDERER_KEY: &str = "gpu_renderer";
-/// Legacy boolean 4x MSAA toggle for the experimental hardware world
-/// renderer. New configs use `gpu_msaa`; this key remains a read-only
-/// migration source.
+
+/// Interactive world-renderer backend selected by the Video options. GPU is
+/// the preferred interactive default; CPU Original remains the canonical
+/// oracle reference, and CPU Enhanced is an optional higher-precision
+/// presentation variant. None of these modes changes simulation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RendererMode {
+    CpuOriginal,
+    CpuEnhanced,
+    Gpu,
+}
+
+impl RendererMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cpu" | "cpu-original" | "cpu_original" | "original" => Some(Self::CpuOriginal),
+            "cpu-enhanced" | "cpu_enhanced" | "enhanced-cpu" | "enhanced_cpu" => {
+                Some(Self::CpuEnhanced)
+            }
+            "gpu" | "hardware" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_config_value(self) -> &'static str {
+        match self {
+            Self::CpuOriginal => "cpu",
+            Self::CpuEnhanced => "cpu-enhanced",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CpuOriginal => "CPU (Original)",
+            Self::CpuEnhanced => "CPU Enhanced",
+            Self::Gpu => "GPU",
+        }
+    }
+
+    pub(crate) fn cycle(self, forward: bool) -> Self {
+        const MODES: [RendererMode; 3] = [
+            RendererMode::CpuOriginal,
+            RendererMode::CpuEnhanced,
+            RendererMode::Gpu,
+        ];
+        let index = MODES.iter().position(|mode| *mode == self).unwrap_or(0) as i32;
+        let count = MODES.len() as i32;
+        MODES[(index + if forward { 1 } else { -1 }).rem_euclid(count) as usize]
+    }
+}
+
+/// Resolve the renderer mode from a parsed config. The explicit tri-state
+/// key wins; when it is absent, the legacy boolean remains honored exactly
+/// so existing `gpu_renderer = false` configurations still select the
+/// oracle CPU renderer rather than being force-migrated.
+pub(crate) fn renderer_mode_from_config(config: &Config) -> RendererMode {
+    if let Some(value) = config.get("enhancements", RENDERER_KEY) {
+        if let Some(mode) = RendererMode::parse(value) {
+            return mode;
+        }
+    }
+    if config.get("enhancements", GPU_RENDERER_KEY).is_some() {
+        if config.bool_or("enhancements", GPU_RENDERER_KEY, true) {
+            RendererMode::Gpu
+        } else {
+            RendererMode::CpuOriginal
+        }
+    } else {
+        RendererMode::Gpu
+    }
+}
+/// Legacy boolean 4x MSAA toggle for the hardware world renderer. New
+/// configs use `gpu_msaa`; this key remains a read-only migration source.
 pub(crate) const GPU_ANTI_ALIASING_KEY: &str = "gpu_anti_aliasing";
 /// Hardware world-renderer MSAA mode: `off`, `2x`, or `4x`.
 pub(crate) const GPU_MSAA_KEY: &str = "gpu_msaa";
@@ -430,8 +506,9 @@ pub(crate) struct EnhancementSettings {
     pub terrain_distance_level: u8,
     /// Object Detail/Distance preset level, same scale as terrain.
     pub object_distance_level: u8,
-    /// Experimental hardware world renderer. Off by default.
-    pub gpu_renderer: bool,
+    /// Interactive presentation renderer. GPU is on by default; CPU
+    /// Original remains the canonical oracle reference.
+    pub renderer_mode: RendererMode,
     /// MSAA mode in the hardware world renderer. Off by default.
     pub gpu_msaa: GpuMsaaMode,
     /// FXAA post-process in the hardware world renderer. Off by default.
@@ -444,8 +521,9 @@ pub(crate) struct EnhancementSettings {
 }
 
 impl EnhancementSettings {
-    /// Stock defaults: enhancements off except the roster aircraft
-    /// permission, which the host ships enabled.
+    /// Shipping defaults: gameplay/render-distance enhancements off, the
+    /// interactive GPU presentation backend on, and roster aircraft
+    /// permission enabled.
     pub(crate) fn stock() -> Self {
         Self {
             enhanced_rockets: false,
@@ -453,7 +531,7 @@ impl EnhancementSettings {
             enhanced_hellfires: false,
             terrain_distance_level: 0,
             object_distance_level: 0,
-            gpu_renderer: false,
+            renderer_mode: RendererMode::Gpu,
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
             allow_aircraft_selection: true,
@@ -487,7 +565,7 @@ impl EnhancementSettings {
             enhanced_hellfires: config.bool_or("enhancements", ENHANCED_HELLFIRES_KEY, false),
             terrain_distance_level: channel(TERRAIN_DISTANCE_KEY),
             object_distance_level: channel(OBJECT_DISTANCE_KEY),
-            gpu_renderer: config.bool_or("enhancements", GPU_RENDERER_KEY, false),
+            renderer_mode: renderer_mode_from_config(config),
             gpu_msaa: config
                 .get("enhancements", GPU_MSAA_KEY)
                 .and_then(GpuMsaaMode::parse)
@@ -555,8 +633,8 @@ pub(crate) fn enhancement_edits(settings: &EnhancementSettings) -> Vec<(String, 
         ),
         (
             "enhancements".to_string(),
-            GPU_RENDERER_KEY.to_string(),
-            bool_text(settings.gpu_renderer),
+            RENDERER_KEY.to_string(),
+            settings.renderer_mode.as_config_value().to_string(),
         ),
         (
             "enhancements".to_string(),
@@ -590,20 +668,16 @@ pub(crate) fn persist_enhancements(settings: &EnhancementSettings) -> io::Result
     write_config_edits(&edits)
 }
 
-/// Persist only the live presentation-backend bit changed by BAR0's GPU
-/// Renderer row. This deliberately avoids rewriting the gameplay/render-
-/// distance enhancement keys from a mission session that does not own their
+/// Persist only the live presentation backend changed by BAR0's Renderer
+/// row. This deliberately avoids rewriting the gameplay/render-distance
+/// enhancement keys from a mission session that does not own their
 /// interactive frontend state.
-pub(crate) fn persist_gpu_renderer(enabled: bool) -> io::Result<()> {
-    write_config_edits(&[(
-        "enhancements",
-        GPU_RENDERER_KEY,
-        bool_text(enabled).as_str(),
-    )])
+pub(crate) fn persist_renderer_mode(mode: RendererMode) -> io::Result<()> {
+    write_config_edits(&[("enhancements", RENDERER_KEY, mode.as_config_value())])
 }
 
 /// Persist only the live AA settings changed by BAR0's VIDEO rows. Like
-/// `persist_gpu_renderer`, this avoids rewriting unrelated enhancement keys
+/// `persist_renderer_mode`, this avoids rewriting unrelated enhancement keys
 /// from a mission session that does not own their interactive frontend state.
 pub(crate) fn persist_gpu_antialiasing_settings(
     msaa: GpuMsaaMode,
@@ -616,7 +690,7 @@ pub(crate) fn persist_gpu_antialiasing_settings(
 }
 
 /// Persist only the live render-distance levels changed by BAR0's VIDEO
-/// rows. Like `persist_gpu_renderer`, this avoids rewriting unrelated
+/// rows. Like `persist_renderer_mode`, this avoids rewriting unrelated
 /// gameplay enhancement keys from a mission session that does not own their
 /// interactive frontend state.
 pub(crate) fn persist_render_distance_levels(
@@ -1142,19 +1216,38 @@ mod tests {
     }
 
     #[test]
-    fn enhancement_settings_default_to_stock_and_round_trip_through_text() {
+    fn enhancement_settings_use_shipping_defaults_and_round_trip_through_text() {
         assert_eq!(
             EnhancementSettings::from_config(None),
             EnhancementSettings::stock()
         );
+        assert_eq!(EnhancementSettings::stock().renderer_mode, RendererMode::Gpu);
         let config = Config::parse(
-            "[enhancements]\nenhanced_rockets = true\nenhanced_cannon = true\nenhanced_hellfires = true\ngpu_renderer = true\ngpu_anti_aliasing = true\n",
+            "[enhancements]\nenhanced_rockets = true\nenhanced_cannon = true\nenhanced_hellfires = true\nrenderer = gpu\ngpu_anti_aliasing = true\n",
         );
         let settings = EnhancementSettings::from_config(Some(&config));
         assert!(settings.enhanced_rockets);
         assert!(settings.enhanced_cannon);
         assert!(settings.enhanced_hellfires);
-        assert!(settings.gpu_renderer);
+        assert_eq!(settings.renderer_mode, RendererMode::Gpu);
+        let gpu_off = Config::parse("[enhancements]\ngpu_renderer = false\n");
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&gpu_off)).renderer_mode,
+            RendererMode::CpuOriginal,
+            "legacy explicit false remains an oracle-CPU opt-in"
+        );
+        let enhanced_cpu = Config::parse("[enhancements]\nrenderer = cpu-enhanced\n");
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&enhanced_cpu)).renderer_mode,
+            RendererMode::CpuEnhanced
+        );
+        let explicit_renderer_wins = Config::parse(
+            "[enhancements]\ngpu_renderer = false\nrenderer = gpu\n",
+        );
+        assert_eq!(
+            EnhancementSettings::from_config(Some(&explicit_renderer_wins)).renderer_mode,
+            RendererMode::Gpu
+        );
         assert_eq!(settings.gpu_msaa, GpuMsaaMode::X4);
         assert!(!settings.gpu_fxaa);
         assert_eq!(settings.terrain_distance_level, 0);
@@ -1196,9 +1289,9 @@ mod tests {
         assert_eq!(aa_settings.gpu_msaa, GpuMsaaMode::X2);
         assert!(aa_settings.gpu_fxaa);
 
-        // The roster-aircraft permission is the one defaulted-on
-        // enhancement: absent key means allowed, explicit false restores
-        // the stock single-aircraft campaign, and persistence round-trips.
+        // The roster-aircraft permission is also defaulted on: absent key
+        // means allowed, explicit false restores the stock single-aircraft
+        // campaign, and persistence round-trips.
         assert!(settings.allow_aircraft_selection);
         let aircraft_off = Config::parse("[enhancements]\nallow_aircraft_selection = false\n");
         assert!(!EnhancementSettings::from_config(Some(&aircraft_off)).allow_aircraft_selection);
@@ -1334,7 +1427,7 @@ mod tests {
             enhanced_hellfires: false,
             terrain_distance_level: 0,
             object_distance_level: 4,
-            gpu_renderer: false,
+            renderer_mode: RendererMode::CpuOriginal,
             gpu_msaa: GpuMsaaMode::Off,
             gpu_fxaa: false,
             allow_aircraft_selection: true,

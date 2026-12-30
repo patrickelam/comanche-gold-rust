@@ -33,14 +33,7 @@ pub(crate) fn cli_flight_model() -> Option<cg_core::FlightModel> {
     None
 }
 
-/// Interactive world-renderer backend selected by the Video options.
-/// CPU is the default everywhere; the GPU path is an experimental
-/// presentation-only prototype and never changes simulation state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RendererMode {
-    Cpu,
-    Gpu,
-}
+pub(crate) use crate::config_store::RendererMode;
 
 /// Forward-cockpit artwork/layout family. `Comanche` is the canonical retail
 /// panel; the others are original procedural panels keyed to the selected
@@ -117,19 +110,14 @@ pub(crate) fn effective_seat_lateral(vehicle: &cg_core::VehicleProfile) -> i32 {
     vehicle.seat_lateral_offset
 }
 
-/// Resolve the interactive world renderer. `[enhancements] gpu_renderer`
-/// selects the experimental GPU path; everything else keeps the canonical
-/// CPU default.
+/// Resolve the interactive world renderer. `[enhancements] renderer`
+/// defaults to GPU for new configurations; the legacy `gpu_renderer` boolean
+/// remains a read-only migration source when the explicit key is absent.
 pub(crate) fn configured_renderer() -> RendererMode {
-    let config = crate::config_store::load_config();
-    if config
+    crate::config_store::load_config()
         .as_ref()
-        .is_some_and(|config| config.bool_or("enhancements", crate::config_store::GPU_RENDERER_KEY, false))
-    {
-        RendererMode::Gpu
-    } else {
-        RendererMode::Cpu
-    }
+        .map(crate::config_store::renderer_mode_from_config)
+        .unwrap_or(RendererMode::Gpu)
 }
 
 /// Parse `--collisions-off` (or `--no-collisions`) from the process

@@ -41,8 +41,8 @@ pub use render::{
     render_full_serial, render_full_serial_profiled,
 };
 pub use rot::{
-    rotate_crop_frame, rotate_frame, roll_overscan_size, shear_roll_forward_point,
-    shear_roll_frame,
+    rotate_crop_frame, rotate_frame, roll_overscan_size, roll_overscan_viewport_geometry,
+    shear_roll_forward_point, shear_roll_frame, shear_roll_viewport_into,
 };
 
 /// Fixed-point fractional bits for world positions (units of one cell).
@@ -163,6 +163,19 @@ pub struct RenderParams {
     /// aperture height here while `viewport_height` clips the extended rows;
     /// the extension reveals more of the same view instead of moving it.
     pub optical_viewport_height: i64,
+    /// Logical output-frame dimensions used by the projection coefficient
+    /// chain when they differ from the physical framebuffer allocation.
+    /// Zero selects the frame dimensions, preserving the ordinary direct
+    /// renderer. CPU Enhanced uses an overscanned physical frame so roll can
+    /// be composited afterward; its focal/aspect constants must still be
+    /// those of the final output frame, not of the larger scratch allocation.
+    pub projection_width: i64,
+    pub projection_height: i64,
+    /// CPU Enhanced focal precision selector. When true, the width-divided
+    /// horizontal tangent quantum is rounded rather than floor-truncated.
+    /// This is deliberately a renderer-local boolean rather than a host
+    /// presentation-mode type; CPU Original always leaves it false.
+    pub enhanced_projection_precision: bool,
     /// Oracle animated cloud-lattice offsets `_DAT_0042cc04/08`, in the
     /// raycaster's shifted world-position units. The runtime cloud upkeep
     /// adds 0x20000 to the x offset once per simulation tick; the z offset
@@ -193,6 +206,9 @@ impl Default for RenderParams {
             viewport_width: 0,
             viewport_height: 0,
             optical_viewport_height: 0,
+            projection_width: 0,
+            projection_height: 0,
+            enhanced_projection_precision: false,
             cloud_scroll_x: 0,
             cloud_scroll_z: 0,
             negative_mip_cap_quality: 0,

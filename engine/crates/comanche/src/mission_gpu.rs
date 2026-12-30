@@ -1,9 +1,9 @@
-//! Experimental GPU world renderer used only by the interactive shell.
+//! GPU world renderer used by the interactive shell.
 //!
-//! The CPU simulation and canonical software renderer remain authoritative.
-//! This module extracts a read-only presentation scene from the mission host,
-//! uploads canonical terrain/3DO data, and rasterizes terrain plus mission
-//! objects into shared GPU color/depth targets.
+//! The CPU simulation and canonical software renderer remain authoritative
+//! oracle references. This module extracts a read-only presentation scene
+//! from the mission host, uploads canonical terrain/3DO data, and rasterizes
+//! terrain plus mission objects into shared GPU color/depth targets.
 
 pub(crate) mod object;
 pub(crate) mod offscreen;
@@ -21,15 +21,15 @@ use std::rc::Rc;
 use cg_asset::three_do::Model;
 use cg_mission::TransformEntry;
 
-pub(crate) use offscreen::render_scene_offscreen;
+pub(crate) use offscreen::{render_scene_offscreen, render_scene_offscreen_viewport};
 pub(crate) use renderer::{padded_intermediate_mip, GpuWorldRenderer};
 
 const WORLD_UNITS_PER_CELL: f32 = 524288.0;
 const OBJECT_SCALE: i64 = cg_mission::position_units_for_feet(1);
-// The GPU prototype deliberately uses a far stock-equivalent terrain horizon.
-// Interactive users expect the optical horizon rather than the original close
-// voxel fade; object LOD/cull distances remain governed by the canonical
-// Render Distance preset.
+// The GPU presentation path deliberately uses a far stock-equivalent terrain
+// horizon. Interactive users expect the optical horizon rather than the
+// original close voxel fade; object LOD/cull distances remain governed by the
+// canonical Render Distance preset.
 const STOCK_GPU_DISTANCE_CELLS: f32 = 6144.0;
 const INITIAL_VERTEX_CAPACITY: usize = 32_768;
 
@@ -55,6 +55,14 @@ pub(crate) struct GpuSceneObjectPart {
     /// and the camera-basis conversion because their screen placement is the
     /// authoritative oracle projection result.
     pub(crate) camera_vertices: Option<Vec<[f32; 3]>>,
+    /// Presentation-generated effect coverage overriding the face-family
+    /// alpha approximation. The part still uses a transparent face family so
+    /// it never writes depth; this value only selects its source-over weight.
+    pub(crate) alpha_override: Option<f32>,
+    /// Oracle compositing layer for ordnance, precipitation, and lens-flare
+    /// imagery. These primitives are drawn after the translucent cloud plane;
+    /// ordinary terrain/object geometry remains in the pre-cloud pass.
+    pub(crate) post_cloud: bool,
 }
 
 #[derive(Clone)]
@@ -72,9 +80,9 @@ pub(crate) struct GpuScene {
     /// fractions of this context-dependent crossing.
     pub(crate) terrain_detail_mip0_cells: f32,
     /// Distance at which sub-cell detail fades out. Unlike the software
-    /// renderer's enhanced-distance optimization, the experimental GPU path
-    /// intentionally scales this with Terrain Distance so high-frequency
-    /// detail remains visible farther into the extended terrain range.
+    /// renderer's enhanced-distance optimization, the GPU path intentionally
+    /// scales this with Terrain Distance so high-frequency detail remains
+    /// visible farther into the extended terrain range.
     pub(crate) terrain_detail_cutoff_cells: f32,
     pub(crate) fog_color_index: u8,
     pub(crate) sky_color_index: u8,

@@ -58,6 +58,8 @@ pub(crate) struct GpuWorldRenderer {
     pub(crate) object_scratch: GpuObjectScratch,
     pub(crate) object_opaque_bytes: Vec<u8>,
     pub(crate) object_translucent_bytes: Vec<u8>,
+    pub(crate) object_post_opaque_bytes: Vec<u8>,
+    pub(crate) object_post_translucent_bytes: Vec<u8>,
 }
 
 /// Padded intermediate maximum-height mip: each texel is the maximum height
@@ -872,11 +874,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-    // Full-screen translucent cloud-plane composite. This runs after the
-    // terrain/object passes and depth-tests the plane against their shared
-    // depth buffer. That preserves the oracle painter-order rule: below the
-    // plane terrain and objects can occlude clouds, while above the plane the
-    // same translucent layer can lie in front of terrain and objects.
+    // Full-screen translucent cloud-plane composite. This runs after terrain
+    // and ordinary object geometry, then ordnance/precipitation/flare imagery
+    // is layered over it in the post-cloud object passes. The plane depth-tests
+    // against the shared terrain/object depth buffer but intentionally does not
+    // write depth; post-cloud effects therefore retain oracle painter order
+    // rather than being physically occluded by the translucent plane.
     const CLOUD_SHADER: &'static str = r#"
 struct CameraUniforms {
     camera: vec4<f32>,
@@ -1747,6 +1750,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             object_scratch: GpuObjectScratch::default(),
             object_opaque_bytes: Vec::new(),
             object_translucent_bytes: Vec::new(),
+            object_post_opaque_bytes: Vec::new(),
+            object_post_translucent_bytes: Vec::new(),
         }
     }
 

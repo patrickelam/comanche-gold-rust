@@ -358,10 +358,11 @@ pub(crate) fn mission_view_from_replica(
     let mut object_sound_loops = std::collections::HashMap::new();
     // Remote objects obey the twelve-tick interpolation horizon, including
     // the rule that a delta-spawned entity does not exist before its first
-    // authoritative sample. Ownship is different: it is predicted locally and
-    // must never disappear behind the remote spawn horizon after a respawn.
-    // Keep the newest ownship wire entry as metadata carrier, then replace
-    // its object state with the predictor below.
+    // authoritative sample. Ownship is different: it is predicted locally
+    // (both platforms - ground prediction integrates the shared drive and
+    // chassis math) and must never disappear behind the remote spawn horizon
+    // after a respawn. Keep the newest ownship wire entry as metadata
+    // carrier, then replace its object state with the predictor below.
     let mut object_states = replica.interpolated_objects(ownship_index);
     if let Some(index) = ownship_index {
         if let Some(state) = replica.object_state(index) {
@@ -419,6 +420,30 @@ pub(crate) fn mission_view_from_replica(
                 0,
                 0,
             ));
+        }
+        // Predicted ground articulation overrides the replicated turret and
+        // steering lanes on the ownship entry. The wire lanes step at the
+        // delta cadence and every gun-following camera consumes them, so
+        // this is the presentation half of ground client-side prediction:
+        // target links, route, and control remain authority state while the
+        // servo angles track local input at prediction latency.
+        if is_ownship && has_ownship_override {
+            if let (Some(existing), Some((steering, desired_yaw, actual_yaw, desired_pitch, actual_pitch))) = (
+                entry.ground_ai.as_ref(),
+                predictor.predicted_ground_articulation(),
+            ) {
+                entry.ground_ai = Some(GroundAiState::presentation_snapshot(
+                    existing.move_verb,
+                    existing.route,
+                    existing.control,
+                    existing.target,
+                    steering,
+                    desired_yaw,
+                    actual_yaw,
+                    desired_pitch,
+                    actual_pitch,
+                ));
+            }
         }
         if let (Some(owner), Some(missile)) = (entry.ordnance_owner, entry.missile_state) {
             launcher_missiles.insert(owner, (entry.index, missile));
@@ -588,6 +613,11 @@ pub(crate) struct AuthoritativeOwnship {
     pub server_tick: u64,
     pub continuous_frontier: u32,
     pub edge_frontier: u32,
+    /// Ground drivetrain/turret articulation lanes decoded from the wire
+    /// object state, present only for vehicle-behavior ownships. Ground
+    /// prediction reseeds its servo lanes from these at the rebase boundary
+    /// exactly like the object body reseeds from `object`.
+    pub ground_seed: Option<crate::prediction::GroundRebaseSeed>,
 }
 
 /// Authoritative ownship sample for prediction rebasing. Object entries do
@@ -605,11 +635,26 @@ pub(crate) fn authoritative_ownship_from_replica(
     let wire = replica.object_state_at_tick(id.index as u16, lane.server_tick)?;
     let mut object = object_from_wire(wire)?;
     object.dynamics = lane.dynamics.into();
+    // Ground lanes project the drivetrain/turret servo state into the
+    // behavior-polymorphic articulation slots (server projection ground
+    // branch): steering, turret angles, and the signed speed lane in slot 7.
+    let ground_seed = (wire.behavior
+        == cg_netproto::behavior_to_wire(cg_core::object::Behavior::Vehicle))
+    .then(|| crate::prediction::GroundRebaseSeed {
+        actual_speed: i64::from(wire.visual_ai[7]),
+        actual_turn: wire.visual_ai[2],
+        desired_turret_yaw: wire.visual_ai[3] as u32,
+        actual_turret_yaw: wire.visual_ai[4] as u32,
+        desired_turret_pitch: wire.visual_ai[5],
+        actual_turret_pitch: wire.visual_ai[6],
+        horizontal_radius: i64::from(wire.collision_extents[1]),
+    });
     Some(AuthoritativeOwnship {
         object,
         server_tick: lane.server_tick,
         continuous_frontier: lane.continuous_input_seq_applied,
         edge_frontier: lane.edge_input_seq_applied,
+        ground_seed,
     })
 }
 

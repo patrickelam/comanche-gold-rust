@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -27,6 +27,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // the T-80, marginally faster to reflect the newer autoloader.
         slot: WeaponSlot::Cannon,
         discharge: GroundDischargeKind::Gun2,
+        gun_class: Some(GroundCannonClass::Heavy),
+        damage: GroundWeaponDamage::HEAVY,
         cadence_ticks: 80,
         capacity: 100,
         mounts: &[],
@@ -37,7 +39,9 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // PKT 7.62mm coaxial machine gun on the dedicated coax lane.
         slot: WeaponSlot::Coax,
         discharge: GroundDischargeKind::Gun1,
-        cadence_ticks: 2,
+        gun_class: Some(GroundCannonClass::Light),
+        damage: GroundWeaponDamage::LIGHT,
+        cadence_ticks: 5,
         capacity: 2000,
         mounts: COAX_MOUNT,
         // 7.62mm ball: ~850 m/s.
@@ -57,8 +61,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(6),
             acceleration: (max_forward_speed / 700).max(1),
-            brake_deceleration: (max_forward_speed / 55).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 80).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.14),
             steering_angle_limit: deg(0.35),
             pivot_steering: true,
@@ -76,6 +80,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(0.85),
             center_rate: deg(0.85),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE / 2,
         camera_height: feet(9.0),

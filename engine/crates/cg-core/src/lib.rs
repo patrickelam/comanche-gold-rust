@@ -49,15 +49,16 @@ pub use savegame::{
     PREFERENCE_BLOCK_LEN,
 };
 pub use sim::{
-    ObjectSoundLoop, PlayerKillStats, PositionalSoundEvent, PositionalSoundSpec,
-    ScanCandidateDiagnosis, ScanDiagnosticMode, ScanRejectReason, Sim, SimInputs, SimModifiers,
-    BEAM_SNAP_CONE, GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND, MISSILE_OBJECT_SOUND_LOOP,
-    WING_DIRECT_FIRE_SOUND,
+    GroundAiState, GroundMoveVerb, ObjectSoundLoop, PlayerKillStats, PositionalSoundEvent,
+    PositionalSoundSpec, ScanCandidateDiagnosis, ScanDiagnosticMode, ScanRejectReason, Sim,
+    SimInputs, SimModifiers, BEAM_SNAP_CONE, GUN1_DIRECT_FIRE_SOUND, GUN2_DIRECT_FIRE_SOUND,
+    MISSILE_OBJECT_SOUND_LOOP, PLAYER_GROUND_VEHICLE_SOUND_NUMBER, WING_DIRECT_FIRE_SOUND,
 };
 pub use vehicle::{
-    ground_speed_mph, muzzle_velocity_fps, scale_fixed, GroundChassisKind, GroundControlInput,
-    GroundDischargeKind, GroundDriveProfile, GroundLoadoutProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, PlayerPlatform, VehicleProfile, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, scale_fixed, GroundCannonClass, GroundChassisKind,
+    GroundControlInput, GroundDischargeKind, GroundDriveProfile, GroundLoadoutProfile, GroundScanProfile,
+    GroundTurretProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, PlayerPlatform,
+    VehicleProfile, FIXED_ONE,
     GROUND_WEAPON_CAPACITY,
 };
 pub use weapons::{OrdnanceLoadout, WeaponSlot, WeaponStores};

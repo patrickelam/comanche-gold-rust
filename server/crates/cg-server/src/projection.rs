@@ -180,7 +180,10 @@ impl WorldProjection {
                 ai.actual_turret_yaw as i32,
                 ai.desired_turret_pitch,
                 ai.actual_turret_pitch,
-                0,
+                // Lane 7 carries the signed speed lane: client-side ground
+                // prediction rebases its drivetrain from it. Speeds are small
+                // multiple-of-mph values far inside the i32 range.
+                ai.actual_speed().clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             ];
         } else if let Some(missile) = sim.missile_state(index) {
             visual_ai = [

@@ -283,11 +283,11 @@ fn stock_scan_aperture_rejection(
     None
 }
 
-/// Fixed-point tangent slope for a custom rear blind half-angle, using the
+/// Fixed-point tangent slope for a custom scan half-angle, using the
 /// oracle's interpolated trig pair. Angles are clamped to the meaningful
 /// 0..90-degree domain; 90 degrees has an unbounded slope and therefore
-/// rejects the whole rear half-plane.
-fn rear_blind_half_angle_slope(angle: i32) -> i64 {
+/// accepts nearly the whole half-plane in front of the observer.
+fn half_angle_slope(angle: i32) -> i64 {
     let max_angle = cg_mission::oracle_angle_degrees_signed(90);
     let angle = angle.clamp(0, max_angle) as u32;
     let (cos, sin) = cg_mission::trig_pair(angle);
@@ -316,7 +316,7 @@ fn wide_scan_aperture_rejection(
     if vector.forward < 0 {
         let rear = -i64::from(vector.forward);
         let lateral = i64::from(vector.lateral).abs();
-        let slope = rear_blind_half_angle_slope(rear_blind_half_angle);
+        let slope = half_angle_slope(rear_blind_half_angle);
         if ((lateral as i128) << 16) < (rear as i128) * (slope as i128) {
             return Some(ScanRejectReason::BehindObserver);
         }
@@ -328,30 +328,75 @@ fn wide_scan_aperture_rejection(
     None
 }
 
-/// Resolve stock versus per-aircraft scan geometry. The circular scan is a
-/// pilot-directed narrow heading scan rather than a sensor acquisition
-/// envelope, so the wide override applies only to the priority/nearest and
-/// target-memory scan kernels.
+/// Per-ground scan aperture. The standard profile intentionally delegates
+/// to the oracle-stock inequalities so existing proof-vehicle behavior and
+/// exact boundary semantics are unchanged. A customized half-angle switches
+/// that axis to a fixed-point tangent cone test.
+fn ground_scan_aperture_rejection(
+    vector: ScanVector,
+    aperture: ScanAperture,
+    scan: crate::vehicle::GroundScanProfile,
+) -> Option<ScanRejectReason> {
+    let standard = crate::vehicle::GroundScanProfile::STANDARD;
+    let standard_geometry = scan.circular_half_angle == standard.circular_half_angle
+        && scan.acquisition_half_angle == standard.acquisition_half_angle
+        && scan.vertical_half_angle == standard.vertical_half_angle;
+    if standard_geometry {
+        return stock_scan_aperture_rejection(vector, aperture);
+    }
+    if vector.forward < 0 {
+        return Some(ScanRejectReason::BehindObserver);
+    }
+    let horizontal_angle = match aperture {
+        ScanAperture::Circular => scan.circular_half_angle,
+        ScanAperture::Nearest | ScanAperture::Memory => scan.acquisition_half_angle,
+    };
+    let horizontal_slope = half_angle_slope(horizontal_angle);
+    let forward = i64::from(vector.forward);
+    let lateral = i64::from(vector.lateral).abs();
+    if (lateral as i128) << 16 > (forward as i128) * (horizontal_slope as i128) {
+        return Some(ScanRejectReason::HorizontalAperture);
+    }
+    let vertical_slope = half_angle_slope(scan.vertical_half_angle);
+    let vertical = i64::from(pseudoabs32(vector.dy));
+    if (vertical as i128) << 16 > (forward as i128) * (vertical_slope as i128) {
+        return Some(ScanRejectReason::VerticalTolerance);
+    }
+    None
+}
+
+/// Resolve stock, per-aircraft, or per-ground scan geometry. The circular
+/// scan is a pilot-directed narrow heading scan rather than a sensor
+/// acquisition envelope, so the aircraft wide override applies only to the
+/// priority/nearest and target-memory scan kernels. Ground profiles own all
+/// three scan apertures because their sweep direction is already the turret
+/// sightline rather than the hull nose.
 fn scan_aperture_rejection(
     vector: ScanVector,
     aperture: ScanAperture,
-    rear_blind_half_angle: Option<i32>,
+    platform: crate::vehicle::PlayerPlatform,
 ) -> Option<ScanRejectReason> {
-    match (rear_blind_half_angle, aperture) {
-        (Some(angle), ScanAperture::Nearest | ScanAperture::Memory) => {
-            wide_scan_aperture_rejection(vector, aperture, angle)
+    match platform {
+        crate::vehicle::PlayerPlatform::Aircraft(vehicle) => {
+            match (vehicle.target_scan_rear_blind_half_angle, aperture) {
+                (Some(angle), ScanAperture::Nearest | ScanAperture::Memory) => {
+                    wide_scan_aperture_rejection(vector, aperture, angle)
+                }
+                _ => stock_scan_aperture_rejection(vector, aperture),
+            }
         }
-        _ => stock_scan_aperture_rejection(vector, aperture),
+        crate::vehicle::PlayerPlatform::Ground(vehicle) => {
+            ground_scan_aperture_rejection(vector, aperture, vehicle.scan)
+        }
     }
 }
 
-fn scan_aperture_passes_for_vehicle(
+fn scan_aperture_passes_for_platform(
     vector: ScanVector,
     aperture: ScanAperture,
-    vehicle: &crate::vehicle::VehicleProfile,
+    platform: crate::vehicle::PlayerPlatform,
 ) -> bool {
-    scan_aperture_rejection(vector, aperture, vehicle.target_scan_rear_blind_half_angle)
-        .is_none()
+    scan_aperture_rejection(vector, aperture, platform).is_none()
 }
 
 /// True when the active acquisition envelope ranks candidates by horizontal
@@ -360,10 +405,15 @@ fn scan_aperture_passes_for_vehicle(
 /// negative forward projection, which is not a usable nearness key.
 fn wide_scan_envelope_active(
     aperture: ScanAperture,
-    vehicle: &crate::vehicle::VehicleProfile,
+    platform: crate::vehicle::PlayerPlatform,
 ) -> bool {
-    vehicle.target_scan_rear_blind_half_angle.is_some()
-        && !matches!(aperture, ScanAperture::Circular)
+    match platform {
+        crate::vehicle::PlayerPlatform::Aircraft(vehicle) => {
+            vehicle.target_scan_rear_blind_half_angle.is_some()
+                && !matches!(aperture, ScanAperture::Circular)
+        }
+        crate::vehicle::PlayerPlatform::Ground(_) => false,
+    }
 }
 
 /// Byte-decoded dynamic PLYR/caseD detection-signature formula at
@@ -527,6 +577,20 @@ impl Sim {
         owner_target_links
     }
 
+    /// Active scan-geometry source. Aircraft behavior remains keyed to the
+    /// legacy `player_vehicle` compatibility lane because tests and older
+    /// construction paths mutate that lane directly; ground behavior reads
+    /// the full platform profile, whose scan data has no aircraft-lane
+    /// representation.
+    fn player_scan_platform(&self) -> crate::vehicle::PlayerPlatform {
+        match self.player_platform {
+            crate::vehicle::PlayerPlatform::Aircraft(_) => {
+                crate::vehicle::PlayerPlatform::Aircraft(self.player_vehicle)
+            }
+            crate::vehicle::PlayerPlatform::Ground(_) => self.player_platform,
+        }
+    }
+
     /// Full scan-envelope evaluation for one candidate. Positions are oracle
     /// object-position dwords end to end. Returns the byte-exact range and
     /// forward projection when range and the selected aperture pass; line of
@@ -536,11 +600,11 @@ impl Sim {
         obj: &crate::object::Object,
         radius: u32,
         aperture: ScanAperture,
-        vehicle: &crate::vehicle::VehicleProfile,
+        platform: crate::vehicle::PlayerPlatform,
     ) -> Option<ScanVector> {
         let (_, px, py, pz, yaw) = observer;
         let vector = scan_vector(px, py, pz, yaw, obj.x, obj.alt, obj.z, radius)?;
-        scan_aperture_passes_for_vehicle(vector, aperture, vehicle).then_some(vector)
+        scan_aperture_passes_for_platform(vector, aperture, platform).then_some(vector)
     }
 
     /// Terrain-only line of sight (collision-spec §5, visibility-targeting-spec
@@ -854,11 +918,7 @@ impl Sim {
             dy,
             horizontal_range,
         };
-        if let Some(reason) = scan_aperture_rejection(
-            vector,
-            aperture,
-            self.player_vehicle.target_scan_rear_blind_half_angle,
-        ) {
+        if let Some(reason) = scan_aperture_rejection(vector, aperture, self.player_scan_platform()) {
             return reject(reason, Some(horizontal_range));
         }
         if horizontal_range >= LOS_RANGE_CUTOFF {
@@ -895,7 +955,7 @@ impl Sim {
         let (observer_id, _, _, _, _) = observer;
         let observer_flags = self.objects.get(observer_id).map(|o| o.flags).unwrap_or(0);
         let radius = self.observer_scan_radius(observer_id.index, observer_flags, index, obj);
-        let vector = Self::scan_test_vector(observer, obj, radius, aperture, &self.player_vehicle)?;
+        let vector = Self::scan_test_vector(observer, obj, radius, aperture, self.player_scan_platform())?;
         if !self.object_line_of_sight_clear_with_radius(observer_id.index, index, radius) {
             return None;
         }
@@ -1047,7 +1107,7 @@ impl Sim {
         let observer = self.observer_frame()?;
         let (player_id, px, py, pz, yaw) = observer;
         let observer_flags = self.objects.get(player_id).map(|o| o.flags).unwrap_or(0);
-        let wide_envelope = wide_scan_envelope_active(ScanAperture::Nearest, &self.player_vehicle);
+        let wide_envelope = wide_scan_envelope_active(ScanAperture::Nearest, self.player_scan_platform());
         let mut best_key = u32::MAX;
         let mut best = None;
         for index in 0..OBJECT_TABLE_SLOTS {
@@ -1091,7 +1151,7 @@ impl Sim {
                 dy,
                 horizontal_range,
             };
-            if !scan_aperture_passes_for_vehicle(vector, ScanAperture::Nearest, &self.player_vehicle) {
+            if !scan_aperture_passes_for_platform(vector, ScanAperture::Nearest, self.player_scan_platform()) {
                 continue;
             }
             if !self.object_line_of_sight_clear_with_radius(player_id.index, index, radius) {
@@ -1366,7 +1426,7 @@ impl Sim {
         }
         let mut ranked: [(u32, Option<ObjectId>, (i64, i64, i64)); TARGET_MEMORY_SLOTS] =
             [(u32::MAX, None, (0, 0, 0)); TARGET_MEMORY_SLOTS];
-        let wide_envelope = wide_scan_envelope_active(ScanAperture::Memory, &self.player_vehicle);
+        let wide_envelope = wide_scan_envelope_active(ScanAperture::Memory, self.player_scan_platform());
         // The oracle performs the SEES/ENCO writes at the insertion point,
         // before later better candidates can shift this entry out of the
         // six-slot table. Retain insertion-time targets separately from the

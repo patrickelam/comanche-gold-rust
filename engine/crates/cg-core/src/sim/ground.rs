@@ -48,6 +48,281 @@ pub(super) const TURRET_FIRE_YAW_TOLERANCE: i32 = degrees(4);
 /// over a power-of-two shift for exact integer determinism.
 const COLLISION_BOX_INWARD_NUMERATOR: i32 = 7;
 const COLLISION_BOX_INWARD_SHIFT: u32 = 3;
+/// Player tracked-drive acceleration curve in 16.16 fixed point. Tracked
+/// vehicles launch gently, then build power as speed rises: the effective
+/// acceleration scale interpolates from 4.87 times the roster rate at a
+/// standstill to 23.38 times the roster rate at the directional speed cap.
+/// Wheeled vehicles keep their flat roster acceleration.
+const TRACKED_LAUNCH_ACCELERATION_SCALE: i64 = (1_i64 << 16) * 487 / 100;
+const TRACKED_FULL_SPEED_ACCELERATION_SCALE: i64 = (1_i64 << 16) * 1169 / 50;
+
+/// Speed-dependent player tracked acceleration. The curve is keyed to the
+/// directional speed cap rather than the throttle target so a partial-throttle
+/// crawl and a full-throttle launch share the same drivetrain model. All
+/// arithmetic is deterministic integer math; division is exact enough here
+/// because the curve intentionally quantizes sub-unit rates back to one.
+fn player_tracked_acceleration_rate(
+    acceleration: i64,
+    actual_speed: i64,
+    speed_cap: i64,
+) -> i64 {
+    let fixed_one = i64::from(crate::vehicle::FIXED_ONE);
+    let cap = speed_cap.max(1);
+    let progress = (actual_speed.abs().min(cap) * fixed_one / cap).clamp(0, fixed_one);
+    let scale_span = TRACKED_FULL_SPEED_ACCELERATION_SCALE - TRACKED_LAUNCH_ACCELERATION_SCALE;
+    let scale = TRACKED_LAUNCH_ACCELERATION_SCALE + scale_span * progress / fixed_one;
+    (acceleration.max(1) * scale / fixed_one).max(1)
+}
+
+/// Player arcade drive-lane integration, extracted verbatim from the
+/// authoritative scan turn so client-side multiplayer prediction can share
+/// the exact math. Throttle is signed: positive forward, negative reverse -
+/// true reverse comes free with signedness. Writes only the speed and
+/// steering servo lanes; chassis motion integration is
+/// `player_ground_chassis_tick`.
+pub fn player_ground_drive_lanes_tick(
+    ai_state: &mut GroundAiState,
+    reverse_inverted: &mut bool,
+    profile: &crate::vehicle::GroundVehicleProfile,
+    input: crate::vehicle::GroundControlInput,
+) {
+    let drive = profile.drive;
+    let speed_cap = if input.throttle >= 0 {
+        drive.max_forward_speed
+    } else {
+        drive.max_reverse_speed
+    };
+    let mut target_speed = i64::from(input.throttle) * speed_cap / 1020;
+    if input.brake {
+        target_speed = 0;
+    }
+    let opposing = target_speed != 0
+        && ai_state.actual_speed != 0
+        && (target_speed < 0) != (ai_state.actual_speed < 0);
+    let rate = if input.brake || opposing {
+        drive.brake_deceleration
+    } else if target_speed.abs() > ai_state.actual_speed.abs() {
+        match profile.chassis {
+            crate::vehicle::GroundChassisKind::Tracked => player_tracked_acceleration_rate(
+                drive.acceleration,
+                ai_state.actual_speed,
+                speed_cap,
+            ),
+            crate::vehicle::GroundChassisKind::Wheeled => drive.acceleration,
+        }
+    } else {
+        drive.coast_deceleration
+    };
+    let speed_error = target_speed - ai_state.actual_speed;
+    ai_state.actual_speed += speed_error.clamp(-rate.max(1), rate.max(1));
+    ai_state.desired_speed = target_speed;
+    match profile.chassis {
+        crate::vehicle::GroundChassisKind::Wheeled => {
+            // Steering-angle demand with a servo: the lane integrates
+            // toward the commanded angle at the profile steering rate.
+            ai_state.desired_turn =
+                (i64::from(input.steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
+            let turn_error = ai_state.desired_turn.wrapping_sub(ai_state.actual_turn);
+            ai_state.actual_turn = ai_state.actual_turn.wrapping_add(
+                turn_error.clamp(-drive.steering_rate, drive.steering_rate),
+            );
+        }
+        crate::vehicle::GroundChassisKind::Tracked => {
+            // Direct yaw-rate demand with the car-like reverse inversion
+            // hysteresis documented at the scan-turn call site.
+            if drive.invert_reverse_steering {
+                let engage = -crate::vehicle::ground_speed_mph(5) / 2;
+                let release = -crate::vehicle::ground_speed_mph(1);
+                if ai_state.actual_speed < engage {
+                    *reverse_inverted = true;
+                } else if ai_state.actual_speed > release {
+                    *reverse_inverted = false;
+                }
+            } else {
+                *reverse_inverted = false;
+            }
+            let steering = if *reverse_inverted {
+                input.steering.wrapping_neg()
+            } else {
+                input.steering
+            };
+            let yaw_rate =
+                (i64::from(steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
+            ai_state.desired_turn = yaw_rate;
+            ai_state.actual_turn = yaw_rate;
+        }
+    }
+}
+
+/// Player arcade chassis integration (spec §4.3), free-function form
+/// shared by the authoritative scan turn and client-side prediction.
+/// `horizontal_radius` is the vehicle type's collision horizontal radius
+/// (the scan turn resolves it through `collision_profile_at`);
+/// `contact_probe` is the bilinear terrain contact reader. Collision
+/// response is deliberately not part of this integration: contacts are
+/// authority-only, exactly like the helicopter prediction contract.
+pub fn player_ground_chassis_tick(
+    object: &mut crate::object::Object,
+    ai_state: &mut GroundAiState,
+    profile: &crate::vehicle::GroundVehicleProfile,
+    horizontal_radius: i64,
+    contact_probe: Option<&dyn Fn(i32, i32) -> i32>,
+) {
+    if let Some(contact_probe) = contact_probe {
+        crate::flight::ground_contact_align(object, |sample_x, sample_z| {
+            contact_probe(sample_x, sample_z)
+        });
+    }
+    object.vy = 0;
+    ai_state.velocity_accum = ai_state
+        .velocity_accum
+        .wrapping_add(object.vx)
+        .wrapping_add(object.vz);
+    let speed = ai_state.actual_speed;
+    let speed32 = speed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    if speed == 0 && !profile.drive.pivot_steering {
+        object.vx = 0;
+        object.vz = 0;
+        return;
+    }
+    match profile.chassis {
+        crate::vehicle::GroundChassisKind::Tracked => {
+            if speed != 0 || profile.drive.pivot_steering {
+                object.yaw = object.yaw.wrapping_sub(ai_state.actual_turn as u32);
+            }
+            let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
+            let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
+            let velocity_x = i64::from(scaled_sin.wrapping_neg());
+            let velocity_z = i64::from(scaled_cos.wrapping_neg());
+            object.vx = velocity_x;
+            object.vz = velocity_z;
+            object.x = wrapped_position_add(object.x, velocity_x);
+            object.z = wrapped_position_add(object.z, velocity_z);
+        }
+        crate::vehicle::GroundChassisKind::Wheeled => {
+            if speed == 0 {
+                object.vx = 0;
+                object.vz = 0;
+                return;
+            }
+            if ai_state.actual_turn == 0 {
+                let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
+                let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
+                let velocity_x = i64::from(scaled_sin.wrapping_neg());
+                let velocity_z = i64::from(scaled_cos.wrapping_neg());
+                object.vx = velocity_x;
+                object.vz = velocity_z;
+                object.x = wrapped_position_add(object.x, velocity_x);
+                object.z = wrapped_position_add(object.z, velocity_z);
+                return;
+            }
+            let arc_radius = (horizontal_radius as u32).wrapping_sub((horizontal_radius as u32) >> 3) as i32;
+            let start_x = object.x as i32;
+            let start_z = object.z as i32;
+            let mut arc_x = start_x.wrapping_add(crate::flight::fmul31(
+                arc_radius,
+                crate::flight::oracle_sin(object.yaw),
+            ));
+            let mut arc_z = start_z.wrapping_add(crate::flight::fmul31(
+                arc_radius,
+                crate::flight::oracle_cos(object.yaw),
+            ));
+
+            let turn_table_index = (ai_state.actual_turn as u32 ^ (1 << 31)) >> 23;
+            let turn_table_angle = turn_table_index << 23;
+            let cos_speed = crate::flight::fmul31(speed32, crate::flight::oracle_cos(turn_table_angle));
+            let sin_speed = crate::flight::fmul31(speed32, crate::flight::oracle_sin(turn_table_angle));
+
+            let numerator = i64::from(sin_speed) * (1i64 << 29);
+            let denominator = i64::from(arc_radius) * 2;
+            let delta_yaw = if denominator == 0 {
+                0
+            } else {
+                (numerator / denominator) as i32
+            };
+            object.yaw = object.yaw.wrapping_add(delta_yaw as u32);
+            ai_state.last_arc_delta_yaw = delta_yaw;
+
+            arc_x = arc_x.wrapping_add(crate::flight::fmul31(
+                cos_speed,
+                crate::flight::oracle_sin(object.yaw),
+            ));
+            arc_z = arc_z.wrapping_add(crate::flight::fmul31(
+                cos_speed,
+                crate::flight::oracle_cos(object.yaw),
+            ));
+            arc_x = arc_x.wrapping_sub(crate::flight::fmul31(
+                arc_radius,
+                crate::flight::oracle_sin(object.yaw),
+            ));
+            arc_z = arc_z.wrapping_sub(crate::flight::fmul31(
+                arc_radius,
+                crate::flight::oracle_cos(object.yaw),
+            ));
+
+            object.vx = i64::from(arc_x.wrapping_sub(start_x));
+            object.vz = i64::from(arc_z.wrapping_sub(start_z));
+            object.x = i64::from(arc_x);
+            object.z = i64::from(arc_z);
+        }
+    }
+}
+
+/// Manual-mode turret command integration, extracted verbatim from the
+/// authoritative scan turn's no-lock branch: input deltas slew the desired
+/// lanes absolutely inside the joint limits, and the recenter command
+/// walks the yaw command back to the hull centerline at the profile
+/// center rate. The servo chase itself is `player_ground_turret_servo_chase`.
+pub fn player_ground_manual_turret_tick(
+    ai_state: &mut GroundAiState,
+    turret: &crate::vehicle::GroundTurretProfile,
+    yaw_delta: i32,
+    pitch_delta: i32,
+    recenter: bool,
+) {
+    ai_state.desired_turret_yaw = ai_state
+        .desired_turret_yaw
+        .wrapping_add(yaw_delta as u32 as i32 as u32);
+    if let (Some(min), Some(max)) = (turret.yaw_min, turret.yaw_max) {
+        ai_state.desired_turret_yaw = (ai_state.desired_turret_yaw as i32).clamp(min, max) as u32;
+    }
+    ai_state.desired_turret_pitch = ai_state
+        .desired_turret_pitch
+        .wrapping_add(pitch_delta as i32)
+        .clamp(
+            turret.joint_pitch_min(ai_state.desired_turret_yaw as i32),
+            turret.joint_pitch_max(),
+        );
+    if recenter {
+        ai_state.desired_turret_yaw =
+            chase_gun_servo(ai_state.desired_turret_yaw as i32, 0, 0, turret.center_rate) as u32;
+        ai_state.desired_turret_pitch =
+            chase_gun_servo(ai_state.desired_turret_pitch, 0, 0, turret.center_rate);
+    }
+}
+
+/// Shared turret servo chase: the actual turret always tracks the
+/// commanded angles at the vehicle's traverse rate - no instant aiming
+/// (spec §2.2). Runs in every mode, locked or manual, authoritative or
+/// predicted.
+pub fn player_ground_turret_servo_chase(
+    ai_state: &mut GroundAiState,
+    turret: &crate::vehicle::GroundTurretProfile,
+) {
+    ai_state.actual_turret_yaw = chase_gun_servo(
+        ai_state.actual_turret_yaw as i32,
+        ai_state.desired_turret_yaw as i32,
+        TURRET_SERVO_DEADBAND,
+        turret.lock_on_rate,
+    ) as u32;
+    ai_state.actual_turret_pitch = chase_gun_servo(
+        ai_state.actual_turret_pitch,
+        ai_state.desired_turret_pitch,
+        TURRET_SERVO_DEADBAND,
+        turret.lock_on_rate,
+    );
+}
+
 /// NANU prefix 00458e00 missile-arc test 00458e7d: mode 1 is armed when
 /// the stale desired turret yaw (target bearing relative to the hull) is
 /// inside this front arc.
@@ -222,6 +497,16 @@ pub struct PlayerGroundState {
     /// The lock identity the trim belongs to. A change, break, or explicit
     /// recenter zeroes both trim lanes.
     pub last_lock: Option<ObjectId>,
+    /// Beam magnetism servo positions relative to the barrel direction, in
+    /// oracle angle units. These are the ground analogue of the aircraft
+    /// virtual-designator servos: the snap/magnetism correction must sweep
+    /// in over a fraction of a second rather than teleporting the beam,
+    /// because an in-flight beam rider physically chases whatever line the
+    /// lanes describe. The desired offset recomputes every tick from the
+    /// live lock, so target motion needs no explicit reset - the chase
+    /// simply converges on the moving solution.
+    pub beam_magnetism_yaw: i32,
+    pub beam_magnetism_pitch: i32,
     /// Per-slot master tick of the most recent accepted discharge. The
     /// cadence gate measures spacing from this lane rather than absolute
     /// phase, so the first trigger press fires immediately and held fire
@@ -307,6 +592,40 @@ impl GroundAiState {
     /// (`attach-verbs-spec` §6), so renderers receive the raw lane here.
     pub fn steering_angle(&self) -> u32 {
         self.actual_turn as u32
+    }
+
+    /// Signed speed lane. The drivetrain servos are player-prediction and
+    /// replication state as well as chassis mechanics, so the lane needs a
+    /// public reader outside the sim module tree.
+    pub fn actual_speed(&self) -> i64 {
+        self.actual_speed
+    }
+
+    /// Client-side prediction seed: reconstruct the drivetrain and turret
+    /// servo lanes an authoritative replication lane carries. Everything
+    /// else starts neutral exactly like `new` - route control, fire state,
+    /// and recoil are authority-only and never predicted. `desired_turn`
+    /// seeds equal to `actual_turn`: it is not replicated, and the steering
+    /// servo converges within a few ticks regardless.
+    pub fn prediction_seed(
+        move_verb: GroundMoveVerb,
+        actual_speed: i64,
+        actual_turn: i32,
+        desired_turret_yaw: u32,
+        actual_turret_yaw: u32,
+        desired_turret_pitch: i32,
+        actual_turret_pitch: i32,
+    ) -> Self {
+        let mut state = Self::new(move_verb, 0, 0);
+        state.desired_speed = actual_speed;
+        state.actual_speed = actual_speed;
+        state.desired_turn = actual_turn;
+        state.actual_turn = actual_turn;
+        state.desired_turret_yaw = desired_turret_yaw;
+        state.actual_turret_yaw = actual_turret_yaw;
+        state.desired_turret_pitch = desired_turret_pitch;
+        state.actual_turret_pitch = actual_turret_pitch;
+        state
     }
 
     pub(super) fn new(move_verb: GroundMoveVerb, route: u8, control: u8) -> Self {
@@ -1054,7 +1373,7 @@ impl Sim {
             Some(crate::vehicle::GroundDischargeKind::Gun2) => (GroundWeapon::Gun2, false),
             Some(crate::vehicle::GroundDischargeKind::Gun3) => (GroundWeapon::Gun3, false),
             Some(crate::vehicle::GroundDischargeKind::Gun3Guided) => (GroundWeapon::Gun3, true),
-            Some(crate::vehicle::GroundDischargeKind::Hellfire) => (GroundWeapon::Gun3, true),
+            Some(crate::vehicle::GroundDischargeKind::Atgm) => (GroundWeapon::Gun3, true),
             None => (ai_state.move_verb.weapon(), ai_state.control & 64 == 0),
         }
     }
@@ -1072,7 +1391,7 @@ impl Sim {
     /// Shared with the lock-on aim solution, which references its
     /// ballistic compensation to the true muzzle altitude rather than
     /// any collision-volume extent.
-    fn ground_muzzle_position(
+    pub(in crate::sim) fn ground_muzzle_position(
         &self,
         index: u32,
         object: &crate::object::Object,
@@ -1218,6 +1537,23 @@ impl Sim {
         let object = self.objects.get(id)?;
         let key = object_key(id.index, id.generation);
         let ai_state = self.ground_ai.get(&key)?;
+        self.ground_turret_pivot_position_at(id, object, ai_state.actual_turret_yaw)
+    }
+
+    /// Pivot computation with the pose and turret yaw supplied by the
+    /// caller. The authoritative variant above reads both from the stepped
+    /// sim; networked clients call this form with the predicted ownship
+    /// object and predicted articulation, because the local startup sim
+    /// never steps and its player pose is frozen at spawn. Only the
+    /// registration - static attachment data identical on every peer - is
+    /// still sourced from the local sim.
+    pub fn ground_turret_pivot_position_at(
+        &self,
+        id: crate::object::ObjectId,
+        object: &crate::object::Object,
+        actual_turret_yaw: u32,
+    ) -> Option<(i64, i64, i64)> {
+        let key = object_key(id.index, id.generation);
         let record_key = key;
         let registration = &self.destruction.get(&record_key)?.registration;
         let airframe_attitude = cg_mission::TransformEntry {
@@ -1244,7 +1580,7 @@ impl Sim {
                 cg_mission::TransformEntry {
                     pitch: 0,
                     roll: 0,
-                    yaw: ai_state.actual_turret_yaw,
+                    yaw: actual_turret_yaw,
                 },
             ];
             let (delta_x, delta_z, delta_y) =
@@ -1276,7 +1612,7 @@ impl Sim {
                 cg_mission::TransformEntry {
                     pitch: 0,
                     roll: 0,
-                    yaw: ai_state.actual_turret_yaw,
+                    yaw: actual_turret_yaw,
                 },
             ];
             let depth = if registration.turret_attachments.is_empty() { 1 } else { 2 };
@@ -1305,6 +1641,7 @@ impl Sim {
         snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
         player_discharge: Option<crate::vehicle::GroundDischargeKind>,
         player_muzzle_velocity: Option<i32>,
+        player_damage: Option<crate::vehicle::GroundWeaponDamage>,
     ) -> Option<(crate::object::Object, Option<MissileState>)> {
         let (weapon, guided_branch) = Self::discharge_resolution(ai_state, player_discharge);
         if weapon == GroundWeapon::None {
@@ -1346,31 +1683,46 @@ impl Sim {
             let mut launcher = object.clone();
             launcher.yaw = aim_yaw;
             launcher.pitch = aim_pitch;
+            // Beam riders launch on the barrel direction exactly: the scan
+            // turn maintains the designator lanes as barrel-minus-hull
+            // deltas, which would double-count against the composite aim
+            // attitude cloned above. Zero them for the spawn attitude; the
+            // in-flight beam reads the live lanes every even tick.
+            launcher.dynamics.beam_pitch_offset = 0;
+            launcher.dynamics.beam_yaw_offset = 0;
             let target_lock = ai_state
                 .target
                 .map(|target_id| target_id.index as i64)
                 .unwrap_or(-1);
-            // The player's roster discharge selects the missile family:
-            // laser-guided Hellfires ride the launcher-maintained lock,
-            // everything else is the fire-and-forget Stinger branch. NPC
+            // The player's roster discharge selects the missile family and
+            // guidance law. Hellfires are beam-riding SACLOS ATGMs: no
+            // target link is captured, no lock is required, and the round
+            // rides the barrel sightline - the turret lock-on baseline is
+            // what supplies terminal tracking on a held lock, exactly like
+            // the real TOW/Konkurs gunner keeping the sight on target.
+            // Everything else is the fire-and-forget Stinger branch. NPC
             // ground launchers keep the oracle's Stinger-family behavior.
-            let missile_class = if matches!(
+            let beam_rider = matches!(
                 player_discharge,
-                Some(crate::vehicle::GroundDischargeKind::Hellfire)
-            ) {
+                Some(crate::vehicle::GroundDischargeKind::Atgm)
+            );
+            let missile_class = if beam_rider {
                 WeaponSlot::Hellfires
             } else {
                 WeaponSlot::Stingers
             };
-            let (projectile, guidance) = Self::guided_spawn(
+            let (mut projectile, guidance) = Self::guided_spawn(
                 &launcher,
                 spawn_position,
                 missile_class,
                 target_lock,
                 index as i64,
-                false,
+                beam_rider,
                 snapshot,
             );
+            if let Some(damage) = player_damage {
+                projectile.hull = damage.ground;
+            }
             return Some((projectile, Some(guidance)));
         }
 
@@ -1432,7 +1784,7 @@ impl Sim {
                     alt: spawn_position.2,
                     flags: object_flags::AIRBORNE,
                     damage: 0,
-                    hull: 15,
+                    hull: player_damage.map(|damage| damage.ground).unwrap_or(15),
                     age: 0,
                     vx: object.vx,
                     vz: object.vz,
@@ -1461,6 +1813,7 @@ impl Sim {
         } else {
             (object_flags::AIRBORNE, BULLET_PAYLOAD, 1)
         };
+        let hit_points = player_damage.map(|damage| damage.ground).unwrap_or(hit_points);
         let impulse = player_muzzle_velocity.unwrap_or(BULLET_IMPULSE);
         let (impulse_x, impulse_z, impulse_y) = if player_discharge.is_some() {
             // Player fire composes the barrel direction through the true
@@ -1837,7 +2190,7 @@ impl Sim {
                             spawns.push((index, projectile, missile_guidance));
                         }
                     } else if let Some((projectile, missile_guidance)) =
-                        self.ground_weapon_spawn(index, &object, &ai_state, collision_snapshot, None, None)
+                        self.ground_weapon_spawn(index, &object, &ai_state, collision_snapshot, None, None, None)
                     {
                         ai_state.barrel_parity = !ai_state.barrel_parity;
                         if ai_state.barrel_parity {
@@ -1938,6 +2291,8 @@ impl Sim {
         // Dead player vehicles are owned by the authentic ground death
         // transition in the destruction pass, exactly like NPC wrecks.
         if !object.has_live_flags_byte() || object.hull <= 0 {
+            self.object_sound_loops
+                .remove(&object_key(index, object.generation));
             return;
         }
         let Some(profile) = self.player_platform.ground() else {
@@ -2137,118 +2492,33 @@ impl Sim {
                         .clamp(turret.joint_pitch_min(commanded_yaw), turret.joint_pitch_max());
                 }
             } else {
-                // No lock: the desired lanes ARE the manual command. Input
-                // slews them absolutely; recenter walks the yaw command
-                // back to the hull centerline at the profile center rate.
-                ai_state.desired_turret_yaw = ai_state
-                    .desired_turret_yaw
-                    .wrapping_add(yaw_delta as u32 as i32 as u32);
-                if let (Some(min), Some(max)) = (turret.yaw_min, turret.yaw_max) {
-                    ai_state.desired_turret_yaw = (ai_state.desired_turret_yaw as i32).clamp(min, max) as u32;
-                }
-                ai_state.desired_turret_pitch = ai_state
-                    .desired_turret_pitch
-                    .wrapping_add(pitch_delta as i32)
-                    .clamp(
-                        turret.joint_pitch_min(ai_state.desired_turret_yaw as i32),
-                        turret.joint_pitch_max(),
-                    );
-                if input.recenter_turret {
-                    ai_state.desired_turret_yaw =
-                        chase_gun_servo(ai_state.desired_turret_yaw as i32, 0, 0, turret.center_rate) as u32;
-                    ai_state.desired_turret_pitch =
-                        chase_gun_servo(ai_state.desired_turret_pitch, 0, 0, turret.center_rate);
-                }
+                // No lock: the desired lanes ARE the manual command. The
+                // integration is the shared free function so client-side
+                // prediction slews the turret bit-exactly.
+                player_ground_manual_turret_tick(
+                    &mut ai_state,
+                    &turret,
+                    yaw_delta as i32,
+                    pitch_delta as i32,
+                    input.recenter_turret,
+                );
             }
             // The servo chase is shared with the NPC path: the actual
             // turret always tracks the commanded angles at the vehicle's
             // traverse rate - no instant aiming (spec §2.2).
-            ai_state.actual_turret_yaw = chase_gun_servo(
-                ai_state.actual_turret_yaw as i32,
-                ai_state.desired_turret_yaw as i32,
-                TURRET_SERVO_DEADBAND,
-                turret.lock_on_rate,
-            ) as u32;
-            ai_state.actual_turret_pitch = chase_gun_servo(
-                ai_state.actual_turret_pitch,
-                ai_state.desired_turret_pitch,
-                TURRET_SERVO_DEADBAND,
-                turret.lock_on_rate,
-            );
+            player_ground_turret_servo_chase(&mut ai_state, &turret);
         }
 
-        // ---- Manual drive lanes. Throttle is signed: positive forward,
-        // negative reverse - true reverse comes free with signedness.
-        let drive = profile.drive;
-        let speed_cap = if input.throttle >= 0 {
-            drive.max_forward_speed
-        } else {
-            drive.max_reverse_speed
-        };
-        let mut target_speed = i64::from(input.throttle) * speed_cap / 1020;
-        if input.brake {
-            target_speed = 0;
-        }
-        let opposing = target_speed != 0
-            && ai_state.actual_speed != 0
-            && (target_speed < 0) != (ai_state.actual_speed < 0);
-        let rate = if input.brake || opposing {
-            drive.brake_deceleration
-        } else if target_speed.abs() > ai_state.actual_speed.abs() {
-            drive.acceleration
-        } else {
-            drive.coast_deceleration
-        };
-        let speed_error = target_speed - ai_state.actual_speed;
-        ai_state.actual_speed += speed_error.clamp(-rate.max(1), rate.max(1));
-        ai_state.desired_speed = target_speed;
-        match profile.chassis {
-            crate::vehicle::GroundChassisKind::Wheeled => {
-                // Steering-angle demand with a servo: the lane integrates
-                // toward the commanded angle at the profile steering rate.
-                ai_state.desired_turn =
-                    (i64::from(input.steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
-                let turn_error = ai_state.desired_turn.wrapping_sub(ai_state.actual_turn);
-                ai_state.actual_turn = ai_state.actual_turn.wrapping_add(
-                    turn_error.clamp(-drive.steering_rate, drive.steering_rate),
-                );
-            }
-            crate::vehicle::GroundChassisKind::Tracked => {
-                // Direct yaw-rate demand, like the stock TRAC control rail.
-                // Reversing inverts the sign so the controls keep their
-                // car-like backing-up meaning - the same inversion the
-                // wheeled arc produces geometrically through its signed
-                // speed products. The inversion runs through a speed
-                // hysteresis rather than the raw sign of the speed: keying
-                // on any negative speed at all meant a stationary pivot
-                // with the stick a hair off center crept the hull backward
-                // a few inches and flipped the pivot direction mid-turn.
-                // The inversion engages once the vehicle is genuinely
-                // backing (2.5 mph) and releases on the crawl back toward
-                // a stop (1 mph), so low-speed pivot control always keeps
-                // the forward meaning.
-                if drive.invert_reverse_steering {
-                    let engage = -crate::vehicle::ground_speed_mph(5) / 2;
-                    let release = -crate::vehicle::ground_speed_mph(1);
-                    if ai_state.actual_speed < engage {
-                        player_ground.reverse_inverted = true;
-                    } else if ai_state.actual_speed > release {
-                        player_ground.reverse_inverted = false;
-                    }
-                } else {
-                    player_ground.reverse_inverted = false;
-                }
-                let steering = if player_ground.reverse_inverted {
-                    input.steering.wrapping_neg()
-                } else {
-                    input.steering
-                };
-                let yaw_rate =
-                    (i64::from(steering) * i64::from(drive.steering_angle_limit) / 1020) as i32;
-                ai_state.desired_turn = yaw_rate;
-                ai_state.actual_turn = yaw_rate;
-            }
-        }
+        // ---- Manual drive lanes. The integration is the shared free
+        // function so client-side multiplayer prediction reproduces the
+        // speed/steering servos bit-exactly; the reverse-inversion
+        // hysteresis rationale lives on the shared implementation.
+        player_ground_drive_lanes_tick(
+            &mut ai_state,
+            &mut player_ground.reverse_inverted,
+            &profile,
+            input,
+        );
 
         // ---- Weapon discharge. Fire quanta accumulate modulo 16 exactly
         // like the helicopter path; acceptance is cadence-gated per the
@@ -2321,6 +2591,7 @@ impl Sim {
                         collision_snapshot,
                         Some(entry.discharge),
                         Some(entry.muzzle_velocity),
+                        Some(entry.damage),
                     )
                 {
                     ai_state.barrel_parity = !ai_state.barrel_parity;
@@ -2361,6 +2632,10 @@ impl Sim {
                             object_key(projectile_id.index, projectile_id.generation),
                             index,
                         );
+                        self.ordnance_payloads.insert(
+                            object_key(projectile_id.index, projectile_id.generation),
+                            entry.damage,
+                        );
                         // Enhanced rockets capture the firing lane's live
                         // lock exactly like the helicopter acceptance path:
                         // the in-flight tracker in the projectile tick is
@@ -2386,6 +2661,137 @@ impl Sim {
             }
         }
 
+        // ---- Beam designator lanes. The helicopter beam-riding machinery
+        // reads `dynamics.beam_pitch/yaw_offset` as a delta from the
+        // launcher's own attitude. A ground vehicle's beam is its barrel
+        // sightline, so maintain those lanes as the composed hull+turret
+        // direction minus the hull attitude: the missile capture then works
+        // unchanged for either platform. The Euler extraction is the same
+        // one the player rocket fire direction uses, so beam, reticle, and
+        // unguided discharge agree on any slope. Whatever moves the barrel -
+        // manual trim, lock-on baseline tracking, recentering - moves the
+        // beam with it, which is exactly the SACLOS contract.
+        // ATGM capability is platform data even when the weapon is not the
+        // active selection: the HUD uses the same beam-riding label/pipper
+        // contract as the aircraft implementation, while the ground scan
+        // turn owns the designator lanes directly.
+        let atgm_capable = profile
+            .weapons
+            .iter()
+            .any(|entry| entry.discharge == crate::vehicle::GroundDischargeKind::Atgm);
+        let mut beam_flags = if atgm_capable {
+            crate::helicopter_dynamics::BEAM_FLAG_CAPABLE
+        } else {
+            0
+        };
+        if let Some(turret) = profile.turret {
+            let (dx, dz, dy) = cg_mission::rotate_transform_stack(
+                0,
+                -0x2000_0000,
+                0,
+                &[
+                    cg_mission::TransformEntry {
+                        pitch: object.pitch,
+                        roll: object.roll,
+                        yaw: object.yaw,
+                    },
+                    cg_mission::TransformEntry {
+                        pitch: 0,
+                        roll: 0,
+                        yaw: ai_state.actual_turret_yaw,
+                    },
+                    cg_mission::TransformEntry {
+                        pitch: ai_state
+                            .actual_turret_pitch
+                            .wrapping_add(turret.gun_rest_elevation)
+                            as u32,
+                        roll: 0,
+                        yaw: 0,
+                    },
+                ],
+                3,
+            );
+            let barrel_yaw = super::bearing32(i64::from(dx), i64::from(dz));
+            let horizontal = super::octagonal_hdist(i64::from(dx), i64::from(dz));
+            let (barrel_pitch, _) = super::elevation32(i64::from(dy), horizontal);
+            // Beam magnetism: the same two-tier aperture the aircraft
+            // implementation uses, measured from the barrel direction
+            // rather than an airframe boresight. Inside the snap cone the
+            // beam sits exactly on the locked target even while the barrel
+            // itself is slightly off - servo slew lag, trim, or a maneuvering
+            // target - and the player breaks the exact lock simply by
+            // trimming the barrel out of the aperture, after which the beam
+            // is the bare sightline again. Target-memory mode deliberately
+            // receives no assistance, matching the aircraft contract. The
+            // correction is measured from the ATGM rail muzzle so a snapped
+            // beam line passes through the target from the same origin the
+            // in-flight capture uses.
+            let live_lock = self
+                .current_target
+                .filter(|target| {
+                    self.objects.get(*target).is_some_and(|target_object| target_object.alive)
+                });
+            let magnetism = if atgm_capable && !self.tm_memory_mode {
+                live_lock
+                    .and_then(|target_id| {
+                        let target_object = self.objects.get(target_id)?;
+                        let muzzle = self.ground_muzzle_position(
+                            index,
+                            &object,
+                            &ai_state,
+                            GroundWeapon::Gun3,
+                        );
+                        let target_centre = self
+                            .collision_profile_at(target_id.index, target_object)
+                            .vertical_center();
+                        ordnance::beam_magnetism_solution(
+                            muzzle.0,
+                            muzzle.1,
+                            muzzle.2,
+                            barrel_pitch as u32,
+                            barrel_yaw,
+                            target_object.x,
+                            target_object.z,
+                            target_object.alt + target_centre,
+                        )
+                    })
+            } else {
+                None
+            };
+            if live_lock.is_some() {
+                beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_LOCK;
+            }
+            if let Some((_, _, snapped)) = magnetism {
+                beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_ASSIST;
+                if snapped {
+                    beam_flags |= crate::helicopter_dynamics::BEAM_FLAG_SNAP;
+                }
+            }
+            let (desired_magnetism_pitch, desired_magnetism_yaw) =
+                magnetism.map(|(pitch, yaw, _)| (pitch, yaw)).unwrap_or((0, 0));
+            player_ground.beam_magnetism_pitch = chase_gun_servo(
+                player_ground.beam_magnetism_pitch,
+                desired_magnetism_pitch,
+                ordnance::BEAM_SERVO_BAND,
+                ordnance::BEAM_SERVO_SLEW,
+            );
+            player_ground.beam_magnetism_yaw = chase_gun_servo(
+                player_ground.beam_magnetism_yaw,
+                desired_magnetism_yaw,
+                ordnance::BEAM_SERVO_BAND,
+                ordnance::BEAM_SERVO_SLEW,
+            );
+            object.dynamics.beam_yaw_offset = barrel_yaw
+                .wrapping_sub(object.yaw)
+                .wrapping_add(player_ground.beam_magnetism_yaw as u32)
+                as i32;
+            object.dynamics.beam_pitch_offset = (barrel_pitch as u32)
+                .wrapping_sub(object.pitch)
+                .wrapping_add(player_ground.beam_magnetism_pitch as u32)
+                as i32;
+        }
+        object.dynamics.beam_flags = beam_flags;
+
         // ---- Chassis integration. Terrain contact/alignment runs every
         // tick for the manually driven vehicle (the NPC 16-tick cadence is
         // a route-controller artifact the player path does not share);
@@ -2398,6 +2804,15 @@ impl Sim {
         if self.collisions_enabled {
             self.resolve_player_ground_collision(index, &mut object, &mut ai_state, &profile);
         }
+
+        // The persistent positional loop is simulation-output state in the
+        // oracle's object sound arrays. Binding it here makes local and
+        // remote players share the same chassis-specific vehicle loop through
+        // the ordinary object-loop scanner and network object projection.
+        self.object_sound_loops.insert(
+            record_key,
+            ground_vehicle_motion_sound_loop(ai_state.actual_speed),
+        );
 
         if let Some(object_slot) = self.objects.get_mut_index(index) {
             *object_slot = object;
@@ -2419,119 +2834,17 @@ impl Sim {
         ai_state: &mut GroundAiState,
         profile: &crate::vehicle::GroundVehicleProfile,
     ) {
-        if let Some(services) = self.flight.as_ref() {
-            let contact_probe = self
-                .ground_contact_height
+        // The integration itself is the shared free function so client-side
+        // multiplayer prediction reproduces the chassis bit-exactly; this
+        // method only resolves the sim-local services. Terrain alignment is
+        // gated on flight services exactly like the pre-extraction body.
+        let horizontal_radius = self.collision_profile_at(index, object).horizontal_radius;
+        let contact_probe = self.flight.as_ref().map(|services| {
+            self.ground_contact_height
                 .as_deref()
-                .unwrap_or(&*services.terrain_height);
-            crate::flight::ground_contact_align(object, |sample_x, sample_z| {
-                contact_probe(sample_x, sample_z)
-            });
-        }
-        object.vy = 0;
-        ai_state.velocity_accum = ai_state
-            .velocity_accum
-            .wrapping_add(object.vx)
-            .wrapping_add(object.vz);
-        let speed = ai_state.actual_speed;
-        let speed32 = speed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        if speed == 0 && !profile.drive.pivot_steering {
-            object.vx = 0;
-            object.vz = 0;
-            return;
-        }
-        match profile.chassis {
-            crate::vehicle::GroundChassisKind::Tracked => {
-                // TRAC-reference direct drive: yaw control is subtracted;
-                // pivot steering applies the yaw rate even at zero speed.
-                if speed != 0 || profile.drive.pivot_steering {
-                    object.yaw = object.yaw.wrapping_sub(ai_state.actual_turn as u32);
-                }
-                // Signed speed along the heading: a negative speed lane
-                // reverses the velocity vector, giving true reverse.
-                let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
-                let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
-                let velocity_x = i64::from(scaled_sin.wrapping_neg());
-                let velocity_z = i64::from(scaled_cos.wrapping_neg());
-                object.vx = velocity_x;
-                object.vz = velocity_z;
-                object.x = wrapped_position_add(object.x, velocity_x);
-                object.z = wrapped_position_add(object.z, velocity_z);
-            }
-            crate::vehicle::GroundChassisKind::Wheeled => {
-                if speed == 0 {
-                    object.vx = 0;
-                    object.vz = 0;
-                    return;
-                }
-                if ai_state.actual_turn == 0 {
-                    // Straight motion, forward or reverse by speed sign.
-                    let scaled_sin = crate::flight::fmul31(speed32, crate::flight::oracle_sin(object.yaw));
-                    let scaled_cos = crate::flight::fmul31(speed32, crate::flight::oracle_cos(object.yaw));
-                    let velocity_x = i64::from(scaled_sin.wrapping_neg());
-                    let velocity_z = i64::from(scaled_cos.wrapping_neg());
-                    object.vx = velocity_x;
-                    object.vz = velocity_z;
-                    object.x = wrapped_position_add(object.x, velocity_x);
-                    object.z = wrapped_position_add(object.z, velocity_z);
-                    return;
-                }
-                // Stock circular-arc motion with a signed speed lane. The
-                // arc construction is linear in speed, so a negative lane
-                // mirrors the arc: reverse steering inversion is the
-                // natural geometric outcome.
-                let horizontal_radius =
-                    self.collision_profile_at(index, object).horizontal_radius as u32;
-                let arc_radius = horizontal_radius.wrapping_sub(horizontal_radius >> 3) as i32;
-                let start_x = object.x as i32;
-                let start_z = object.z as i32;
-                let mut arc_x = start_x.wrapping_add(crate::flight::fmul31(
-                    arc_radius,
-                    crate::flight::oracle_sin(object.yaw),
-                ));
-                let mut arc_z = start_z.wrapping_add(crate::flight::fmul31(
-                    arc_radius,
-                    crate::flight::oracle_cos(object.yaw),
-                ));
-
-                let turn_table_index = (ai_state.actual_turn as u32 ^ (1 << 31)) >> 23;
-                let turn_table_angle = turn_table_index << 23;
-                let cos_speed = crate::flight::fmul31(speed32, crate::flight::oracle_cos(turn_table_angle));
-                let sin_speed = crate::flight::fmul31(speed32, crate::flight::oracle_sin(turn_table_angle));
-
-                let numerator = i64::from(sin_speed) * (1i64 << 29);
-                let denominator = i64::from(arc_radius) * 2;
-                let delta_yaw = if denominator == 0 {
-                    0
-                } else {
-                    (numerator / denominator) as i32
-                };
-                object.yaw = object.yaw.wrapping_add(delta_yaw as u32);
-                ai_state.last_arc_delta_yaw = delta_yaw;
-
-                arc_x = arc_x.wrapping_add(crate::flight::fmul31(
-                    cos_speed,
-                    crate::flight::oracle_sin(object.yaw),
-                ));
-                arc_z = arc_z.wrapping_add(crate::flight::fmul31(
-                    cos_speed,
-                    crate::flight::oracle_cos(object.yaw),
-                ));
-                arc_x = arc_x.wrapping_sub(crate::flight::fmul31(
-                    arc_radius,
-                    crate::flight::oracle_sin(object.yaw),
-                ));
-                arc_z = arc_z.wrapping_sub(crate::flight::fmul31(
-                    arc_radius,
-                    crate::flight::oracle_cos(object.yaw),
-                ));
-
-                object.vx = i64::from(arc_x.wrapping_sub(start_x));
-                object.vz = i64::from(arc_z.wrapping_sub(start_z));
-                object.x = i64::from(arc_x);
-                object.z = i64::from(arc_z);
-            }
-        }
+                .unwrap_or(&*services.terrain_height) as &dyn Fn(i32, i32) -> i32
+        });
+        player_ground_chassis_tick(object, ai_state, profile, horizontal_radius, contact_probe);
     }
 
     /// Player ground vehicle object collision response (spec §2.4). The

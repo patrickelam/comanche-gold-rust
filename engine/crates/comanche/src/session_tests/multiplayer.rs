@@ -94,7 +94,7 @@ fn rotor_loop_volume_uses_presentation_player_position() {
         crate::audio::ROTOR_LOOP_RANGE_CLASS as u32,
     );
     assert!(expected.is_some());
-    assert_eq!(session.rotor_loop_positional_volume_byte(), expected);
+    assert_eq!(session.ownship_loop_positional_volume_byte(), expected);
     assert_eq!(
         crate::audio::positional_volume_byte(
             startup_player.x - session.cam.x,

@@ -2948,6 +2948,49 @@ fn rocket_direct_hit_on_50hp_vehicle_applies_only_15_damage() {
 }
 
 #[test]
+fn ordnance_payload_table_selects_air_or_ground_damage() {
+    // Weapon-damage abstraction regression: one projectile behavior family
+    // can carry separate direct-hit lethality by victim class. The victim's
+    // oracle AIRBORNE bit - not the projectile behavior - selects which half
+    // of the generation-checked payload entry applies.
+    for (airborne_victim, expected_damage) in [(false, 40), (true, 7)] {
+        let (mut sim, target_index) = fire_harness(400, 93 * 87_381);
+        sim.stores_rail = 0x4000_0000;
+        {
+            let target = sim.objects.get_mut_index(target_index).unwrap();
+            target.hull = 1_000;
+            if airborne_victim {
+                target.flags |= object_flags::AIRBORNE;
+            }
+        }
+        sim.step(&SimInputs {
+            trigger: true,
+            trigger_events: 1,
+            weapon_select: Some(WeaponSlot::Rockets),
+            ..SimInputs::default()
+        });
+        let (projectile_index, projectile_generation) = sim
+            .objects
+            .iter_indexed()
+            .find(|(_, object)| object.behavior == Behavior::Projectile)
+            .map(|(index, object)| (index, object.generation))
+            .expect("rocket launch spawns the projectile");
+        sim.ordnance_payloads.insert(
+            object_key(projectile_index, projectile_generation),
+            crate::vehicle::GroundWeaponDamage { ground: 40, air: 7 },
+        );
+        for _ in 0..400 {
+            sim.step(&SimInputs::default());
+        }
+        let victim = sim.objects.get_index(target_index).unwrap();
+        assert_eq!(
+            victim.damage, expected_damage,
+            "airborne_victim={airborne_victim} selects the matching payload half"
+        );
+    }
+}
+
+#[test]
 fn rocket_terminal_rescan_registers_dive_impact_at_victim_feet() {
     // The oracle terminal rescan: a rocket diving into the ground at
     // the victim's feet converts the terrain impact into an object hit.
@@ -4987,6 +5030,55 @@ fn beam_atgm_guidance_follows_live_launcher_beam_without_a_target() {
 }
 
 #[test]
+fn beam_atgm_settles_on_the_beam_rather_than_sagging_below_it() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    let player_id = sim.player.unwrap();
+    {
+        let player = sim.objects.get_mut(player_id).unwrap();
+        player.alt = 100 * 87_381;
+    }
+    let player_object = sim.objects.get(player_id).unwrap().clone();
+    let (missile, missile_state) = Sim::guided_spawn(
+        &player_object,
+        (0, -100 * 87_381, 100 * 87_381),
+        WeaponSlot::Hellfires,
+        -1,
+        player_id.index as i64,
+        true,
+        &[],
+    );
+    let missile_id = sim.objects.spawn(missile);
+    sim.missile_states.insert(missile_id.index, missile_state);
+
+    for _ in 0..300 {
+        let player = sim.objects.get_mut(player_id).unwrap();
+        player.x = 0;
+        player.z = 0;
+        player.alt = 100 * 87_381;
+        player.vx = 0;
+        player.vz = 0;
+        player.vy = 0;
+        player.pitch = 0;
+        player.yaw = 0;
+        player.roll = 0;
+        sim.step(&SimInputs::default());
+        if sim.objects.get(missile_id).is_none() {
+            break;
+        }
+    }
+    let missile = sim
+        .objects
+        .get(missile_id)
+        .expect("a level beam over open sky never retires the round");
+    let sag_feet = (100 * 87_381 - missile.alt) as f64 / 87_381.0;
+    assert!(
+        sag_feet.abs() <= 2.0,
+        "after settling, the round must ride the beam within two feet, not sag below it: {sag_feet:.2} ft low"
+    );
+}
+
+#[test]
 fn beam_magnetism_is_tiered_aperture_limited_and_live_lock_only() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);
@@ -5044,7 +5136,7 @@ fn beam_magnetism_is_tiered_aperture_limited_and_live_lock_only() {
         0
     );
 
-    sim.objects.get_mut(target_id).unwrap().x = lateral_at(4.0);
+    sim.objects.get_mut(target_id).unwrap().x = lateral_at(6.0);
     sim.update_cannon_fire_control(true);
     let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
     assert!(
@@ -5052,8 +5144,8 @@ fn beam_magnetism_is_tiered_aperture_limited_and_live_lock_only() {
         "the outer magnetism zone still leans the beam in as a pre-snap cue"
     );
     assert!(
-        dynamics.desired_beam_yaw_offset <= one_degree + 64,
-        "the outer zone applies only a fraction of the four-degree residual error: {:#x}",
+        dynamics.desired_beam_yaw_offset <= 6 * one_degree / 4 + 64,
+        "the outer zone applies only a fraction of the six-degree residual error: {:#x}",
         dynamics.desired_beam_yaw_offset
     );
     assert_ne!(
@@ -5066,7 +5158,7 @@ fn beam_magnetism_is_tiered_aperture_limited_and_live_lock_only() {
         "the outer zone does not snap"
     );
 
-    sim.objects.get_mut(target_id).unwrap().x = lateral_at(6.0);
+    sim.objects.get_mut(target_id).unwrap().x = lateral_at(8.0);
     sim.update_cannon_fire_control(true);
     let dynamics = &sim.objects.get(player_id).unwrap().dynamics;
     assert_eq!(dynamics.desired_beam_pitch_offset, 0);

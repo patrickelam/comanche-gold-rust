@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -16,11 +16,14 @@ pub const SPEC: VehicleSpec = VehicleSpec {
 };
 
 const ARMAMENT: &[GroundWeaponProfile] = &[GroundWeaponProfile {
-    // 25mm autocannon turret: the WGUN verb's GUN1 tracer family, the
-    // wheeled counterpart of the BMP-2's cannon fit.
+    // 25mm autocannon turret: the WGUN verb's GUN1 tracer family at a
+    // conservative 200rpm practical cadence, the wheeled counterpart of
+    // the BMP-2's cannon fit.
     slot: WeaponSlot::Cannon,
     discharge: GroundDischargeKind::Gun1,
-    cadence_ticks: 5,
+    gun_class: Some(GroundCannonClass::Medium),
+    damage: GroundWeaponDamage::MEDIUM,
+    cadence_ticks: 18,
     capacity: 400,
     mounts: &[],
     // 25mm autocannon: ~1100 m/s.
@@ -58,6 +61,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.2),
             center_rate: deg(1.2),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(8.0),

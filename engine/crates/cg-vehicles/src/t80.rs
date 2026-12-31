@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -31,6 +31,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // useful but deliberate heavy-gun rhythm.
         slot: WeaponSlot::Cannon,
         discharge: GroundDischargeKind::Gun2,
+        gun_class: Some(GroundCannonClass::Heavy),
+        damage: GroundWeaponDamage::HEAVY,
         cadence_ticks: 90,
         capacity: 100,
         // Empty table: the muzzle chains through the t80a_h3 gun model's
@@ -45,7 +47,9 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // ~2000 rounds.
         slot: WeaponSlot::Coax,
         discharge: GroundDischargeKind::Gun1,
-        cadence_ticks: 2,
+        gun_class: Some(GroundCannonClass::Light),
+        damage: GroundWeaponDamage::LIGHT,
+        cadence_ticks: 5,
         capacity: 2000,
         mounts: COAX_MOUNT,
         // 7.62mm ball: ~850 m/s.
@@ -65,8 +69,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(7),
             acceleration: (max_forward_speed / 650).max(1),
-            brake_deceleration: (max_forward_speed / 55).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 80).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.15),
             steering_angle_limit: deg(0.38),
             pivot_steering: true,
@@ -86,6 +90,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(0.9),
             center_rate: deg(0.9),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE / 2,
         camera_height: feet(9.0),

@@ -33,12 +33,41 @@ pub(crate) struct PredictionEnvironment<'a> {
     /// Player aircraft behavioral profile - must match the authoritative
     /// sim's construction input or prediction diverges from the server.
     pub vehicle: cg_core::VehicleProfile,
-    /// Full player platform selection. Ground platforms take the explicit
-    /// input-delay fallback (player-ground-vehicles spec §2.5): no local
-    /// motion integration runs at all, so the ownship presentation tracks
-    /// the authoritative replicated stream instead of a wrong-model
-    /// helicopter prediction.
+    /// Full player platform selection. Ground platforms integrate through
+    /// the shared cg-core drive/chassis free functions rather than the
+    /// helicopter airframe integrator.
     pub platform: cg_core::PlayerPlatform,
+    /// Whether the player lane currently holds a live target lock. Locked
+    /// turrets are driven by the authoritative tracking baseline, which
+    /// prediction cannot reproduce without the full fire-control solution;
+    /// the turret then chases the rebased desired angles only, while manual
+    /// (unlocked) turrets integrate trim input bit-exactly.
+    pub ground_lock_active: bool,
+}
+
+/// Authoritative seed for the ground prediction lanes at one rebase
+/// boundary, decoded from the wire object/lane state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroundRebaseSeed {
+    pub actual_speed: i64,
+    pub actual_turn: i32,
+    pub desired_turret_yaw: u32,
+    pub actual_turret_yaw: u32,
+    pub desired_turret_pitch: i32,
+    pub actual_turret_pitch: i32,
+    /// Collision horizontal radius of the vehicle type, needed by the
+    /// wheeled circular-arc integration.
+    pub horizontal_radius: i64,
+}
+
+/// Ground-platform prediction lanes. The drivetrain/turret servo state is
+/// not part of `cg_core::Object`, so the predictor carries it alongside
+/// and rebases it from the replicated articulation lanes.
+#[derive(Debug, Clone)]
+struct GroundPrediction {
+    ai_state: cg_core::GroundAiState,
+    reverse_inverted: bool,
+    horizontal_radius: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +151,7 @@ pub(crate) struct ReconciliationReport {
 /// `Sim` and not shared mutable simulation state.
 pub(crate) struct OwnshipPredictor {
     predicted: Option<cg_core::Object>,
+    ground: Option<GroundPrediction>,
     pending: std::collections::VecDeque<PendingInput>,
     sin: cg_core::SinTable,
     prediction_tick: i64,
@@ -143,6 +173,7 @@ impl OwnshipPredictor {
     pub(crate) fn new() -> Self {
         OwnshipPredictor {
             predicted: None,
+            ground: None,
             pending: std::collections::VecDeque::new(),
             sin: cg_core::SinTable::new(),
             prediction_tick: 0,
@@ -178,6 +209,7 @@ impl OwnshipPredictor {
     /// change, disconnect, or before the first complete baseline).
     pub(crate) fn clear(&mut self) {
         self.predicted = None;
+        self.ground = None;
         self.pending.clear();
         self.visual_error.clear();
         self.last_server_tick = 0;
@@ -232,12 +264,53 @@ impl OwnshipPredictor {
     }
 
     fn integrate_record(&mut self, record: [u8; 8], environment: &PredictionEnvironment<'_>) {
-        // Ground-platform input-delay fallback: the helicopter airframe
-        // integrator is the wrong model entirely, and there is no ground
-        // prediction branch yet. Inputs stay queued for frontier accounting
-        // exactly as before; the ownship simply tracks the authoritative
-        // rebase stream with full input delay instead of diverging.
-        if environment.platform.ground().is_some() {
+        // Ground platforms integrate through the shared cg-core drive and
+        // chassis free functions - the same bit-exact math the authoritative
+        // scan turn runs - rather than the helicopter airframe integrator.
+        // Collision response, fire control, and the lock-on tracking
+        // baseline remain authority-only exactly like helicopter weapons
+        // and damage; the visual-error smoother absorbs their divergence.
+        if let cg_core::vehicle::PlayerPlatform::Ground(profile) = environment.platform {
+            let Some(object) = self.predicted.as_mut() else {
+                return;
+            };
+            if object.hull <= 0 {
+                return;
+            }
+            let frame = cg_core::OracleControlFrame::new(record);
+            let input = frame.ground_control_input();
+            let Some(ground) = self.ground.as_mut() else {
+                return;
+            };
+            cg_core::sim::player_ground_drive_lanes_tick(
+                &mut ground.ai_state,
+                &mut ground.reverse_inverted,
+                &profile,
+                input,
+            );
+            cg_core::sim::player_ground_chassis_tick(
+                object,
+                &mut ground.ai_state,
+                &profile,
+                ground.horizontal_radius,
+                Some(environment.contact_height),
+            );
+            if let Some(turret) = profile.turret {
+                if !environment.ground_lock_active {
+                    let yaw_delta =
+                        i64::from(input.turret_yaw) * i64::from(turret.yaw_trim_rate) / 1020;
+                    let pitch_delta =
+                        i64::from(input.turret_pitch) * i64::from(turret.pitch_trim_rate) / 1020;
+                    cg_core::sim::player_ground_manual_turret_tick(
+                        &mut ground.ai_state,
+                        &turret,
+                        yaw_delta as i32,
+                        pitch_delta as i32,
+                        input.recenter_turret,
+                    );
+                }
+                cg_core::sim::player_ground_turret_servo_chase(&mut ground.ai_state, &turret);
+            }
             return;
         }
         let Some(object) = self.predicted.as_mut() else {
@@ -306,6 +379,7 @@ impl OwnshipPredictor {
         continuous_frontier: u32,
         edge_frontier: u32,
         environment: &PredictionEnvironment<'_>,
+        ground_seed: Option<GroundRebaseSeed>,
     ) -> ReconciliationReport {
         let old_predicted = self.predicted.clone();
         let identity_changed = old_predicted.as_ref().is_some_and(|old| {
@@ -314,6 +388,32 @@ impl OwnshipPredictor {
         self.last_server_tick = self.last_server_tick.max(server_tick);
         self.prediction_tick = server_tick as i64;
         self.predicted = Some(authoritative.clone());
+        // Ground drivetrain/turret lanes reseed from the replicated
+        // articulation state before input replay, exactly like the object
+        // body: the replay then advances them through the shared tick math.
+        // A missing seed (helicopter lanes never carry one) leaves any
+        // stale ground state harmless because the helicopter branch never
+        // reads it.
+        if let Some(seed) = ground_seed {
+            let move_verb = self
+                .ground
+                .as_ref()
+                .map(|ground| ground.ai_state.move_verb)
+                .unwrap_or(cg_core::GroundMoveVerb::Trck);
+            self.ground = Some(GroundPrediction {
+                ai_state: cg_core::GroundAiState::prediction_seed(
+                    move_verb,
+                    seed.actual_speed,
+                    seed.actual_turn,
+                    seed.desired_turret_yaw,
+                    seed.actual_turret_yaw,
+                    seed.desired_turret_pitch,
+                    seed.actual_turret_pitch,
+                ),
+                reverse_inverted: false,
+                horizontal_radius: seed.horizontal_radius,
+            });
+        }
         while self
             .pending
             .front()
@@ -417,6 +517,23 @@ impl OwnshipPredictor {
     pub(crate) fn decay_visual_error(&mut self) {
         self.visual_error.decay();
     }
+
+    /// Predicted ground articulation lanes in the wire lane order the view
+    /// conversion consumes: steering, desired/actual turret yaw, and
+    /// desired/actual turret pitch. The ownship presentation overrides the
+    /// replicated lanes with these so the turret - and every camera glued
+    /// to it - tracks input at prediction latency instead of stream rate.
+    pub(crate) fn predicted_ground_articulation(&self) -> Option<(u32, u32, u32, i32, i32)> {
+        self.ground.as_ref().map(|ground| {
+            (
+                ground.ai_state.steering_angle(),
+                ground.ai_state.desired_turret_yaw,
+                ground.ai_state.actual_turret_yaw,
+                ground.ai_state.desired_turret_pitch,
+                ground.ai_state.actual_turret_pitch,
+            )
+        })
+    }
 }
 
 fn wrapping_position_delta(lhs: i64, rhs: i64) -> i32 {
@@ -447,6 +564,7 @@ mod tests {
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
             platform: cg_core::PlayerPlatform::COMANCHE,
+            ground_lock_active: false,
         }
     }
 
@@ -480,7 +598,7 @@ mod tests {
         let environment = flat_environment();
         let mut predictor = OwnshipPredictor::new();
         let authoritative = test_object();
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         let before = predictor.predicted_object().unwrap().clone();
         let mut record = [0u8; 8];
         record[3] = 0xff;
@@ -496,7 +614,7 @@ mod tests {
         let mut predictor = OwnshipPredictor::new();
         let mut authoritative = test_object();
         authoritative.hull = 0;
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         let before = predictor.predicted_object().unwrap().clone();
         let mut record = [0u8; 8];
         record[3] = 0xff;
@@ -520,7 +638,7 @@ mod tests {
         let mut authoritative = test_object();
         authoritative.dynamics.gun_elevation = 0;
         authoritative.dynamics.desired_gun_elevation = 0x20_0000;
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         predictor.push_input(1, [0u8; 8], &environment);
         assert_eq!(
             predictor.predicted_object().unwrap().dynamics.gun_elevation,
@@ -534,13 +652,13 @@ mod tests {
         let environment = flat_environment();
         let mut predictor = OwnshipPredictor::new();
         let authoritative = test_object();
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         let mut record = [0u8; 8];
         record[3] = 0xff;
         predictor.push_input(1, record, &environment);
         predictor.push_input(1, record, &environment);
         assert_eq!(predictor.pending_input_count(), 1);
-        let report = predictor.rebase(&authoritative, 1, 1, 1, &environment);
+        let report = predictor.rebase(&authoritative, 1, 1, 1, &environment, None);
         assert_eq!(report.replayed_inputs, 0);
         assert_eq!(predictor.pending_input_count(), 0);
     }
@@ -550,14 +668,14 @@ mod tests {
         let environment = flat_environment();
         let mut predictor = OwnshipPredictor::new();
         let mut authoritative = test_object();
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         let mut predicted = predictor.predicted.take().expect("initial rebase creates prediction");
         predicted.x = 100;
         predictor.predicted = Some(predicted);
         predictor.visual_error.x = 20;
         authoritative.x = 90;
 
-        let report = predictor.rebase(&authoritative, 1, 0, 0, &environment);
+        let report = predictor.rebase(&authoritative, 1, 0, 0, &environment, None);
 
         assert!(!report.snapped);
         assert_eq!(
@@ -583,10 +701,10 @@ mod tests {
         // must use the edge-bearing record: the rail moves off its base.
         let mut unapplied = OwnshipPredictor::new();
         let base = test_object();
-        unapplied.rebase(&base, 0, 0, 0, &environment);
+        unapplied.rebase(&base, 0, 0, 0, &environment, None);
         unapplied.push_input(1, [0u8; 8], &environment);
         unapplied.push_input_with_edge(2, continuous, Some((1, edge_record)), &environment);
-        unapplied.rebase(&base, 1, 1, 0, &environment);
+        unapplied.rebase(&base, 1, 1, 0, &environment, None);
         let unapplied_gear = unapplied.predicted_object().unwrap().dynamics.gear_channel;
 
         // Scenario B: the edge frontier HAS covered the pulse. The
@@ -594,10 +712,10 @@ mod tests {
         // the edge record again would double-apply it, so the replay must use
         // the continuous-only record and the rail stays at its base value.
         let mut applied = OwnshipPredictor::new();
-        applied.rebase(&base, 0, 0, 0, &environment);
+        applied.rebase(&base, 0, 0, 0, &environment, None);
         applied.push_input(1, [0u8; 8], &environment);
         applied.push_input_with_edge(2, continuous, Some((1, edge_record)), &environment);
-        applied.rebase(&base, 1, 1, 1, &environment);
+        applied.rebase(&base, 1, 1, 1, &environment, None);
         let applied_gear = applied.predicted_object().unwrap().dynamics.gear_channel;
 
         assert_ne!(
@@ -618,11 +736,11 @@ mod tests {
         let continuous = cg_netproto::continuous_part(edge_record);
         let base = test_object();
         let mut predictor = OwnshipPredictor::new();
-        predictor.rebase(&base, 0, 0, 0, &environment);
+        predictor.rebase(&base, 0, 0, 0, &environment, None);
         predictor.push_input_with_edge(1, continuous, Some((1, edge_record)), &environment);
-        predictor.rebase(&base, 1, 0, 0, &environment);
+        predictor.rebase(&base, 1, 0, 0, &environment, None);
         let after_first = predictor.predicted_object().unwrap().dynamics.gear_channel;
-        predictor.rebase(&base, 2, 0, 0, &environment);
+        predictor.rebase(&base, 2, 0, 0, &environment, None);
         let after_second = predictor.predicted_object().unwrap().dynamics.gear_channel;
         // Each rebase resets to the same edgeless base before replaying, so
         // repeated rebases while the edge is still unapplied must converge to
@@ -636,11 +754,182 @@ mod tests {
         let environment = flat_environment();
         let mut predictor = OwnshipPredictor::new();
         let mut authoritative = test_object();
-        predictor.rebase(&authoritative, 0, 0, 0, &environment);
+        predictor.rebase(&authoritative, 0, 0, 0, &environment, None);
         authoritative.x += i64::from(PREDICT_SNAP_DISTANCE + 1);
-        let report = predictor.rebase(&authoritative, 1, 0, 0, &environment);
+        let report = predictor.rebase(&authoritative, 1, 0, 0, &environment, None);
         assert!(report.snapped);
         assert_eq!(predictor.visual_error().x, 0);
         assert_eq!(predictor.snap_count(), 1);
+    }
+
+    fn ground_test_profile() -> cg_core::vehicle::GroundVehicleProfile {
+        let degrees = cg_mission::oracle_angle_degrees;
+        let max_forward_speed = cg_core::vehicle::ground_speed_mph(30);
+        cg_core::vehicle::GroundVehicleProfile {
+            model_asset: "TEST.AI",
+            dead_model_asset: "DEADTEST.AI",
+            move_verb: "TNK2",
+            chassis: cg_core::vehicle::GroundChassisKind::Tracked,
+            hull_override: Some(30),
+            drive: cg_core::vehicle::GroundDriveProfile {
+                max_forward_speed,
+                max_reverse_speed: cg_core::vehicle::ground_speed_mph(10),
+                acceleration: (max_forward_speed / 60).max(1),
+                brake_deceleration: (max_forward_speed / 20).max(1),
+                coast_deceleration: (max_forward_speed / 240).max(1),
+                steering_rate: degrees(1) as i32,
+                steering_angle_limit: (degrees(1) / 2) as i32,
+                pivot_steering: true,
+                invert_reverse_steering: true,
+            },
+            turret: Some(cg_core::vehicle::GroundTurretProfile {
+                yaw_min: None,
+                yaw_max: None,
+                pitch_min: -(degrees(10) as i32),
+                pitch_max: degrees(20) as i32,
+                pitch_min_side: None,
+                gun_rest_elevation: 0,
+                yaw_trim_rate: degrees(1) as i32,
+                pitch_trim_rate: (degrees(1) / 2) as i32,
+                lock_on_rate: degrees(2) as i32,
+                center_rate: degrees(2) as i32,
+            }),
+            scan: cg_core::vehicle::GroundScanProfile::STANDARD,
+            weapons: &[],
+            collision_damage_scale: cg_core::vehicle::FIXED_ONE,
+            camera_height: 0,
+            camera_forward: 0,
+            camera_eye_lift: None,
+            chase_distance: 0,
+            max_zoom_x100: 173,
+            loadout: None,
+        }
+    }
+
+    fn ground_environment() -> PredictionEnvironment<'static> {
+        PredictionEnvironment {
+            direct_height: &|_, _| 0,
+            contact_height: &|_, _| 0,
+            wind_x: 0,
+            wind_z: 0,
+            enhanced_rockets: false,
+            vehicle: cg_core::VehicleProfile::COMANCHE,
+            platform: cg_core::vehicle::PlayerPlatform::Ground(ground_test_profile()),
+            ground_lock_active: false,
+        }
+    }
+
+    fn ground_object() -> cg_core::Object {
+        let mut object = test_object();
+        object.behavior = cg_core::object::Behavior::Vehicle;
+        object.alt = 0;
+        object
+    }
+
+    fn ground_seed() -> GroundRebaseSeed {
+        GroundRebaseSeed {
+            actual_speed: 0,
+            actual_turn: 0,
+            desired_turret_yaw: 0,
+            actual_turret_yaw: 0,
+            desired_turret_pitch: 0,
+            actual_turret_pitch: 0,
+            horizontal_radius: 100,
+        }
+    }
+
+    fn ground_record(input: cg_core::vehicle::GroundControlInput) -> [u8; 8] {
+        let mut frame = cg_core::OracleControlFrame::default();
+        frame.set_ground_control_input(input);
+        frame.bytes
+    }
+
+    #[test]
+    fn ground_ownship_predicts_drive_and_turret_at_input_latency() {
+        let environment = ground_environment();
+        let mut predictor = OwnshipPredictor::new();
+        predictor.rebase(&ground_object(), 0, 0, 0, &environment, Some(ground_seed()));
+        // Throttle-only input must advance the hull immediately on push,
+        // without waiting for any network tick - the core prediction
+        // contract the input-delay fallback never had.
+        let drive = ground_record(cg_core::vehicle::GroundControlInput {
+            throttle: 512,
+            ..Default::default()
+        });
+        for seq in 1..=60u32 {
+            predictor.push_input(seq, drive, &environment);
+        }
+        let object = predictor.predicted_object().unwrap();
+        assert!(
+            object.x != 0 || object.z != 0,
+            "tracked forward throttle must displace the hull at input latency"
+        );
+        // Manual turret trim integrates bit-exactly and the servo chase
+        // slews the actual angles behind the desired ones.
+        let slew = ground_record(cg_core::vehicle::GroundControlInput {
+            turret_yaw: 512,
+            ..Default::default()
+        });
+        for seq in 61..=90u32 {
+            predictor.push_input(seq, slew, &environment);
+        }
+        let (_, desired_yaw, actual_yaw, _, _) = predictor
+            .predicted_ground_articulation()
+            .expect("ground articulation is predicted");
+        assert_ne!(desired_yaw, 0, "turret trim must integrate immediately");
+        assert_ne!(actual_yaw, 0, "the servo chase must follow the trim");
+    }
+
+    #[test]
+    fn ground_rebase_reseeds_articulation_before_replay() {
+        let environment = ground_environment();
+        let mut predictor = OwnshipPredictor::new();
+        predictor.rebase(&ground_object(), 0, 0, 0, &environment, Some(ground_seed()));
+        let slew = ground_record(cg_core::vehicle::GroundControlInput {
+            turret_yaw: 512,
+            ..Default::default()
+        });
+        predictor.push_input(1, slew, &environment);
+        // A rebase carrying a rotated turret reseeds the servo lanes; the
+        // still-unacked trim input replays on top, so the result is the
+        // seed plus one input's worth of trim - never the pre-rebase drift.
+        let mut seed = ground_seed();
+        seed.desired_turret_yaw = 0x1000_0000;
+        seed.actual_turret_yaw = 0x1000_0000;
+        predictor.rebase(&ground_object(), 1, 0, 0, &environment, Some(seed));
+        let (_, desired_yaw, actual_yaw, _, _) = predictor
+            .predicted_ground_articulation()
+            .expect("ground articulation is predicted");
+        assert!(
+            desired_yaw >= 0x1000_0000,
+            "replayed trim may only add to the reseeded angle"
+        );
+        assert!(
+            desired_yaw < 0x1000_0000 + 0x0800_0000,
+            "the reseed must dominate the prediction, not the pre-rebase drift"
+        );
+        assert!(actual_yaw >= 0x1000_0000);
+    }
+
+    #[test]
+    fn ground_lock_mode_skips_manual_trim_integration() {
+        let mut environment = ground_environment();
+        let mut predictor = OwnshipPredictor::new();
+        predictor.rebase(&ground_object(), 0, 0, 0, &environment, Some(ground_seed()));
+        // While a lock is held the desired angles belong to the
+        // authoritative tracking baseline, so trim input must not slew the
+        // prediction - it applies only after server round-trip.
+        environment.ground_lock_active = true;
+        let slew = ground_record(cg_core::vehicle::GroundControlInput {
+            turret_yaw: 512,
+            ..Default::default()
+        });
+        for seq in 1..=30u32 {
+            predictor.push_input(seq, slew, &environment);
+        }
+        let (_, desired_yaw, _, _, _) = predictor
+            .predicted_ground_articulation()
+            .expect("ground articulation is predicted");
+        assert_eq!(desired_yaw, 0, "locked turrets chase the authoritative baseline only");
     }
 }

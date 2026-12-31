@@ -556,6 +556,14 @@ pub(crate) struct MissionSession {
     /// been started yet. The sink is restarted only when camera tracking
     /// changes this identity.
     pub(crate) rotor_loop_sound_number: u8,
+    /// Constant quiet propulsion bed for player-driven ground vehicles. This
+    /// is deliberately separate from the positional object motion loop: the
+    /// motion layer is speed-responsive and drops out at zero speed, while
+    /// this host-local layer represents the running engine.
+    pub(crate) ground_engine_loop: Option<rodio::Sink>,
+    /// Numbered sound identity backing `ground_engine_loop`; zero means no
+    /// voice has been started yet.
+    pub(crate) ground_engine_loop_sound_number: u8,
     /// Persistent positional ordnance loops keyed by the sim's packed object
     /// key. Each entry is the host analogue of one oracle mixer voice bound
     /// to an object/sample pair; values are `(sound_number, voice, control)`.
@@ -664,11 +672,11 @@ impl MissionSession {
             })
     }
 
-    /// Camera-relative positional volume for the ownship rotor loop. The
+    /// Camera-relative positional volume for an ownship propulsion loop. The
     /// source object must be the same presentation-plane object that drives
     /// camera/instrument state; in thin-client mode the startup `Sim` never ticks
     /// and therefore cannot supply external-camera attenuation.
-    pub(crate) fn rotor_loop_positional_volume_byte(&self) -> Option<u8> {
+    pub(crate) fn ownship_loop_positional_volume_byte(&self) -> Option<u8> {
         self.presentation_player_object().and_then(|player| {
             audio::positional_volume_byte(
                 player.x - self.cam.x,
@@ -1737,8 +1745,16 @@ impl FrameSource for MissionSession {
             .as_ref()
             .map(|view| view.stores_rail)
             .unwrap_or(self.sim.stores_rail);
-        let bay_open = !self.sim.player_vehicle.internal_bay
-            || stores_rail >= rocket_burst::BAY_RAIL_OPEN;
+        // The bay gate is a helicopter airframe mechanism. Ground platforms
+        // carry no bay at all, but `player_vehicle` falls back to the
+        // Comanche profile for them - reading `internal_bay` there would
+        // close the gate permanently (the rail machine never runs on a
+        // ground lane, so `stores_rail` never leaves zero) and burst/auto
+        // modes would fire one rocket and hold the rest of the queue
+        // hostage for the whole mission.
+        let bayless_platform = self.sim.player_platform.ground().is_some()
+            || !self.sim.player_vehicle.internal_bay;
+        let bay_open = bayless_platform || stores_rail >= rocket_burst::BAY_RAIL_OPEN;
         let burst_mode = self.rocket_burst_mode;
         let fire_edges = self.rocket_burst.fire_events(
             burst_mode,
@@ -1756,11 +1772,14 @@ impl FrameSource for MissionSession {
         let stores_toggle = input::action_edge(input, &self.keybinds, "bay_doors");
         // Fixed-gear airframes have no actuator at all: the sim drops the
         // toggle pulse and the host must not play the mechanism sound.
-        // Bayless airframes likewise have no door mechanism.
-        if !replay_input_locked && gear_toggle && self.sim.player_vehicle.retractable_gear {
+        // Bayless airframes likewise have no door mechanism. Ground
+        // platforms have neither mechanism, and their `player_vehicle`
+        // Comanche fallback must not invent one.
+        let aircraft_platform = self.sim.player_platform.ground().is_none();
+        if !replay_input_locked && gear_toggle && aircraft_platform && self.sim.player_vehicle.retractable_gear {
             self.play_kda_detached("GEAR.KDA");
         }
-        if !replay_input_locked && stores_toggle && self.sim.player_vehicle.internal_bay {
+        if !replay_input_locked && stores_toggle && aircraft_platform && self.sim.player_vehicle.internal_bay {
             self.play_kda_detached("DOOR.KDA");
         }
 
@@ -2167,6 +2186,11 @@ impl FrameSource for MissionSession {
                     enhanced_rockets: self.mission_config.enhanced_rockets,
                     vehicle: self.mission_config.vehicle,
                     platform: self.mission_config.platform,
+                    ground_lock_active: self
+                        .mp_mission_view
+                        .as_ref()
+                        .map(|view| view.current_target.is_some())
+                        .unwrap_or(false),
                 };
                 if !self.publish_and_predict_input(
                     publish_job,
@@ -2645,12 +2669,35 @@ impl FrameSource for MissionSession {
                     })
             };
             self.camera_system.set_ground_turret_angles(ground_turret_angles);
-            // Gunner-sight eye placement: the authoritative sim's
-            // mount-transform chain yields the turret-ring pivot in world
-            // units. Present in singleplayer and whenever the local sim
-            // carries the player object; the camera falls back to the
-            // hull-centre placement when it is absent.
-            let ground_turret_pivot = self.sim.ground_turret_pivot_position(player_id);
+            // Gunner-sight eye placement: the mount-transform chain yields
+            // the turret-ring pivot in world units. The attachment
+            // registration is static data identical on every peer, but the
+            // pose and turret yaw must come from the live source: the
+            // stepped sim in singleplayer, the predicted ownship in
+            // multiplayer - the startup sim there never steps and its
+            // frozen spawn pose would pin the camera-1 eye at spawn. The
+            // camera falls back to hull-centre placement when the pivot is
+            // absent.
+            let ground_turret_pivot = if let Some(view) = self.mp_mission_view.as_ref() {
+                // The registration lookup keys on the LOCAL sim's spawn id:
+                // the startup sim registered the attachments at session
+                // start, and its key space is unrelated to the network
+                // object ids the view is indexed by. Only the pose and
+                // turret yaw come from the (predicted) view entry.
+                let local_id = self.sim.player;
+                match (local_id, view.object_by_id(player_id), view.ground_ai(player_id)) {
+                    (Some(local_id), Some(entry), Some(ground)) => self
+                        .sim
+                        .ground_turret_pivot_position_at(
+                            local_id,
+                            &entry.object,
+                            ground.actual_turret_yaw,
+                        ),
+                    _ => None,
+                }
+            } else {
+                self.sim.ground_turret_pivot_position(player_id)
+            };
             self.camera_system.set_ground_turret_pivot(ground_turret_pivot);
             let tracked_snapshot = if matches!(
                 self.camera_system.mode(),
@@ -2836,7 +2883,7 @@ impl FrameSource for MissionSession {
         // cameras therefore attenuate the loop instead of treating it as a
         // cockpit-local flat gain. Out-of-range rejection silences the loop.
         if let Some(sink) = self.rotor_loop.as_ref() {
-            let volume_byte = self.rotor_loop_positional_volume_byte();
+            let volume_byte = self.ownship_loop_positional_volume_byte();
             let gain = volume_byte
                 .map(|byte| {
                     // Category trims scale the packed-control volume before
@@ -2848,6 +2895,72 @@ impl FrameSource for MissionSession {
                         .sfx_mixer
                         .scale_category_volume_byte(byte, audio::SfxCategory::Rotor);
                     audio::rotor_loop_gain(rotor, scaled) * self.sfx_mixer.master_gain()
+                })
+                .unwrap_or(0.0);
+            sink.set_volume(gain);
+        }
+
+        // Player ground vehicles have two propulsion layers. The positional
+        // object loop below is the byte-evidence-derived speed/motion layer
+        // and correctly drops out at zero speed. This separate host-local bed
+        // is the constant running-engine layer the stock object loop cannot
+        // represent: one object has only one oracle persistent-loop binding.
+        // It reuses the same COMANCHE.WAV asset for every ground chassis,
+        // plays it at a fixed half rate, and keeps a host quiet trim before
+        // the oracle amplitude chain.
+        let ground_engine_sound_number = self
+            .mission_config
+            .platform
+            .ground()
+            .map(|_| cg_core::PLAYER_GROUND_VEHICLE_SOUND_NUMBER);
+        let ground_engine_running = ground_engine_sound_number.is_some()
+            && self.presentation_player_object().is_some_and(|player| {
+                player.behavior == cg_core::object::Behavior::Vehicle
+                    && player.alive
+                    && player.hull > 0
+            });
+        if !ground_engine_running {
+            if let Some(sink) = self.ground_engine_loop.take() {
+                sink.stop();
+            }
+            self.ground_engine_loop_sound_number = 0;
+        } else if let Some(sound_number) = ground_engine_sound_number {
+            if self.ground_engine_loop.is_some()
+                && self.ground_engine_loop_sound_number != sound_number
+            {
+                if let Some(sink) = self.ground_engine_loop.take() {
+                    sink.stop();
+                }
+                self.ground_engine_loop_sound_number = 0;
+            }
+            if self.ground_engine_loop.is_none() {
+                let asset_name = "COMANCHE.WAV";
+                if let (Some(audio), Some(bytes)) = (
+                    self.audio.as_ref(),
+                    self.sound_assets.get(asset_name).cloned(),
+                ) {
+                    if let Some(decoded) = audio::decode_wav(&bytes) {
+                        if let Some(sink) =
+                            audio.play_looped_pcm(decoded.samples, decoded.channels, decoded.rate)
+                        {
+                            sink.set_speed(
+                                audio::GROUND_ENGINE_BED_RATE_Q16 as f32 / (1 << 16) as f32,
+                            );
+                            self.ground_engine_loop = Some(sink);
+                            self.ground_engine_loop_sound_number = sound_number;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sink) = self.ground_engine_loop.as_ref() {
+            let gain = self
+                .ownship_loop_positional_volume_byte()
+                .map(|byte| {
+                    let scaled = self
+                        .sfx_mixer
+                        .scale_category_volume_byte(byte, audio::SfxCategory::Rotor);
+                    audio::ground_engine_bed_gain(scaled) * self.sfx_mixer.master_gain()
                 })
                 .unwrap_or(0.0);
             sink.set_volume(gain);
@@ -4692,6 +4805,19 @@ impl FrameSource for MissionSession {
             } else {
                 None
             };
+            let ground_gun_sight = match self.sim.player_platform {
+                cg_core::vehicle::PlayerPlatform::Ground(profile) => profile
+                    .weapons
+                    .iter()
+                    .find(|entry| entry.slot == hud_weapon)
+                    .and_then(|entry| {
+                        entry.gun_class.map(|class| hud::GroundGunSightInput {
+                            class,
+                            muzzle_velocity: entry.muzzle_velocity,
+                        })
+                    }),
+                _ => None,
+            };
             let hud_input = hud::HudInput {
                 player,
                 tick: mission_view.tick,
@@ -4744,6 +4870,7 @@ impl FrameSource for MissionSession {
                             (ground.actual_turret_pitch).wrapping_add(rest) as u32,
                         )
                     }),
+                ground_gun_sight,
                 ground_platform: matches!(
                     self.sim.player_platform,
                     cg_core::vehicle::PlayerPlatform::Ground(_)
@@ -6216,6 +6343,11 @@ fn run_thin_client_headless(
             enhanced_rockets: session.mission_config.enhanced_rockets,
             vehicle: session.mission_config.vehicle,
             platform: session.mission_config.platform,
+            ground_lock_active: session
+                .mp_mission_view
+                .as_ref()
+                .map(|view| view.current_target.is_some())
+                .unwrap_or(false),
         };
         // Produce one input generation for every elapsed fixed quantum in
         // this presented batch before any network service. The first

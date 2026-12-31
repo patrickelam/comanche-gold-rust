@@ -2,7 +2,7 @@
 
 This project replaces the Comanche Gold engine with original Rust code. It runs on modern Windows, macOS, and Linux while reading missions, terrain, art, and audio from a legally owned copy of the game.
 
-No game assets are included. You need `Cgold.pff` and `Resource.pff`.
+No game assets are included. You need `Cgold.pff` and `Resource.pff`. The clean-room reverse-engineering method—and what is and is not derived from the retail game—is described in [`docs/clean-room-method.md`](docs/clean-room-method.md).
 
 ## Downloads
 

@@ -170,6 +170,109 @@ mod tests {
     }
 
     #[test]
+    fn scan_and_weapon_damage_abstractions_are_valid() {
+        let ninety_degrees = cg_mission::oracle_angle_degrees(90) as i32;
+        for spec in ROSTER {
+            let profile = (spec.profile)();
+            assert_eq!(
+                profile.scan,
+                cg_core::GroundScanProfile::STANDARD,
+                "{} starts from the stock-equivalent scan envelope",
+                spec.id,
+            );
+            assert!(profile.scan.sensor_range_scale > 0, "{} scan range scale", spec.id);
+            for angle in [
+                profile.scan.circular_half_angle,
+                profile.scan.acquisition_half_angle,
+                profile.scan.vertical_half_angle,
+            ] {
+                assert!((0..=ninety_degrees).contains(&angle), "{} scan angle domain", spec.id);
+            }
+            for weapon in profile.weapons {
+                assert!(weapon.damage.ground >= 0, "{} {:?} ground damage", spec.id, weapon.slot);
+                assert!(weapon.damage.air >= 0, "{} {:?} air damage", spec.id, weapon.slot);
+                assert!(weapon.capacity >= 0, "{} {:?} capacity", spec.id, weapon.slot);
+            }
+        }
+
+        let m3 = resolve_profile("m3").unwrap();
+        assert!(
+            m3.weapons.iter().any(|weapon| {
+                weapon.slot == cg_core::WeaponSlot::Hellfires
+                    && weapon.discharge == cg_core::GroundDischargeKind::Atgm
+                    && weapon.damage == cg_core::GroundWeaponDamage::ATGM
+            }),
+            "the Bradley's heavy guided anti-armor lane is the beam-riding ATGM abstraction"
+        );
+        for tank in ["t80", "t90", "m1a2"] {
+            let profile = resolve_profile(tank).unwrap();
+            assert!(
+                profile.weapons.iter().any(|weapon| weapon.slot == cg_core::WeaponSlot::Coax),
+                "{tank} keeps coax presence as explicit weapon-table data"
+            );
+        }
+    }
+
+    #[test]
+    fn gun_class_balance_baselines_are_pinned() {
+        let brdm = resolve_profile("brdm").unwrap();
+        assert_eq!(brdm.weapons[0].damage, cg_core::GroundWeaponDamage::LIGHT_MEDIUM);
+        assert_eq!(brdm.weapons[0].cadence_ticks, 24, "150rpm practical KPVT cadence");
+
+        for (id, cadence) in [("bmp2", 12), ("m3", 18), ("wz551", 18)] {
+            let profile = resolve_profile(id).unwrap();
+            let cannon = profile
+                .weapons
+                .iter()
+                .find(|weapon| weapon.slot == cg_core::WeaponSlot::Cannon)
+                .unwrap();
+            assert_eq!(cannon.gun_class, Some(cg_core::GroundCannonClass::Medium), "{id} cannon class");
+            assert_eq!(cannon.damage, cg_core::GroundWeaponDamage::MEDIUM, "{id} medium damage");
+            assert_eq!(cannon.cadence_ticks, cadence, "{id} practical flat cadence");
+        }
+
+        for tank in ["t80", "t90", "m1a2"] {
+            let profile = resolve_profile(tank).unwrap();
+            let coax = profile
+                .weapons
+                .iter()
+                .find(|weapon| weapon.slot == cg_core::WeaponSlot::Coax)
+                .unwrap();
+            assert_eq!(coax.gun_class, Some(cg_core::GroundCannonClass::Light), "{tank} coax class");
+            assert_eq!(coax.damage, cg_core::GroundWeaponDamage::LIGHT, "{tank} weak coax damage");
+            assert_eq!(coax.cadence_ticks, 5, "{tank} 720rpm cyclic coax cadence");
+        }
+    }
+
+    #[test]
+    fn tracked_braking_baselines_are_pinned() {
+        for (id, numerator, denominator) in [
+            ("bmp2", 27, 64),
+            ("m3", 27, 64),
+            ("m1a2", 27, 80),
+            ("zsu", 27, 64),
+            ("t80", 27, 80),
+            ("t90", 27, 80),
+            ("m109", 27, 80),
+            ("2s6m", 27, 64),
+            ("sa13", 27, 64),
+        ] {
+            let profile = resolve_profile(id).unwrap();
+            assert_eq!(profile.chassis, cg_core::GroundChassisKind::Tracked, "{id} chassis");
+            assert_eq!(
+                profile.drive.brake_deceleration,
+                (profile.drive.max_forward_speed * numerator / denominator).max(1),
+                "{id} tracked braking force"
+            );
+            assert_eq!(
+                profile.drive.coast_deceleration,
+                (profile.drive.max_forward_speed / 30).max(1),
+                "{id} tracked coasting force"
+            );
+        }
+    }
+
+    #[test]
     fn every_roster_vehicle_has_valid_drive_data() {
         for spec in ROSTER {
             let profile = (spec.profile)();

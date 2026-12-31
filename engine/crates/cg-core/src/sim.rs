@@ -38,7 +38,10 @@ use aircraft::{
     wing_detection_radius, AIR_ENGAGEMENT_COLLECTIVE, AIR_GEAR_RAIL_STEP, AIR_ROTOR_RAIL_MAX,
     AIR_ROTOR_RAIL_STEP, AIR_ROUTE_COLLECTIVE, AIR_ROUTE_PITCH, AIRP_ROUTE_COLLECTIVE,
 };
-pub use ground::{GroundMoveVerb, GroundWeapon, GroundAiState, PlayerGroundState};
+pub use ground::{
+    player_ground_chassis_tick, player_ground_drive_lanes_tick, player_ground_manual_turret_tick,
+    player_ground_turret_servo_chase, GroundMoveVerb, GroundWeapon, GroundAiState, PlayerGroundState,
+};
 use ground::GROUND_THREAT_NONPRIORITY_PENALTY;
 pub(crate) use ground::GROUND_PITCH_SLOPE_THRESHOLD;
 #[cfg(test)]
@@ -47,7 +50,7 @@ use ground::{
     WHEELED_AVOID_STEER_CONTROL, WHEELED_SLOPE_STEER_CONTROL, WHEELED_STEER_CONTROL,
 };
 pub use ordnance::{
-    cannon_fire_cadence_window, chase_player_weapon_servos,
+    cannon_fire_cadence_window, chase_player_weapon_servos, direct_fire_ballistic_drop,
     enhanced_rocket_solution_point_from_state, OrdnanceCollisionShape, BEAM_SNAP_CONE,
     BULLET_COLLISION_SHAPE, HELLFIRE_COLLISION_SHAPE, MISSILE_RADIUS, PROJECTILE_RADIUS,
     ROCKET_COLLISION_SHAPE, STINGER_COLLISION_SHAPE,
@@ -61,11 +64,12 @@ use ordnance::{
 pub use player::{MpRespawnPoint, PlayerSlotState};
 pub use spawning::MissileState;
 pub use sound_events::{
-    DirectVoiceEvent, LandingCue, ObjectSoundLoop, PositionalSoundEvent, PositionalSoundSpec,
-    AIRCRAFT_HIT_FEEDBACK_SOUND, ARTILLERY_WHISTLE_SOUND, GUN1_DIRECT_FIRE_SOUND,
+    ground_vehicle_motion_sound_loop, DirectVoiceEvent, LandingCue, ObjectSoundLoop,
+    PositionalSoundEvent, PositionalSoundSpec, AIRCRAFT_HIT_FEEDBACK_SOUND,
+    ARTILLERY_WHISTLE_SOUND, GUN1_DIRECT_FIRE_SOUND,
     GUN2_DIRECT_FIRE_SOUND, LAND_EXPLOSION_SOUND, MISSILE_OBJECT_SOUND_LOOP,
-    NPC_GEAR_RAIL_SOUND, WATER_EXPLOSION_SOUND, WING_AUX_RAIL_SOUND,
-    WING_DIRECT_FIRE_SOUND,
+    NPC_GEAR_RAIL_SOUND, PLAYER_GROUND_VEHICLE_SOUND_NUMBER, WATER_EXPLOSION_SOUND,
+    WING_AUX_RAIL_SOUND, WING_DIRECT_FIRE_SOUND,
 };
 #[cfg(test)]
 use targeting::case_d_detection_radius;
@@ -999,6 +1003,10 @@ pub struct Sim {
     /// by (arena index, generation). Guided weapons already carry this link in
     /// `MissileState`; bullets, rockets, and explosion objects use this table.
     ordnance_owners: std::collections::HashMap<u64, u32>,
+    /// Optional per-projectile air/ground direct-hit payloads keyed by
+    /// (arena index, generation). Only player ground weapons use the lane;
+    /// oracle stock ordnance has no entry and keeps its constructor payload.
+    ordnance_payloads: std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
     /// Persistent positional object-loop bindings keyed by
     /// (arena index, generation). This is presentation-facing oracle object
     /// state; like pending presentation effects it is deterministic host
@@ -1281,6 +1289,7 @@ impl Sim {
             retired_missile_states: std::collections::HashMap::new(),
             rocket_guidance: std::collections::HashMap::new(),
             ordnance_owners: std::collections::HashMap::new(),
+            ordnance_payloads: std::collections::HashMap::new(),
             object_sound_loops: std::collections::HashMap::new(),
             positional_sound_events: Vec::new(),
             kill_events: Vec::new(),
@@ -1971,6 +1980,13 @@ impl Sim {
             mix_u64(&mut hash, key);
             mix_u64(&mut hash, u64::from(owner));
         }
+        let mut payloads: Vec<_> = self.ordnance_payloads.iter().collect();
+        payloads.sort_unstable_by_key(|(key, _)| **key);
+        for (&key, damage) in payloads {
+            mix_u64(&mut hash, key);
+            mix_i64(&mut hash, damage.ground);
+            mix_i64(&mut hash, damage.air);
+        }
         let mut ground: Vec<_> = self.ground_ai.iter().collect();
         ground.sort_unstable_by_key(|(key, _)| **key);
         for (&key, state) in ground {
@@ -2126,6 +2142,7 @@ impl Sim {
             ("universe_freeze", hash(&(self.universe_freeze_countdown, self.universe_freeze_pending))),
             ("missile_states", hash_map(&self.missile_states)),
             ("ordnance_owners", hash_map(&self.ordnance_owners)),
+            ("ordnance_payloads", hash_map(&self.ordnance_payloads)),
             ("ground_ai", hash_map(&self.ground_ai)),
             ("destruction", hash_map(&self.destruction)),
             ("kill_counts", hash_map(&self.kill_counts)),
@@ -2845,6 +2862,23 @@ impl Sim {
         Some(self.detection_radius(id.index, object))
     }
 
+    /// Resolve which player platform owns one observer object slot in
+    /// multiplayer lane order. The static lane table is authoritative for
+    /// nonlocal slots; single-player (and the active local workspace before
+    /// lane initialization) falls back to the installed player platform.
+    pub(super) fn player_platform_for_observer(
+        &self,
+        observer_index: u32,
+    ) -> Option<crate::vehicle::PlayerPlatform> {
+        self.player_slots
+            .iter()
+            .find(|lane| lane.object.map(|id| id.index) == Some(observer_index))
+            .map(|lane| lane.platform)
+            .or_else(|| {
+                (Some(observer_index) == self.player.map(|id| id.index)).then_some(self.player_platform)
+            })
+    }
+
     /// Candidate-radius gate for one observer's acquisition scan: the
     /// target's stored detection radius scaled by the OBSERVER's group
     /// range percent. Stock observers (and a stock profile) return the
@@ -2862,16 +2896,20 @@ impl Sim {
             Some(side) => self.tuning.group(side).scale_scan_radius(base),
             None => base,
         };
-        // Per-aircraft sensor reach for player observers: an invented
+        // Per-platform sensor reach for player observers: an invented
         // observer-side term (the oracle's scan range is purely the target's
-        // detection radius). Exact identity at the Comanche's 1.0 scale.
-        if Some(observer_index) == self.player.map(|id| id.index)
-            || self.player_slots.iter().any(|lane| lane.object.map(|id| id.index) == Some(observer_index))
-        {
-            ((base as u64 * self.player_vehicle.sensor_range_scale as u32 as u64) >> 16).min(u32::MAX as u64) as u32
-        } else {
-            base
-        }
+        // detection radius). Exact identity at the Comanche/standard-ground
+        // 1.0 scale. Resolving the lane by object slot is important in
+        // multiplayer because ground vehicles otherwise fall back to the
+        // compatibility aircraft profile and would inherit Comanche reach.
+        let Some(platform) = self.player_platform_for_observer(observer_index) else {
+            return base;
+        };
+        let sensor_range_scale = match platform {
+            crate::vehicle::PlayerPlatform::Aircraft(vehicle) => vehicle.sensor_range_scale,
+            crate::vehicle::PlayerPlatform::Ground(vehicle) => vehicle.scan.sensor_range_scale,
+        };
+        ((base as u64 * sensor_range_scale as u32 as u64) >> 16).min(u32::MAX as u64) as u32
     }
 
     /// Line of sight under the observer's tuned range profile: identical
@@ -2916,13 +2954,26 @@ impl Sim {
         }
     }
 
-    /// Canonical disabled-weapon mask for trigger aircraft-capability gates -
-    /// slot 0's lane airframe in multiplayer so every client agrees, the
-    /// single airframe otherwise.
-    pub(crate) fn canonical_disabled_weapons(&self) -> u8 {
-        match self.player_slots.first() {
-            Some(lane) => lane.vehicle.disabled_weapons,
-            None => self.player_vehicle.disabled_weapons,
+    /// Whether the canonical player platform can ever fire one weapon slot.
+    /// Aircraft use their authored disabled-class mask. Ground platforms use
+    /// the fixed armament table instead: a lane absent from that table is
+    /// zero from spawn and can never be rearmed, so mission-script exhaustion
+    /// warnings for it are meaningless. Ground entries with zero roster
+    /// capacity still count as capability because the preflight hardpoint
+    /// fit can load the lane; the table entry is what makes its discharge
+    /// and selection semantics exist.
+    pub(crate) fn canonical_weapon_capability(&self, slot: WeaponSlot) -> bool {
+        let platform = match self.player_slots.first() {
+            Some(lane) => lane.platform,
+            None => self.player_platform,
+        };
+        match platform {
+            crate::vehicle::PlayerPlatform::Aircraft(vehicle) => {
+                !slot.disabled_by(vehicle.disabled_weapons)
+            }
+            crate::vehicle::PlayerPlatform::Ground(ground) => {
+                ground.weapons.iter().any(|weapon| weapon.slot == slot)
+            }
         }
     }
 
@@ -3203,11 +3254,38 @@ impl Sim {
                         missile_object.alt,
                         missile_object.z,
                     );
+                    // Beam origin. The physical designator on a ground
+                    // vehicle is the turret sight seated with the gun, but
+                    // the object origin is the hull terrain-contact point:
+                    // a beam started there lies in the dirt, and a missile
+                    // converging onto it ploughs the ground short of any
+                    // target. Re-running the muzzle chain seats the beam at
+                    // the barrel exactly the way the discharge does - the
+                    // barrel tip is displaced along the beam direction
+                    // itself, so the line is the sightline and only the
+                    // vertical seating matters. Aircraft keep the hull
+                    // origin, which already sits with the airframe.
+                    let mut beam_origin = (launcher.x, launcher.z, launcher.alt);
+                    if self.is_player_slot(launcher_index) {
+                        if let crate::vehicle::PlayerPlatform::Ground(profile) = self.player_platform {
+                            if profile.turret.is_some() {
+                                let launcher_key = object_key(launcher_index, launcher.generation);
+                                if let Some(ai_state) = self.ground_ai.get(&launcher_key) {
+                                    beam_origin = self.ground_muzzle_position(
+                                        launcher_index,
+                                        launcher,
+                                        ai_state,
+                                        crate::sim::ground::GroundWeapon::Gun3,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     Some((
                         ordnance::BeamLauncherState {
-                            x: launcher.x,
-                            z: launcher.z,
-                            alt: launcher.alt,
+                            x: beam_origin.0,
+                            z: beam_origin.1,
+                            alt: beam_origin.2,
                             pitch: launcher.pitch,
                             yaw: launcher.yaw,
                             beam_pitch_offset: launcher.dynamics.beam_pitch_offset,
@@ -3272,6 +3350,7 @@ impl Sim {
                 let launcher_missile_links = &mut self.launcher_missile_links;
                 let retired_missile_states = &mut self.retired_missile_states;
                 let ordnance_owners = &self.ordnance_owners;
+                let ordnance_payloads = &self.ordnance_payloads;
                 let neighbor_xsort_entries = &self.neighbor_xsort_entries;
                 let neighbor_xsort_ranks = &self.neighbor_xsort_ranks;
                 let control_record = self.oracle_control_record.as_mut();
@@ -3307,6 +3386,7 @@ impl Sim {
                         object_index,
                         collision_snapshot,
                         ordnance_owners,
+                        ordnance_payloads,
                         ordnance_type_profiles,
                         flight,
                         &mut events.projectile_hits,
@@ -3317,6 +3397,7 @@ impl Sim {
                         object_index,
                         collision_snapshot,
                         ordnance_owners,
+                        ordnance_payloads,
                         ordnance_type_profiles,
                         flight,
                         enhanced_rockets,
@@ -3331,6 +3412,7 @@ impl Sim {
                         object_index,
                         collision_snapshot,
                         owner_target_links,
+                        ordnance_payloads,
                         beam_launcher,
                         &mut *missile_states,
                         &mut *launcher_missile_links,
@@ -3351,6 +3433,7 @@ impl Sim {
                         &mut *launcher_missile_links,
                         &mut *retired_missile_states,
                         ordnance_type_profiles,
+                        ordnance_payloads,
                         flight,
                         &mut events.projectile_hits,
                         &mut events.ground_impacts,

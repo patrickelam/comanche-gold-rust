@@ -323,7 +323,26 @@ These effects are documented in the ordnance specifications. They do not
 introduce armour or falloff; they alter payload/effect setup or victim
 motion around the same central damage model.
 
-### 4.5 Helicopter/object-impact damage
+### 4.5 Clean-room player-ground weapon payload split
+
+Player ground vehicles are original roster content rather than oracle player
+behavior, so their weapon entries carry explicit `GroundWeaponDamage` values
+with separate direct-hit payloads for airborne and ground victims. The
+projectile still exposes the anti-ground payload in its hitpoint lane for
+spawn/debug consistency, while a generation-keyed metadata lane preserves
+both halves until impact. The direct-hit path selects the airborne half when
+the victim carries the oracle airborne-target bit and the ground half
+otherwise; stock ordnance without metadata keeps the byte-decoded payload
+rules above, including the Stinger anti-air overwrite.
+
+This split is lethality data only. It does not add armour, penetration,
+facing modifiers, splash falloff, or a new damage pipeline. It exists so
+roster weapons can be balanced as heavy direct-fire guns, medium
+autocannons, weak high-capacity coaxial/machine guns, light intermediate
+guns such as the BRDM's, or heavy ATGMs independently of the projectile
+constructor family they reuse.
+
+### 4.6 Helicopter/object-impact damage
 
 The helicopter object-contact response at `004ac67a` is byte-confirmed
 **[BYTES]**. After the vector-angle range validation, a damage pulse occurs

@@ -66,6 +66,7 @@ pub(in crate::sim) fn tick_projectile_object(
     object_index: u32,
     collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     ordnance_owners: &std::collections::HashMap<u64, u32>,
+    ordnance_payloads: &std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
     ordnance_type_profiles: &std::collections::HashMap<u32, CollisionProfile>,
     flight: &Option<FlightServices>,
     enhanced_rockets: bool,
@@ -196,7 +197,7 @@ pub(in crate::sim) fn tick_projectile_object(
         // collision-spec §1.3: coarse radius 0xaaaa8, refined ROCK_H
         // type geometry. The owner-link slot supplies the oracle's
         // launcher protection.
-        if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+        if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
             ordnance_scan_with_type_profiles(
                 collision_snapshot,
                 object_index,
@@ -228,7 +229,14 @@ pub(in crate::sim) fn tick_projectile_object(
                 hit_x,
                 hit_z,
                 hit_alt,
-                object.hull,
+                ordnance_hit_payload(
+                    ordnance_payloads,
+                    object_index,
+                    object.generation,
+                    object.hull,
+                    None,
+                    hit_flags,
+                ),
                 object.vx,
                 object.vy,
                 object.vz,
@@ -314,7 +322,7 @@ pub(in crate::sim) fn tick_projectile_object(
             // the old stored position - a rocket striking
             // the ground at the victim's feet registers as
             // an object hit, not a terrain impact.
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
                 ordnance_scan_with_type_profiles(
                     collision_snapshot,
                     object_index,
@@ -340,7 +348,14 @@ pub(in crate::sim) fn tick_projectile_object(
                     hit_x,
                     hit_z,
                     hit_alt,
+                    ordnance_hit_payload(
+                    ordnance_payloads,
+                    object_index,
+                    object.generation,
                     object.hull,
+                    None,
+                    hit_flags,
+                ),
                     object.vx,
                     object.vy,
                     object.vz,

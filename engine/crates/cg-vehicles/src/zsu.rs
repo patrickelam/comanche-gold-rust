@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -34,6 +34,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[GroundWeaponProfile {
     // densest the tracer family sustains.
     slot: WeaponSlot::Cannon,
     discharge: GroundDischargeKind::Gun1,
+    gun_class: Some(GroundCannonClass::Medium),
+    damage: GroundWeaponDamage::TRACER,
     cadence_ticks: 2,
     capacity: 2000,
     mounts: QUAD_MOUNTS,
@@ -53,8 +55,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(10),
             acceleration: (max_forward_speed / 600).max(1),
-            brake_deceleration: (max_forward_speed / 50).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 64).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.17),
             steering_angle_limit: deg(0.42),
             pivot_steering: true,
@@ -79,6 +81,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.5),
             center_rate: deg(1.4),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(8.5),

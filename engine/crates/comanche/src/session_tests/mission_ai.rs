@@ -43,6 +43,59 @@ fn c1m2_and_c1m4_target_warnings_stay_silent_without_target_input() {
 }
 
 #[test]
+fn c2m7_cannon_only_ground_vehicle_does_not_voice_missile_exhaustion_warnings() {
+    let Some(mut assets) = regression_asset_vfs() else {
+        return;
+    };
+    let platform = cg_core::PlayerPlatform::Ground(
+        cg_vehicles::resolve_profile("m1a2").expect("m1a2 roster profile"),
+    );
+    let (mut session, _palette) = crate::mission_setup::build_mission_session_with_platform(
+        &mut assets,
+        "C2M7",
+        32,
+        20,
+        None,
+        platform,
+    );
+    let mut trigger_sounds = Vec::new();
+    for _ in 0..1024 {
+        session.step_simulation(&cg_core::SimInputs::default());
+        let mut voice_used = false;
+        for effect in session.sim.drain_effects() {
+            if let cg_mission::Effect::PlaySound {
+                asset,
+                trigger: true,
+            } = effect
+            {
+                trigger_sounds.push(asset.as_str_lossy());
+                voice_used = true;
+            }
+        }
+        if voice_used {
+            // Keep the shared oracle voice available in this input-free probe
+            // so every rule that incorrectly thinks it is eligible is visible
+            // instead of being hidden behind the first arbitration winner.
+            if let Some(triggers) = session.sim.triggers.as_mut() {
+                triggers.trigger_sound_unplayed();
+            }
+        }
+    }
+    assert!(
+        !trigger_sounds.iter().any(|name| matches!(
+            name.as_str(),
+            "CPLT056.WAV"
+                | "CPLT057.WAV"
+                | "CPLT059.WAV"
+                | "CPLT061.WAV"
+                | "CPLT062.WAV"
+                | "CPLT063.WAV"
+        )),
+        "C2M7 emitted missile-ammunition exhaustion warnings for a cannon-only ground vehicle: {trigger_sounds:?}"
+    );
+}
+
+#[test]
 fn c1m4_dead_replacement_templates_cover_bmp_and_hangar_types() {
     let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../game/install/Resource.pff");
     let Ok(file) = std::fs::File::open(&archive) else {

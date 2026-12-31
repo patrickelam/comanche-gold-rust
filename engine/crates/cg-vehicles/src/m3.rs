@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundLoadoutProfile,
-    GroundTurretProfile, GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundLoadoutProfile,
+    GroundTurretProfile, GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -16,12 +16,14 @@ pub const SPEC: VehicleSpec = VehicleSpec {
 };
 
 const ARMAMENT: &[GroundWeaponProfile] = &[
-    // M242 25mm chain gun: rapid tracer fire from the GUN1 family,
-    // deliberately a little slower than the BMP-2's 2A42 burst rhythm.
+    // M242 25mm chain gun: 200rpm practical high-rate fire from the
+    // GUN1 family.
     GroundWeaponProfile {
         slot: WeaponSlot::Cannon,
         discharge: GroundDischargeKind::Gun1,
-        cadence_ticks: 5,
+        gun_class: Some(GroundCannonClass::Medium),
+        damage: GroundWeaponDamage::MEDIUM,
+        cadence_ticks: 18,
         capacity: 300,
         mounts: &[],
         // 25mm M791 APDS: ~1100 m/s.
@@ -34,6 +36,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
     GroundWeaponProfile {
         slot: WeaponSlot::Stingers,
         discharge: GroundDischargeKind::Gun3Guided,
+        gun_class: None,
+        damage: GroundWeaponDamage::GUIDED_MISSILE,
         cadence_ticks: 56,
         capacity: 12,
         mounts: &[],
@@ -46,18 +50,23 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
     GroundWeaponProfile {
         slot: WeaponSlot::Rockets,
         discharge: GroundDischargeKind::Gun3,
+        gun_class: None,
+        damage: GroundWeaponDamage::ROCKET,
         cadence_ticks: 16,
         capacity: 0,
         mounts: &[],
         muzzle_velocity: muzzle_velocity_fps(600),
     },
-    // Two laser-guided Hellfires in the heavy anti-armor reserve: the
-    // guidance law re-reads the launcher target link in flight, so the
-    // Bradley must hold its lock until impact - fire-and-forget this is
-    // not. 100 damage payload per direct hit.
+    // Two beam-riding ATGMs in the heavy anti-armor reserve, using the
+    // Hellfires ammunition lane only as a HUD/input compatibility label.
+    // The round rides the launcher-maintained barrel/designator beam, so
+    // the Bradley must keep the sight on target until impact. 100 damage
+    // payload per direct hit.
     GroundWeaponProfile {
         slot: WeaponSlot::Hellfires,
-        discharge: GroundDischargeKind::Hellfire,
+        discharge: GroundDischargeKind::Atgm,
+        gun_class: None,
+        damage: GroundWeaponDamage::ATGM,
         cadence_ticks: 72,
         capacity: 2,
         mounts: &[],
@@ -77,8 +86,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(12),
             acceleration: (max_forward_speed / 600).max(1),
-            brake_deceleration: (max_forward_speed / 50).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 64).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.18),
             steering_angle_limit: deg(0.45),
             pivot_steering: true,
@@ -99,6 +108,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.0),
             center_rate: deg(1.0),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(8.5),

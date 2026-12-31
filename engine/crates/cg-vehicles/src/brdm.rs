@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -18,7 +18,9 @@ pub const SPEC: VehicleSpec = VehicleSpec {
 const TURRET_GUN: &[GroundWeaponProfile] = &[GroundWeaponProfile {
     slot: WeaponSlot::Cannon,
     discharge: GroundDischargeKind::Gun1,
-    cadence_ticks: 8,
+    gun_class: Some(GroundCannonClass::Light),
+    damage: GroundWeaponDamage::LIGHT_MEDIUM,
+    cadence_ticks: 24,
     capacity: 500,
     mounts: &[],
     // 14.5mm KPVT heavy machine gun: ~1000 m/s.
@@ -59,6 +61,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.4),
             center_rate: deg(1.4),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: TURRET_GUN,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(7.0),

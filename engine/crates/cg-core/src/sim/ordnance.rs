@@ -29,7 +29,9 @@ pub(super) use effects::tick_effect_object;
 pub use fire::cannon_fire_cadence_window;
 pub(in crate::sim) use fire::BAY_RAIL_LIMIT;
 pub(super) use guided::{tick_hellfire_object, tick_stinger_object};
-pub use gun::{chase_player_weapon_servos, enhanced_rocket_solution_point_from_state};
+pub use gun::{
+    chase_player_weapon_servos, direct_fire_ballistic_drop, enhanced_rocket_solution_point_from_state,
+};
 #[allow(unused_imports)]
 pub(super) use gun::{
     bullet_impact_effect_object, chase_gun_servo, tick_bullet_object, BULLET_GRAVITY,
@@ -83,6 +85,30 @@ fn ordnance_owner_link(
         .copied()
         .map(|owner| owner as i64)
         .unwrap_or(-1)
+}
+
+/// Select the direct-hit payload for one victim. Stock ordnance has no
+/// payload-table entry and keeps its constructor hitpoints (plus the
+/// Stinger family's airborne-target override). Player ground weapons may
+/// carry explicit air/ground lethality independently of their projectile
+/// behavior family.
+fn ordnance_hit_payload(
+    ordnance_payloads: &std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
+    object_index: u32,
+    generation: u32,
+    stock_payload: i64,
+    stock_airborne_payload: Option<i64>,
+    victim_flags: u32,
+) -> i64 {
+    let custom = ordnance_payloads.get(&object_key(object_index, generation)).copied();
+    if victim_flags & object_flags::AIRBORNE != 0 {
+        custom
+            .map(|damage| damage.air)
+            .or(stock_airborne_payload)
+            .unwrap_or(stock_payload)
+    } else {
+        custom.map(|damage| damage.ground).unwrap_or(stock_payload)
+    }
 }
 
 /// Apply one cosmetic nose-drop step with the oracle's floor test and

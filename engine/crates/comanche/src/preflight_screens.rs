@@ -1467,6 +1467,9 @@ pub struct PreflightFlow {
     /// the host replacement for the oracle's static armed-Comanche
     /// artwork, invalidated alongside the selection portrait.
     pub loadout_band: Option<MapArt>,
+    /// True when the selected platform's Hellfires ammunition lane is a
+    /// beam-riding ground ATGM rather than helicopter laser Hellfires.
+    pub loadout_atgm: bool,
 }
 
 impl PreflightFlow {
@@ -1505,6 +1508,7 @@ impl PreflightFlow {
             aircraft_enabled: true,
             aircraft_preview: None,
             loadout_band: None,
+            loadout_atgm: false,
         }
     }
 
@@ -3238,6 +3242,11 @@ impl PreflightFlow {
             for &(font_index, cx, y, label) in LOADOUT_LABELS.iter() {
                 let Some(font) = fonts.bank_index(font_index) else {
                     continue;
+                };
+                let label = if label == "Hellfires" && self.loadout_atgm {
+                    "ATGM"
+                } else {
+                    label
                 };
                 let width = (byte_chars(label)
                     .map(|byte| font.advance_width(byte))

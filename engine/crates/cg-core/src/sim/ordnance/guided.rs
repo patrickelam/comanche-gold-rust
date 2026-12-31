@@ -22,6 +22,7 @@ pub(in crate::sim) fn tick_hellfire_object(
     object_index: u32,
     collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     owner_target_links: &std::collections::HashMap<u32, i64>,
+    ordnance_payloads: &std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
     beam_launcher: Option<(BeamLauncherState, bool)>,
     missile_states: &mut std::collections::HashMap<u32, MissileState>,
     launcher_missile_links: &mut std::collections::HashMap<u32, u32>,
@@ -57,7 +58,7 @@ pub(in crate::sim) fn tick_hellfire_object(
     // higher speed does not tunnel through small vehicles.
     let mut scan_midflight = |object: &mut crate::object::Object, state: &MissileState| {
         if object.has_live_flags_byte() {
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
                 ordnance_scan_with_type_profiles(
                     collision_snapshot,
                     object_index,
@@ -86,7 +87,16 @@ pub(in crate::sim) fn tick_hellfire_object(
                     state.owner,
                 );
                 projectile_hits.push((
-                    hit_index, hit_x, hit_z, hit_alt, object.hull, object.vx, object.vy, object.vz,
+                    hit_index, hit_x, hit_z, hit_alt,
+                    ordnance_hit_payload(
+                        ordnance_payloads,
+                        object_index,
+                        object.generation,
+                        object.hull,
+                        None,
+                        hit_flags,
+                    ),
+                    object.vx, object.vy, object.vz,
                     crate::object::Behavior::Hellfire, object.x, object.z, object.alt, state.owner,
                     object_index,
                 ));
@@ -115,9 +125,24 @@ pub(in crate::sim) fn tick_hellfire_object(
                             );
                             state.desired_pitch = desired_pitch;
                             state.desired_yaw = desired_yaw;
+                            // Angle-of-attack feedforward: thrust acts along
+                            // the nose but gravity acts on the velocity
+                            // vector, so an uncompensated round settles into
+                            // an equilibrium flying parallel to the beam one
+                            // nose-to-flight-path lag angle below it - at the
+                            // fixed look-ahead distance several feet low,
+                            // which digs ground-target shots into the dirt
+                            // short of the aim point. Commanding the aim
+                            // direction plus the current nose-to-flight-path
+                            // lag makes the flight path rather than the nose
+                            // converge on the beam.
+                            let horizontal_speed = octagonal_hdist(object.vx, object.vz);
+                            let (flight_path_pitch, _) = elevation32(object.vy, horizontal_speed);
+                            let pitch_lag =
+                                (object.pitch as i32).wrapping_sub(flight_path_pitch);
                             object.pitch = steer_angle(
                                 object.pitch as i32,
-                                state.desired_pitch,
+                                desired_pitch.wrapping_add(pitch_lag),
                                 BEAM_STEER_BAND,
                                 BEAM_STEER_SLEW,
                             ) as u32;
@@ -284,7 +309,7 @@ pub(in crate::sim) fn tick_hellfire_object(
             // Terminal object test - the EXPANDED scan
             // variant (r = 3·missile_radius + victim_radius
             // cube): a near-miss terminal dive still counts.
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
                 ordnance_scan_with_type_profiles(
                 collision_snapshot,
                 object_index,
@@ -306,7 +331,16 @@ pub(in crate::sim) fn tick_hellfire_object(
                     state.owner,
                 );
                 projectile_hits.push((
-                    hit_index, hit_x, hit_z, hit_alt, object.hull, object.vx, object.vy, object.vz,
+                    hit_index, hit_x, hit_z, hit_alt,
+                    ordnance_hit_payload(
+                        ordnance_payloads,
+                        object_index,
+                        object.generation,
+                        object.hull,
+                        None,
+                        hit_flags,
+                    ),
+                    object.vx, object.vy, object.vz,
                     crate::object::Behavior::Hellfire, object.x, object.z, object.alt, state.owner,
                     object_index,
                 ));
@@ -359,6 +393,7 @@ pub(in crate::sim) fn tick_stinger_object(
     launcher_missile_links: &mut std::collections::HashMap<u32, u32>,
     retired_missile_states: &mut std::collections::HashMap<u32, (u32, MissileState)>,
     ordnance_type_profiles: &std::collections::HashMap<u32, CollisionProfile>,
+    ordnance_payloads: &std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
     flight: &Option<FlightServices>,
     projectile_hits: &mut Vec<ProjectileHit>,
     ground_impacts: &mut Vec<GroundImpact>,
@@ -566,10 +601,18 @@ pub(in crate::sim) fn tick_stinger_object(
                 // Air/Goal bit 0x10, `004a9152` overwrites the
                 // projectile's own hit-points lane with 30 and
                 // `004aa0fd` reads that lane back as the payload.
+                let stock_payload = object.hull;
                 if victim_flags & object_flags::AIRBORNE != 0 {
                     object.hull = STINGER_AA_PAYLOAD;
                 }
-                let payload = object.hull;
+                let payload = ordnance_hit_payload(
+                    ordnance_payloads,
+                    object_index,
+                    object.generation,
+                    stock_payload,
+                    Some(STINGER_AA_PAYLOAD),
+                    victim_flags,
+                );
                 projectile_hits.push((
                     hit_index, hit_x, hit_z, hit_alt, payload, object.vx, object.vy, object.vz,
                     crate::object::Behavior::Stinger, object.x, object.z, object.alt, state.owner, object_index,
@@ -637,10 +680,18 @@ pub(in crate::sim) fn tick_stinger_object(
             ) {
                 // Same `004a9152` lane write on the terminal-scan
                 // branch - it jumps back into the `004a90fc` path.
+                let stock_payload = object.hull;
                 if victim_flags & object_flags::AIRBORNE != 0 {
                     object.hull = STINGER_AA_PAYLOAD;
                 }
-                let payload = object.hull;
+                let payload = ordnance_hit_payload(
+                    ordnance_payloads,
+                    object_index,
+                    object.generation,
+                    stock_payload,
+                    Some(STINGER_AA_PAYLOAD),
+                    victim_flags,
+                );
                 queue_missile_death_ctors(
                     scan_point_ctors,
                     object_index,

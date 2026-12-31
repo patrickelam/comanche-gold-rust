@@ -106,6 +106,12 @@ impl Sim {
                     // explosion. Activation of the dead template waits for
                     // death count 30 and is handled on later ticks.
                     self.kill_bookkeeping_once(object, state);
+                    // The live vehicle's engine binding dies with the live
+                    // type. The wreck may remain allocator-alive for its
+                    // dead-template transition, so the positional scanner's
+                    // object.alive gate alone cannot end TANK.WAV here.
+                    self.object_sound_loops
+                        .remove(&object_key(index, object.generation));
                     Self::retemplate_dead_visual(object, state);
                     events.push(DeathEvent::Debris {
                         count: VEHICLE_DEATH_DEBRIS,

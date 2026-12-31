@@ -22,11 +22,17 @@ use cg_mission::MusicInput;
 /// mission setup state.
 pub fn sample_music_input(sim: &Sim, initial_hp: i64) -> MusicInput {
     // Presentation-side ownship fire report: cg-core emits no sound event
-    // for the byte-decoded player class-0 shot (the oracle noise byte feeds
-    // the force-feedback latch at 004b8230..004b829c, not a mixer voice), so
-    // the public cannon-rounds lane is republished once per interactive tick
-    // for `MissionAudio`'s consumer.
-    crate::audio::publish_ownship_cannon_rounds(sim.weapons.cannon);
+    // for the byte-decoded player class-0 helicopter shot (the oracle noise
+    // byte feeds the force-feedback latch at 004b8230..004b829c, not a
+    // mixer voice), so the public cannon-rounds lane is republished once
+    // per interactive tick for `MissionAudio`'s consumer. Ground platforms
+    // are excluded: their discharge constructors DO submit the positional
+    // direct-fire report (sound 7/10 per accepted shot, panning with each
+    // mount), so the invented flat voice would double every shot - and the
+    // staged aircraft cannon asset is the wrong timbre for a ground gun.
+    if sim.player_platform.ground().is_none() {
+        crate::audio::publish_ownship_cannon_rounds(sim.weapons.cannon);
+    }
 
     let timers = sim.music_scan_timers();
     let player_hp = sim

@@ -346,6 +346,28 @@ fn interpolate_state(
     out.yaw = interpolate_angle(older.yaw, newer.yaw, alpha);
     out.roll = interpolate_angle(older.roll, newer.roll, alpha);
     out.rotor = interpolate_velocity(older.rotor, newer.rotor, alpha);
+    // Ground-vehicle articulation lanes are continuous servo channels on
+    // the same 10 Hz sample stream: steering plus desired/actual turret
+    // angles. Stepping them at snapshot rate reads as a violent hitch in
+    // any view tied to the barrel (the ground chase boom follows the gun),
+    // so they interpolate exactly like the hull attitude lanes. The wire
+    // lanes are behavior-polymorphic - for aircraft these slots carry
+    // packed bytes and for missiles guidance state - so only the Vehicle
+    // family is eligible, and the byte-wide route/control lanes 0..1 stay
+    // stepped. Lane 7 is unused for ground vehicles.
+    if newer.behavior == cg_netproto::behavior_to_wire(cg_core::object::Behavior::Vehicle) {
+        for lane in 2..=4 {
+            out.visual_ai[lane] = interpolate_angle(
+                older.visual_ai[lane] as u32,
+                newer.visual_ai[lane] as u32,
+                alpha,
+            ) as i32;
+        }
+        for lane in 5..=6 {
+            out.visual_ai[lane] =
+                interpolate_velocity(older.visual_ai[lane], newer.visual_ai[lane], alpha);
+        }
+    }
     out
 }
 
@@ -947,6 +969,45 @@ mod tests {
             objective_lanes: [0; 64],
             mission: cg_netproto::MissionTrailer::default(),
         }
+    }
+
+    #[test]
+    fn vehicle_articulation_lanes_interpolate_with_the_transform() {
+        let mut older = object(3, 10, 0);
+        older.visual_ai[0] = 5;
+        older.visual_ai[2] = 0x1000_0000u32 as i32;
+        older.visual_ai[3] = 0x2000_0000u32 as i32;
+        older.visual_ai[4] = 0x3000_0000u32 as i32;
+        older.visual_ai[5] = 100;
+        older.visual_ai[6] = 200;
+        let mut newer = object(3, 16, 0);
+        newer.visual_ai[0] = 9;
+        newer.visual_ai[2] = 0x2000_0000u32 as i32;
+        newer.visual_ai[3] = 0x4000_0000u32 as i32;
+        newer.visual_ai[4] = 0x5000_0000u32 as i32;
+        newer.visual_ai[5] = 300;
+        newer.visual_ai[6] = 600;
+
+        let mid = interpolate_state(&older, &newer, 0.5);
+        assert_eq!(mid.visual_ai[2], 0x1800_0000u32 as i32, "steering angle interpolates");
+        assert_eq!(mid.visual_ai[3], 0x3000_0000u32 as i32, "desired turret yaw interpolates");
+        assert_eq!(mid.visual_ai[4], 0x4000_0000u32 as i32, "actual turret yaw interpolates");
+        assert_eq!(mid.visual_ai[5], 200, "turret pitch lanes interpolate linearly");
+        assert_eq!(mid.visual_ai[6], 400);
+        assert_eq!(mid.visual_ai[0], 9, "route/control bytes are not continuous channels");
+        assert_eq!(mid.visual_ai[7], 0, "the unused lane is never touched");
+
+        // Behavior-polymorphic lanes: non-vehicle objects keep the newest
+        // sample byte-for-byte because the same slots mean packed control
+        // bytes or guidance state rather than angles.
+        let mut projectile_old = object(4, 10, 0);
+        projectile_old.behavior = 6;
+        projectile_old.visual_ai[4] = 111;
+        let mut projectile_new = object(4, 16, 0);
+        projectile_new.behavior = 6;
+        projectile_new.visual_ai[4] = 999;
+        let projectile_mid = interpolate_state(&projectile_old, &projectile_new, 0.5);
+        assert_eq!(projectile_mid.visual_ai[4], 999);
     }
 
     #[test]

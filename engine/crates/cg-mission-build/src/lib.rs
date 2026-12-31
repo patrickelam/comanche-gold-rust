@@ -257,7 +257,7 @@ fn empty_stores() -> cg_core::WeaponStores {
 /// lanes are loadout-driven and the preflight byte counts overwrite the
 /// roster capacities for the allowed families. Lobby ammunition scaling
 /// and player finite-ammo tuning compose exactly like the roster lanes.
-fn ground_stores(
+pub fn ground_stores(
     ground: cg_core::GroundVehicleProfile,
     ammo_multiplier: f64,
     player_tuning: cg_core::sim::GroupTuning,
@@ -562,10 +562,12 @@ pub fn build_mission(
                 }
             }
             cg_core::PlayerPlatform::Ground(ground) => {
-                // Multiplayer ground lanes keep the roster weapon table:
-                // the lobby loadout editor is the oracle's helicopter fit,
-                // and per-lane ground preflight is not part of the START
-                // contract, so no peer's bytes may diverge here.
+                // Multiplayer ground lanes begin at the roster weapon
+                // table. START-locked per-lane loadout bytes are not
+                // available to construction; the server's post-construction
+                // lane pass recomposes each ground lane through this same
+                // resolver with its selection applied to the families the
+                // vehicle's hardpoint fit allows.
                 let (weapons, capacity, selected) =
                     ground_stores(ground, options.ammo_multiplier, sim.tuning.player, None);
                 sim.set_player_slot_weapon_stores(slot, weapons, capacity, selected);
@@ -764,6 +766,8 @@ mod tests {
         cg_core::GroundWeaponProfile {
             slot: cg_core::WeaponSlot::Cannon,
             discharge: cg_core::GroundDischargeKind::Gun1,
+            gun_class: Some(cg_core::GroundCannonClass::Medium),
+            damage: cg_core::GroundWeaponDamage::TRACER,
             cadence_ticks: 5,
             capacity: 300,
             mounts: &[],
@@ -772,6 +776,8 @@ mod tests {
         cg_core::GroundWeaponProfile {
             slot: cg_core::WeaponSlot::Rockets,
             discharge: cg_core::GroundDischargeKind::Gun3,
+            gun_class: None,
+            damage: cg_core::GroundWeaponDamage::ROCKET,
             cadence_ticks: 8,
             capacity: 8,
             mounts: &[],
@@ -780,6 +786,8 @@ mod tests {
         cg_core::GroundWeaponProfile {
             slot: cg_core::WeaponSlot::Stingers,
             discharge: cg_core::GroundDischargeKind::Gun3Guided,
+            gun_class: None,
+            damage: cg_core::GroundWeaponDamage::GUIDED_MISSILE,
             cadence_ticks: 56,
             capacity: 4,
             mounts: &[],
@@ -806,6 +814,7 @@ mod tests {
                 invert_reverse_steering: true,
             },
             turret: None,
+            scan: cg_core::GroundScanProfile::STANDARD,
             weapons: TEST_GROUND_WEAPONS,
             collision_damage_scale: cg_core::FIXED_ONE,
             camera_height: 0,

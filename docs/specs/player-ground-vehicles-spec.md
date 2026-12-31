@@ -64,6 +64,14 @@ regardless.
   user/lobby tuning knob. Constants cover at least: max forward speed, max
   reverse speed, acceleration/braking/coast response, steering limits
   (angle for wheeled, yaw-rate for tracked), pivot-steering capability.
+  Tracked acceleration additionally follows a chassis-level speed curve:
+  4.87 times the roster rate at a standstill, linearly rising to 23.38
+  times the roster rate at the directional speed cap. Wheeled acceleration
+  is flat.
+  Roster tracked braking is deliberately softer than an instantaneous stop,
+  with full-speed stops in roughly the 2.4-3.0 tick range. Reduced-throttle
+  and neutral-throttle tracked coasting is firmer than wheeled coasting,
+  with an ideal full-speed coastdown in roughly 30 ticks.
 - Constants must be deterministic integers/fixed-point. Human-readable
   authoring helpers (mph→units/tick, degrees→binary angle) at construction
   time are fine — cg-aircraft already does exactly this (`deg()`, `scale()`
@@ -108,19 +116,58 @@ regardless.
 - Weapon cycling reuses the existing `WeaponSlot` availability machinery —
   direct-select actions plus cycle next/previous, exactly like helicopters.
 - Each ground vehicle profile carries a small **weapon table** rather than a
-  single stock `GroundWeapon` enum value. Entry shape (suggested):
-  slot (`WeaponSlot`), ammo capacity/default, projectile/discharge kind,
-  cadence, mount/attachment info, guidance option.
+  single stock `GroundWeapon` enum value. Entries carry the slot
+  (`WeaponSlot`), ammo capacity/default, projectile/discharge kind,
+  direct-hit damage against airborne and ground victims, cadence,
+  mount/attachment info, and muzzle velocity. The damage split is roster
+  data even when both sides initially preserve the oracle payload; it is
+  the balancing lever that separates anti-air autocannons, ground-use guns,
+  weak high-capacity coaxial guns, medium autocannons, and heavy tank/ATGM
+  armament without inventing additional projectile behavior families.
 - Stock fact that shapes this: `tnk2` vehicles (BMP etc.) are NOT independent
   cannon+rocket+missile systems in the oracle — the TNK2 helper is one GUN3
   discharge with control bit `0x40` selecting fixed-rocket vs missile spawn.
   A BMP with cannon + rockets + missiles is a player-only composite loadout.
   That is fine and intended, but implement it as a composite, not as exposure
   of stock behavior.
-- Suggested slot mapping: direct-fire gun → `Cannon`, unguided rockets →
-  `Rockets`, guided missile → `Stingers` or `Hellfires` per vehicle.
-- **[OPEN]** whether the T80 proof vehicle gets anything beyond its main gun
-  (coax MG etc.) — recommend main gun only for the proof.
+- Slot mapping: direct-fire primary guns → `Cannon`, coaxial machine guns →
+  `Coax`, unguided rockets → `Rockets`, fire-and-forget guided missiles →
+  `Stingers`, and beam-riding SACLOS anti-tank missiles → `Hellfires`. The
+  `Hellfires` name is only the ammunition-lane/HUD compatibility label for
+  ground vehicles: the discharge is `GroundDischargeKind::Atgm`, captures
+  no target object, and rides the launcher-maintained barrel/designator
+  beam. It is not the helicopter's laser-guided Hellfire behavior.
+- Coaxial-gun presence is explicit weapon-table data: a vehicle carries a
+  `Coax` entry only when the roster intends the weapon to exist, and that
+  entry owns its cadence, capacity, mounts, muzzle velocity, and damage
+  independently from the primary gun.
+- Fire-report audio: the ground discharge constructors submit the oracle
+  positional direct-fire report (`gun.wav` for the GUN1 family,
+  `tankboom.wav` for GUN2) at the muzzle per accepted shot — including
+  player shots — so the invented flat ownship cannon voice does not apply
+  to ground platforms. That voice exists only because the helicopter
+  player class-0 constructor submits nothing to the oracle mixer; for a
+  ground vehicle it would double every shot, and the staged aircraft
+  cannon asset is the wrong timbre for a ground gun besides. Multi-barrel
+  mounts therefore pan correctly with each alternating barrel position.
+- Direct-fire gun entries also carry a light/medium/heavy presentation class.
+  Light guns and coaxial guns keep the stock cannon sight. Medium guns add
+  bold centered holdover dots at 100/200/300/400 yards below that sight.
+  Heavy guns use a compact tree at 200/400/600/800 yards without separate
+  lead marks. Holdover positions are generated from the entry's muzzle
+  velocity and the projectile integrator's discrete gravity, then projected
+  in world azimuth/elevation so the gravity ladder does not lean with a
+  sloped hull and remains correct under optical zoom. Because reticle
+  coordinates are angular, equal range increments produce nearly equal
+  visual spacing in the no-drag direct-fire model even though linear drop
+  at the target grows quadratically.
+- Trigger cadence is a flat continuous rate rather than a burst model. The
+  baseline autocannon tuning uses practical real-world rates: BRDM-2 14.5mm
+  at 24 ticks (150rpm) with 3/3 damage as the light-medium exception,
+  BMP-2 30mm at 12 ticks (300rpm) with 15/15 medium damage, M3/WZ551 25mm
+  at 18 ticks (200rpm) with 15/15 medium damage, and tank coaxial machine guns
+  at 5 ticks (720rpm) with deliberately weak 1/1 light damage. Heavy
+  direct-fire weapons retain the oracle 51/51 payload.
 
 ### 2.4 Collision [LOCKED]
 
@@ -149,11 +196,30 @@ regardless.
   wire-format, relay, or replay-format changes are needed.
 - `mp_respawn_player` (`cg-core/src/sim/player.rs`) currently hardcodes
   `Behavior::Helicopter` and must become platform-aware.
-- Prediction (`comanche/src/prediction.rs`, `cg-core/src/sim/prediction.rs`)
-  is helicopter-shaped end-to-end. **[OPEN]** acceptable fallback for v1:
-  ground vehicles use input-delay rather than prediction, as long as the
-  choice is explicit and consistent on all peers. A platform-branched
-  predictor is the better end state.
+- Prediction (`comanche/src/prediction.rs`) is platform-branched. Ground
+  ownship prediction integrates the same bit-exact drive-lane, chassis,
+  and turret servo math the authoritative scan turn runs, shared as free
+  functions in `cg-core/src/sim/ground.rs`
+  (`player_ground_drive_lanes_tick`, `player_ground_chassis_tick`,
+  `player_ground_manual_turret_tick`, `player_ground_turret_servo_chase`).
+  The predictor carries the drivetrain/turret servo lanes alongside the
+  object body (they are not part of `cg_core::Object`) and reseeds them at
+  each rebase from the replicated articulation lanes: wire visual-ai slots
+  2–6 carry steering and turret angles, slot 7 carries the signed speed
+  lane. Authority-only state — collision response, fire control, the
+  lock-on tracking baseline, magnetism — is never predicted; the
+  rebase/visual-error machinery absorbs its divergence exactly like
+  helicopter weapons and damage.
+- Locked turrets are the one approximation: the tracking baseline depends
+  on live target state the client cannot reproduce, so while a lock is
+  held the predicted turret chases the rebased desired angles only and
+  trim input applies at server round-trip latency. Unlocked (manual)
+  turrets integrate trim bit-exactly and respond at input latency.
+- Remote ground entities ride the replica's interpolated stream as before;
+  the replica interpolates the ground visual-ai articulation lanes
+  (steering, desired/actual turret angles) alongside the transform lanes.
+  The behavior-polymorphic byte lanes (route/control, aircraft packed
+  bytes, missile guidance state) never interpolate.
 
 ## 3. Multiplayer input reinterpretation (approach #1)
 
@@ -298,8 +364,15 @@ natural home — check crate-layering rules with
 
 `GroundVehicleProfile` suggested fields: display name, `.AI` asset name,
 chassis kind (wheeled/tracked), drive constants (§2.1), turret yaw/pitch
-limits + traverse rates, weapon table (§2.3), hull override or use-`.AI`
-policy, collision mass/damage scaling, camera offsets, articulation metadata.
+limits + traverse rates, target-scan range/aperture geometry, weapon table
+(§2.3), hull override or use-`.AI` policy, collision mass/damage scaling,
+camera offsets, articulation metadata. Scan geometry is the ground
+counterpart of the aircraft sensor-range lever: `sensor_range_scale`
+scales the observer-side acquisition radius, while circular/acquisition
+horizontal half-angles shape the sweep in turret azimuth and the vertical
+half-angle controls elevation tolerance about the scan plane. The
+stock-equivalent profile preserves the oracle cone inequalities;
+custom values switch the affected axis to a fixed-point tangent cone.
 
 Spawn: `profile_spawn_facts` (`cg-core/src/sim/player.rs`) already parses a
 selected `.AI` asset generically for hit points/model/collision and forces
@@ -341,10 +414,14 @@ HUD counts, and loadout logic keep working.
 - MP respawn hardcodes `Behavior::Helicopter` — platform-aware respawn
   required.
 - Detection: keep the vehicle `.AI` scanner priority bits exactly; do NOT
-  force the airborne flag. The player detection-signature updater
-  (`cg-core/src/sim/targeting.rs`) returns early for non-helicopter behavior —
-  acceptable initially (static type-registration radius), revisit if ground
-  stealth feel matters.
+  force the airborne flag. Ground vehicles do not use the helicopter's
+  dynamic altitude/stores/gear detection-signature formula. Their own
+  observability remains the static type-registration radius, while their
+  ability to detect targets is explicit roster data through
+  `GroundScanProfile`: sensor range scale, horizontal scan apertures
+  centred in azimuth on the composed turret direction, and vertical scan
+  tolerance about the scan plane. A future per-vehicle detectability/
+  stealth lever would be separate from this sensor profile.
 
 ### 4.7 Presentation minimum
 
@@ -390,7 +467,7 @@ Host (`engine/crates/comanche/src/`):
   `cg-core/src/config.rs`.
 - `mission_session.rs` — weapon cycling actions, input routing, pause menu.
 - `mission_objects.rs` — articulation pass; `PlayerModelKind::Assembly` gap.
-- `prediction.rs` — ownship predictor (helicopter-shaped).
+- `prediction.rs` — ownship predictor (platform-branched; see §2.5).
 - `mission_setup.rs` — mission/session construction, enhancement plumbing.
 - `camera.rs` — camera system for the external/bumper view.
 
@@ -476,8 +553,8 @@ and wreck appearance; MP with one tank + one helicopter.
 - Wheeled reverse steering inversion. **[OPEN — recommend inversion]**
 - Water/impassable terrain: no stock constraint model exists; players can
   drive into water. **[OPEN — acceptable for v1, document behavior]**
-- Whether prediction gets a platform branch in v1 or ground players use
-  input delay. **[OPEN — input delay acceptable if explicit]**
+- Prediction is platform-branched (§2.5); the locked-turret tracking
+  baseline is the one authority-only approximation.
 - Trim deadzone/rate/max tuning. **[OPEN]**
 - T80 secondary weapons beyond the main gun. **[OPEN — recommend gun-only]**
 - Dead-template-absent vehicles: explicit fallback required; M1A2 is the

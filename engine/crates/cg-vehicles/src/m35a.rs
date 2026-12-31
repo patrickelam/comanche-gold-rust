@@ -2,7 +2,7 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, GroundChassisKind, GroundDriveProfile, GroundVehicleProfile, FIXED_ONE,
+    ground_speed_mph, GroundChassisKind, GroundDriveProfile, GroundScanProfile, GroundVehicleProfile, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -38,6 +38,7 @@ pub fn profile() -> GroundVehicleProfile {
             invert_reverse_steering: true,
         },
         turret: None,
+        scan: GroundScanProfile::STANDARD,
         weapons: &[],
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(8.0),

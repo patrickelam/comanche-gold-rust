@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -29,6 +29,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // autoloaded Soviet guns but hits in the same heavy family.
         slot: WeaponSlot::Cannon,
         discharge: GroundDischargeKind::Gun2,
+        gun_class: Some(GroundCannonClass::Heavy),
+        damage: GroundWeaponDamage::HEAVY,
         cadence_ticks: 84,
         capacity: 100,
         mounts: &[],
@@ -41,7 +43,9 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // finite on the HUD.
         slot: WeaponSlot::Coax,
         discharge: GroundDischargeKind::Gun1,
-        cadence_ticks: 2,
+        gun_class: Some(GroundCannonClass::Light),
+        damage: GroundWeaponDamage::LIGHT,
+        cadence_ticks: 5,
         capacity: 2400,
         mounts: COAX_MOUNT,
         // 7.62mm ball: ~850 m/s.
@@ -63,8 +67,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(15),
             acceleration: (max_forward_speed / 550).max(1),
-            brake_deceleration: (max_forward_speed / 50).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 80).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.17),
             steering_angle_limit: deg(0.42),
             pivot_steering: true,
@@ -84,6 +88,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.1),
             center_rate: deg(1.0),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE / 2,
         camera_height: feet(9.5),

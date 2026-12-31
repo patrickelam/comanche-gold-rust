@@ -1301,6 +1301,24 @@ pub fn object_loop_doppler_rate_accepted(rate_q16: i32) -> bool {
 /// index includes a deliberate `class * 5` bias even at zero distance.
 pub const ROTOR_LOOP_RANGE_CLASS: usize = 4;
 
+/// Constant player ground-engine bed playback rate: half normal speed. Player
+/// ground vehicles are a host extension without a stock interior engine
+/// sample; half rate keeps the reused propulsion loops continuous and low
+/// without turning them into intermittent sub-bass thumps.
+pub const GROUND_ENGINE_BED_RATE_Q16: u32 = 0x8000;
+/// Host volume trim for the constant player ground-engine bed, applied in
+/// oracle mixer-control byte units before the byte-exact amplitude chain.
+pub const GROUND_ENGINE_BED_VOLUME_SCALE: u8 = 0x40;
+
+/// Centered output gain for the constant player ground-engine bed after its
+/// host quiet trim. Category scaling is applied by the caller before this
+/// helper; the post-chain master gain remains a separate multiplier just as
+/// in the ownship rotor path.
+pub fn ground_engine_bed_gain(volume_byte: u8) -> f32 {
+    let scaled = scale_oracle_volume_byte(volume_byte, GROUND_ENGINE_BED_VOLUME_SCALE);
+    oracle_mixer_center_gain((scaled as u16) << 8)
+}
+
 /// Oracle sound-table number 2 (`INSIDE.WAV`), selected for the ownship loop
 /// when the camera tracked-object override marks an interior tracked view.
 pub const OWNSHIP_INTERIOR_SOUND_NUMBER: u8 = 2;
@@ -1638,6 +1656,22 @@ mod tests {
         assert!((full - (33.0 / 256.0)).abs() < 0.000_001);
         let half = rotor_loop_gain(0x2000_0000, near_byte);
         assert!((half - full * 0.5).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn ground_engine_bed_gain_is_quiet_but_inside_the_oracle_chain() {
+        let near_byte = positional_volume_byte(0, 0, 0, ROTOR_LOOP_RANGE_CLASS as u32).unwrap();
+        assert_eq!(
+            scale_oracle_volume_byte(near_byte, GROUND_ENGINE_BED_VOLUME_SCALE),
+            55,
+            "the host quiet trim halves the zero-distance class-4 control byte"
+        );
+        let gain = ground_engine_bed_gain(near_byte);
+        // Volume 55 follows the same integer chain as the rotor test: 55 >> 1
+        // is 27, and the centered-pan product rounds to coefficient 17/256.
+        // This keeps the bed far below the full 33/256 rotor-loop amplitude.
+        assert!((gain - (17.0 / 256.0)).abs() < 0.000_001);
+        assert_eq!(GROUND_ENGINE_BED_RATE_Q16, 0x8000);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
-    ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
-    GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    ground_speed_mph, muzzle_velocity_fps, GroundCannonClass, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundTurretProfile,
+    GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -22,6 +22,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[GroundWeaponProfile {
     // single-shot hammer with the widest elevation arc in the inventory.
     slot: WeaponSlot::Cannon,
     discharge: GroundDischargeKind::Gun2,
+    gun_class: Some(GroundCannonClass::Heavy),
+    damage: GroundWeaponDamage::HEAVY,
     cadence_ticks: 150,
     capacity: 100,
     // Empty table: the muzzle chains through the m109a_h3 gun model's
@@ -44,8 +46,8 @@ pub fn profile() -> GroundVehicleProfile {
             max_forward_speed,
             max_reverse_speed: ground_speed_mph(9),
             acceleration: (max_forward_speed / 700).max(1),
-            brake_deceleration: (max_forward_speed / 52).max(1),
-            coast_deceleration: (max_forward_speed / 120).max(1),
+            brake_deceleration: (max_forward_speed * 27 / 80).max(1),
+            coast_deceleration: (max_forward_speed / 30).max(1),
             steering_rate: deg(0.15),
             steering_angle_limit: deg(0.38),
             pivot_steering: true,
@@ -65,6 +67,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(0.8),
             center_rate: deg(0.8),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(9.5),

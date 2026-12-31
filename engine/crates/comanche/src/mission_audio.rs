@@ -530,9 +530,9 @@ impl MissionAudio {
         rate: u32,
     ) -> Option<rodio::Sink> {
         let sink = rodio::Sink::try_new(&self.handle).ok()?;
+        sink.set_volume(0.0);
         let source = rodio::buffer::SamplesBuffer::new(channels, rate, samples);
         sink.append(source.repeat_infinite());
-        sink.set_volume(0.0);
         Some(sink)
     }
 }

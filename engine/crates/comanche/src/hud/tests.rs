@@ -12,8 +12,9 @@ use super::weapons::{
     beam_pipper_metrics, beam_sight_world_point, beam_snap_aperture_half_extents,
     boresight_reference_metrics, boresight_world_point, cannon_mount_sight_world_point,
     draw_beam_pipper, draw_beam_snap_aperture, draw_boresight_reference_shape, draw_cannon_sight,
-    draw_hellfire_engagement, draw_rocket_ibeam, hellfire_bar_length,
-    hellfire_engagement_half_extents, rocket_sight_world_point, weapon_count_uses_primary,
+    draw_hellfire_engagement, draw_rocket_ibeam, ground_drop_angle_for_yards,
+    hellfire_bar_length, hellfire_engagement_half_extents, rocket_sight_world_point,
+    weapon_count_uses_primary,
     weapon_count_width, CANNON_SIGHT_PITCH_BIAS,
 };
 use super::*;
@@ -576,15 +577,15 @@ fn hellfire_engagement_draw_gate_is_strict_oracle_threshold() {
 
 #[test]
 fn beam_snap_aperture_scales_with_optical_angle() {
-    // The default 90-degree scalar maps the six-degree total aperture width
-    // to forty-two pixels at 640 wide, or a twenty-one-pixel radius.
+    // The default 90-degree scalar maps the ten-degree total aperture width
+    // to seventy pixels at 640 wide, or a thirty-five-pixel radius.
     assert_eq!(
         beam_snap_aperture_half_extents(0x4000_0000, 640, 0x1_0000),
-        (21, 21)
+        (35, 35)
     );
     assert_eq!(
         beam_snap_aperture_half_extents(0x4000_0000, 320, 0x1_0000),
-        (10, 10)
+        (17, 17)
     );
     assert_eq!(beam_snap_aperture_half_extents(0, 640, 0x1_0000), (0, 0));
 }
@@ -778,6 +779,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         selected_weapon: cg_core::WeaponSlot::Rockets,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -862,6 +864,7 @@ fn target_projection_override_is_scoped_to_target_symbology() {
         selected_weapon: cg_core::WeaponSlot::Rockets,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -919,6 +922,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         selected_weapon: cg_core::WeaponSlot::Cannon,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -1101,6 +1105,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         selected_weapon: cg_core::WeaponSlot::Cannon,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -1177,6 +1182,7 @@ fn enhanced_rocket_solution_point_overrides_fixed_direction_cue() {
         selected_weapon: cg_core::WeaponSlot::Rockets,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -1235,6 +1241,7 @@ fn twin_cannon_reticles_project_independently() {
         selected_weapon: cg_core::WeaponSlot::Cannon,
         cannon_reticle_mounts: [true, true],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -1367,6 +1374,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         selected_weapon: cg_core::WeaponSlot::Rockets,
         cannon_reticle_mounts: [true, false],
         ground_turret_servos: None,
+        ground_gun_sight: None,
         ground_platform: false,
         optical_zoom_scalar: 0x4000_0000,
         camera_position: (player.x, player.z, player.alt),
@@ -1472,6 +1480,281 @@ fn cannon_sight_draws_box_and_outward_ticks() {
     // No downward tick and no center pixel.
     assert_eq!(frame.pixels[((bottom + 1) * 320 + mid_x) as usize], 0);
     assert_eq!(frame.pixels[(100 * 320 + 160) as usize], 0);
+}
+
+fn ground_ballistic_test_frame(
+    class: cg_core::GroundCannonClass,
+    muzzle_velocity: i32,
+    projection_divisor: i64,
+) -> Frame {
+    ground_ballistic_test_frame_with_roll(class, muzzle_velocity, projection_divisor, 0)
+}
+
+fn ground_ballistic_test_frame_with_roll(
+    class: cg_core::GroundCannonClass,
+    muzzle_velocity: i32,
+    projection_divisor: i64,
+    roll: u32,
+) -> Frame {
+    let mut player = test_player();
+    player.roll = roll;
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        inset: 14,
+    };
+    let camera_alt = player.alt;
+    // Orthographic test projection: angular pitch changes become vertical
+    // screen displacement at `projection_divisor` world units per pixel.
+    // Halving the divisor is the test harness's 2x optical zoom.
+    let project = move |x: i64, y: i64, _z: i64| {
+        Some((
+            160 + (x / projection_divisor) as i32,
+            100 - ((y - camera_alt) / projection_divisor) as i32,
+        ))
+    };
+    let input = HudInput {
+        player: &player,
+        tick: 0,
+        next_waypoint: None,
+        next_next_waypoint: None,
+        target: None,
+        enhanced_rocket_solution_point: None,
+        waypoint_name: None,
+        target_label: None,
+        memory_targets: [None; 6],
+        target_persistence_elapsed: false,
+        target_visible: true,
+        target_in_envelope: true,
+        target_high_priority_enemy: false,
+        target_mission_tracked: false,
+        detail: 3,
+        hellfire_range_bar: None,
+        hover_hold_active: false,
+        landing_cue: None,
+        selected_weapon: cg_core::WeaponSlot::Cannon,
+        cannon_reticle_mounts: [true, false],
+        ground_turret_servos: Some((0, 0)),
+        ground_gun_sight: Some(GroundGunSightInput {
+            class,
+            muzzle_velocity,
+        }),
+        ground_platform: true,
+        optical_zoom_scalar: 0x4000_0000,
+        camera_position: (player.x, player.z, player.alt),
+        project_world: &project,
+        target_project_world: None,
+        project_rotated: None,
+        alt_rate_marker: 0,
+        radar: None,
+        overspeed_threshold: 166,
+    };
+    let mut frame = Frame::new(320, 200);
+    draw_weapon_sight(&mut frame, colors, &input, None);
+    frame
+}
+
+fn plus_dot_centers(frame: &Frame, pen: u8) -> Vec<(i32, i32)> {
+    let mut centers = Vec::new();
+    for y in 1..frame.height as i32 - 1 {
+        for x in 1..frame.width as i32 - 1 {
+            let index = |x: i32, y: i32| (y * frame.width as i32 + x) as usize;
+            if frame.pixels[index(x, y)] == pen
+                && frame.pixels[index(x - 1, y)] == pen
+                && frame.pixels[index(x + 1, y)] == pen
+                && frame.pixels[index(x, y - 1)] == pen
+                && frame.pixels[index(x, y + 1)] == pen
+            {
+                centers.push((x, y));
+            }
+        }
+    }
+    centers
+}
+
+fn lowest_pen_row_on_column(frame: &Frame, pen: u8, x: i32) -> Option<i32> {
+    (0..frame.height as i32)
+        .rev()
+        .find(|&y| frame.pixels[(y * frame.width as i32 + x) as usize] == pen)
+}
+
+fn dense_pen_rows(frame: &Frame, pen: u8, center_x: i32, half_span: i32, minimum: usize) -> Vec<i32> {
+    (0..frame.height as i32)
+        .filter(|&y| {
+            (center_x - half_span..=center_x + half_span)
+                .filter(|&x| frame.pixels[(y * frame.width as i32 + x) as usize] == pen)
+                .count()
+                >= minimum
+        })
+        .collect()
+}
+
+fn pen_row_midpoint(frame: &Frame, pen: u8, y: i32, center_x: i32, half_span: i32) -> Option<i32> {
+    let mut columns = (center_x - half_span..=center_x + half_span).filter(|&x| {
+        frame.pixels[(y * frame.width as i32 + x) as usize] == pen
+    });
+    let first = columns.next()?;
+    let last = columns.last().unwrap_or(first);
+    Some((first + last) / 2)
+}
+
+#[test]
+fn ground_ballistic_drop_uses_projectile_gravity_and_velocity() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let drop_200_units = cg_core::sim::direct_fire_ballistic_drop(
+        cg_mission::position_units_for_feet(600),
+        velocity,
+    );
+    let drop_200_feet = drop_200_units as f64 / cg_mission::POSITION_UNITS_PER_FOOT as f64;
+    assert!(
+        (11.0..13.0).contains(&drop_200_feet),
+        "600 ft/s projectile drops about twelve feet over 200 yards: {drop_200_feet}"
+    );
+    let drop_100 = ground_drop_angle_for_yards(100, velocity);
+    let drop_200 = ground_drop_angle_for_yards(200, velocity);
+    let drop_400 = ground_drop_angle_for_yards(400, velocity);
+    assert!(drop_100 > 0.0 && drop_100 < drop_200 && drop_200 < drop_400);
+
+    let fast_drop_400 = ground_drop_angle_for_yards(400, velocity * 2);
+    let ratio = drop_400 / fast_drop_400;
+    assert!(
+        (3.5..4.25).contains(&ratio),
+        "doubling velocity approximately quarters holdover; ratio={ratio}"
+    );
+    assert_eq!(ground_drop_angle_for_yards(400, 0), 0.0);
+}
+
+#[test]
+fn medium_ground_gun_drop_dots_are_centered_and_velocity_scaled() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let frame = ground_ballistic_test_frame(cg_core::GroundCannonClass::Medium, velocity, 16_384);
+    let centers = plus_dot_centers(&frame, 12);
+    assert!(centers.len() == 4, "100/200/300/400-yard dots: {centers:?}");
+    assert!(
+        centers.iter().all(|&(x, _)| x == 160),
+        "medium drop dots must stay on the reticle centerline: {centers:?}"
+    );
+    assert!(
+        centers.iter().all(|&(x, y)| {
+            [(x - 1, y - 1), (x + 1, y - 1), (x - 1, y + 1), (x + 1, y + 1)]
+                .iter()
+                .all(|&(dx, dy)| frame.pixels[(dy * 320 + dx) as usize] == 12)
+        }),
+        "medium drop dots use the bold filled 3x3 footprint"
+    );
+    assert!(
+        centers.windows(2).all(|pair| pair[1].1 > pair[0].1),
+        "drop dots descend in range order: {centers:?}"
+    );
+    assert!(centers[0].1 > 100, "first dot is below the barrel reference");
+
+    let fast = ground_ballistic_test_frame(cg_core::GroundCannonClass::Medium, velocity * 2, 16_384);
+    let slow_bottom = lowest_pen_row_on_column(&frame, 12, 160).unwrap();
+    let fast_bottom = lowest_pen_row_on_column(&fast, 12, 160).unwrap();
+    assert!(
+        fast_bottom - 100 < slow_bottom - 100,
+        "higher muzzle velocity compresses the reticle drop ladder: slow={slow_bottom}, fast={fast_bottom}"
+    );
+}
+
+#[test]
+fn medium_ground_gun_drop_dots_follow_world_vertical_when_hull_rolled() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let frame = ground_ballistic_test_frame_with_roll(
+        cg_core::GroundCannonClass::Medium,
+        velocity,
+        16_384,
+        cg_mission::oracle_angle_degrees(20),
+    );
+    let centers = plus_dot_centers(&frame, 12);
+    assert!(centers.len() == 4, "rolled-hull drop dots: {centers:?}");
+    assert!(
+        centers.iter().all(|&(x, _)| (x - 160).abs() <= 1),
+        "gravity holdover must not lean with the chassis: {centers:?}"
+    );
+    assert!(centers.windows(2).all(|pair| pair[1].1 > pair[0].1));
+}
+
+#[test]
+fn heavy_ground_gun_tree_follows_world_vertical_when_hull_rolled() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let frame = ground_ballistic_test_frame_with_roll(
+        cg_core::GroundCannonClass::Heavy,
+        velocity,
+        16_384,
+        cg_mission::oracle_angle_degrees(20),
+    );
+    let rows = dense_pen_rows(&frame, 12, 160, 10, 5);
+    assert!(rows.len() == 4, "rolled-hull heavy rows: {rows:?}");
+    for row in rows.iter().take(2).copied() {
+        let midpoint = pen_row_midpoint(&frame, 12, row, 160, 10).unwrap();
+        assert!(
+            (midpoint - 160).abs() <= 1,
+            "heavy row {row} must stay on the gravity centerline rather than leaning with the hull: midpoint={midpoint}"
+        );
+    }
+}
+
+#[test]
+fn medium_ground_gun_drop_positions_scale_with_projection_zoom() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let base = ground_ballistic_test_frame(cg_core::GroundCannonClass::Medium, velocity, 16_384);
+    let zoomed = ground_ballistic_test_frame(cg_core::GroundCannonClass::Medium, velocity, 8_192);
+    let base_centers = plus_dot_centers(&base, 12);
+    let zoomed_centers = plus_dot_centers(&zoomed, 12);
+    assert_eq!(base_centers.len(), 4);
+    assert_eq!(zoomed_centers.len(), 4);
+
+    let base_drop = base_centers[3].1 - 100;
+    let zoomed_drop = zoomed_centers[3].1 - 100;
+    assert!(
+        zoomed_drop >= base_drop * 2 - 2 && zoomed_drop <= base_drop * 2 + 2,
+        "2x projection zoom must double angular drop displacement: base={base_drop}, zoomed={zoomed_drop}"
+    );
+}
+
+#[test]
+fn heavy_ground_gun_tree_rows_are_ordered_sparse_and_velocity_scaled() {
+    let velocity = cg_core::vehicle::muzzle_velocity_fps(600);
+    let frame = ground_ballistic_test_frame(cg_core::GroundCannonClass::Heavy, velocity, 16_384);
+    let rows = dense_pen_rows(&frame, 12, 160, 10, 5);
+    assert_eq!(rows.len(), 4, "200/400/600/800-yard horizontal notches: {rows:?}");
+    assert!(rows.iter().all(|&y| y > 100), "notches drop below battle zero");
+    assert!(
+        rows.windows(2).all(|pair| pair[1] > pair[0]),
+        "notches descend in range order: {rows:?}"
+    );
+    // Linear drop at the target grows quadratically, but a reticle is an
+    // angular instrument: that drop is divided by the row's range. With the
+    // direct-fire model's constant velocity and no drag, equal 200-yard
+    // increments therefore produce nearly equal angular/visual spacing.
+    let gaps = rows
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect::<Vec<_>>();
+    assert!(
+        gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1,
+        "no-drag angular holdover rows are nearly evenly spaced: rows={rows:?} gaps={gaps:?}"
+    );
+
+    let long_row = rows[2];
+    let marks_outside_notch = (130i32..=190i32)
+        .filter(|&x| (x - 160).abs() > 10)
+        .filter(|&x| frame.pixels[(long_row * 320 + x) as usize] == 12)
+        .count();
+    assert_eq!(
+        marks_outside_notch, 0,
+        "heavy tree stays clean: no lead dots outside the range notches"
+    );
+
+    let fast = ground_ballistic_test_frame(cg_core::GroundCannonClass::Heavy, velocity * 2, 16_384);
+    let fast_rows = dense_pen_rows(&fast, 12, 160, 10, 5);
+    assert_eq!(fast_rows.len(), 4);
+    assert!(
+        fast_rows[3] - 100 < rows[3] - 100,
+        "higher muzzle velocity compresses the heavy tree"
+    );
 }
 
 #[test]

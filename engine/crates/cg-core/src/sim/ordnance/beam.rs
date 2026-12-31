@@ -8,12 +8,12 @@ use cg_mission::{
 /// raw airframe boresight. Inside this zone the beam receives only a weak
 /// fractional pull toward the target: the pipper visibly leans in as a
 /// pre-lock cue, but the player still owns almost all of the correction.
-pub const BEAM_MAGNETISM_CONE: i32 = degree_fraction(5, 1);
+pub const BEAM_MAGNETISM_CONE: i32 = degree_fraction(7, 1);
 /// Half-angle of the inner snap aperture measured from the raw airframe
 /// boresight. Inside this zone the designator sits exactly on the locked
 /// target - the full snap - until the player turns the boresight back out
 /// of the aperture or the lock drops.
-pub const BEAM_SNAP_CONE: i32 = degree_fraction(3, 1);
+pub const BEAM_SNAP_CONE: i32 = degree_fraction(5, 1);
 /// Weak magnetism divisor applied to the angular error in the outer zone
 /// between the snap cone and the magnetism cone.
 pub(in crate::sim) const BEAM_MAGNETISM_DIVISOR: i32 = 4;
@@ -220,14 +220,14 @@ mod tests {
             feet(100),
             0,
             0,
-            target_at(4.0),
+            target_at(6.0),
             -feet(1000),
             feet(100),
         )
-        .expect("four degrees off boresight is inside the outer magnetism cone");
+        .expect("six degrees off boresight is inside the outer magnetism cone");
         assert!(!outer.2, "outer zone only leans in weakly");
         let outer_error = bearing32(
-            i64::from(position_delta32(target_at(4.0), 0)),
+            i64::from(position_delta32(target_at(6.0), 0)),
             i64::from(position_delta32(-feet(1000), 0)),
         ) as i32;
         assert_eq!(
@@ -235,18 +235,17 @@ mod tests {
             outer_error / BEAM_MAGNETISM_DIVISOR,
             "outer zone applies the weak divisor to the same residual error"
         );
-        assert!(outer.1.abs() <= 4 * one_degree / BEAM_MAGNETISM_DIVISOR + 1);
+        assert!(outer.1.abs() <= 6 * one_degree / BEAM_MAGNETISM_DIVISOR + 1);
         assert_eq!(
-            beam_magnetism_solution(0, 0, feet(100), 0, 0, target_at(6.0), -feet(1000), feet(100)),
+            beam_magnetism_solution(0, 0, feet(100), 0, 0, target_at(8.0), -feet(1000), feet(100)),
             None,
-            "six degrees off boresight is outside both apertures"
+            "eight degrees off boresight is outside both apertures"
         );
-        assert!(octagonal_angle_magnitude(degrees(1), degrees(1)) <= BEAM_SNAP_CONE);
-        assert!(octagonal_angle_magnitude(degrees(2), degrees(2)) <= BEAM_SNAP_CONE);
-        assert!(octagonal_angle_magnitude(degrees(3), degrees(3)) > BEAM_SNAP_CONE);
+        assert!(octagonal_angle_magnitude(degrees(3), degrees(3)) <= BEAM_SNAP_CONE);
+        assert!(octagonal_angle_magnitude(degrees(4), degrees(4)) > BEAM_SNAP_CONE);
         assert!(octagonal_angle_magnitude(0, BEAM_SNAP_CONE) <= BEAM_SNAP_CONE);
-        assert!(octagonal_angle_magnitude(degrees(3), degrees(3)) <= BEAM_MAGNETISM_CONE);
-        assert!(octagonal_angle_magnitude(degrees(4), degrees(4)) > BEAM_MAGNETISM_CONE);
+        assert!(octagonal_angle_magnitude(degrees(5), degrees(5)) <= BEAM_MAGNETISM_CONE);
+        assert!(octagonal_angle_magnitude(degrees(6), degrees(6)) > BEAM_MAGNETISM_CONE);
     }
 
     #[test]

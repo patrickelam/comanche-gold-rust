@@ -110,6 +110,10 @@ Correct or substantially correct in the independent implementation:
   and a unified position table for the ordinary occupied positions used by C1M1.
 - WAYP evaluation itself reads a sticky `(mover,designator)` bitmap rather than
   ordered route progression.
+- ROCK/HELL/STIN capability gating: aircraft lanes read the disabled-weapons
+  mask, while ground lanes use the fixed armament table. A lane absent from
+  that table is incapable even when its numeric count is zero; a zero-capacity
+  table entry remains capable because preflight hardpoints can load it.
 
 Remaining cross-cutting mismatches:
 
@@ -139,15 +143,12 @@ Remaining cross-cutting mismatches:
 6. **Missing predicates.** ATTA, SEES, ARTI, WING, and GEAR are missing or
    hard false in the current evaluator/world adapter. SEES is additionally
    compiled with the wrong two-operand shape; the oracle verb has one operand.
-7. **Ammo capability gates.** ROCK/HELL/STIN compare counts but do not model
-   the oracle capability flags that force the condition false when the aircraft
-   does not carry that weapon type.
-8. **Terminal and group actions.** WIN/LOSE overwrite one mission-state enum
+7. **Terminal and group actions.** WIN/LOSE overwrite one mission-state enum
    rather than enforcing first-terminal-latch mutual exclusion. ELIM and VAPO
    both zero hulls immediately without the oracle destruction-countdown
    distinction. ROUT/SETA update only objects with ground-AI state rather than
    the oracle's universal per-object assignment bytes.
-9. **Sound serialization.** The implementation's single logical trigger voice
+8. **Sound serialization.** The implementation's single logical trigger voice
     approximates the oracle active-token scan well for stock single-action
     rules, but its per-action deferral latches and false-clearing behavior are
     not byte semantics.

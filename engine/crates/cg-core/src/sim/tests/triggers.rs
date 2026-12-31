@@ -1,5 +1,13 @@
 use super::*;
 
+fn set_aircraft_disabled_weapons(sim: &mut Sim, disabled_weapons: u8) {
+    sim.player_vehicle.disabled_weapons = disabled_weapons;
+    if let crate::vehicle::PlayerPlatform::Aircraft(mut vehicle) = sim.player_platform {
+        vehicle.disabled_weapons = disabled_weapons;
+        sim.player_platform = crate::vehicle::PlayerPlatform::Aircraft(vehicle);
+    }
+}
+
 #[test]
 fn end_rule_terminates_mission_after_deadline() {
     let mut sim = Sim::new();
@@ -125,7 +133,7 @@ fn hellfire_ammo_rule_is_suppressed_for_airframes_that_cannot_carry() {
     let mut sim = Sim::new();
     spawn_player(&mut sim);
     sim.weapons.hellfires = 0;
-    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::HELLFIRES;
+    set_aircraft_disabled_weapons(&mut sim, crate::sim::weapon_toggle::HELLFIRES);
     let trigger_lines: Vec<String> = ["if", "hellfire, 0", "then", "win"]
         .iter()
         .map(|token| token.to_string())
@@ -141,7 +149,7 @@ fn hellfire_ammo_rule_is_suppressed_for_airframes_that_cannot_carry() {
     // capability gating is per weapon class, not per airframe.
     sim.mission_state = 0;
     sim.weapons.rockets = 0;
-    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::ROCKETS;
+    set_aircraft_disabled_weapons(&mut sim, crate::sim::weapon_toggle::ROCKETS);
     let trigger_lines: Vec<String> = ["if", "rocket, 0", "then", "win"]
         .iter()
         .map(|token| token.to_string())
@@ -150,13 +158,74 @@ fn hellfire_ammo_rule_is_suppressed_for_airframes_that_cannot_carry() {
     sim.tick = 63;
     sim.step(&SimInputs::default());
     assert_eq!(sim.mission_state, 0, "the rocket class is suppressed independently");
-    sim.player_vehicle.disabled_weapons = crate::sim::weapon_toggle::HELLFIRES;
+    set_aircraft_disabled_weapons(&mut sim, crate::sim::weapon_toggle::HELLFIRES);
     sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
     sim.tick = 95;
     sim.step(&SimInputs::default());
     assert_eq!(
         sim.mission_state, 1,
         "rockets remain live when only hellfires are disabled"
+    );
+}
+
+#[test]
+fn ammo_rules_are_suppressed_for_ground_slots_absent_from_armament_table() {
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(
+        super::ground::test_drive_profile(crate::vehicle::GroundChassisKind::Tracked),
+    );
+    sim.weapons.rockets = 0;
+    sim.weapons.stingers = 0;
+    sim.weapons.hellfires = 0;
+    let trigger_lines: Vec<String> = [
+        "if", "rocket, 0", "then", "win",
+        "if", "stinger, 0", "then", "win",
+        "if", "hellfire, 0", "then", "win",
+    ]
+    .iter()
+    .map(|token| token.to_string())
+    .collect();
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 31;
+    sim.step(&SimInputs::default());
+    assert_eq!(
+        sim.mission_state, 0,
+        "a cannon-only ground vehicle is never 'out' of weapon classes it cannot carry"
+    );
+}
+
+#[test]
+fn ground_zero_capacity_table_entry_still_counts_as_weapon_capability() {
+    const ZERO_CAPACITY_ROCKETS: &[crate::vehicle::GroundWeaponProfile] = &[
+        crate::vehicle::GroundWeaponProfile {
+            slot: WeaponSlot::Rockets,
+            discharge: crate::vehicle::GroundDischargeKind::Gun3,
+            damage: crate::vehicle::GroundWeaponDamage::ROCKET,
+            gun_class: None,
+            cadence_ticks: 16,
+            capacity: 0,
+            mounts: &[],
+            muzzle_velocity: 873_810,
+        },
+    ];
+
+    let mut sim = Sim::new();
+    spawn_player(&mut sim);
+    let mut profile = super::ground::test_drive_profile(crate::vehicle::GroundChassisKind::Tracked);
+    profile.weapons = ZERO_CAPACITY_ROCKETS;
+    sim.player_platform = crate::vehicle::PlayerPlatform::Ground(profile);
+    sim.weapons.rockets = 0;
+    let trigger_lines: Vec<String> = ["if", "rocket, 0", "then", "win"]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    sim.triggers = Some(TriggerRuntime::new(compile_section(&trigger_lines).unwrap()));
+    sim.tick = 31;
+    sim.step(&SimInputs::default());
+    assert_eq!(
+        sim.mission_state, 1,
+        "a zero roster count still evaluates when the table entry makes the lane loadable"
     );
 }
 

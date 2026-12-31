@@ -814,10 +814,13 @@ fn drain_epoch_messages(
     }
 }
 
-/// Apply START-locked aircraft loadouts after platform installation. Ground
-/// lanes keep the roster weapon table installed by mission construction:
-/// the lobby loadout editor is the oracle helicopter fit, so its bytes must
-/// not replace a ground lane's deterministic stores.
+/// Apply START-locked loadouts after platform installation. Aircraft lanes
+/// take the oracle preflight byte lanes directly. Ground lanes compose the
+/// selection through the same deterministic resolver as single-player
+/// construction: the roster weapon table is the source of truth, and the
+/// lobby byte counts overwrite only the families the vehicle's hardpoint
+/// fit allows - vehicles without a loadout profile never diverge from the
+/// roster table regardless of what the bytes carry.
 fn apply_lane_loadouts(
     sim: &mut cg_core::Sim,
     lane_platforms: &[cg_core::PlayerPlatform],
@@ -825,10 +828,17 @@ fn apply_lane_loadouts(
     ammo_multiplier: f64,
 ) {
     for (lane, loadout) in lane_loadouts.iter().enumerate() {
-        if lane_platforms
-            .get(lane)
-            .is_some_and(|platform| platform.ground().is_some())
-        {
+        let platform = lane_platforms.get(lane).copied();
+        if let Some(ground) = platform.and_then(|platform| platform.ground()) {
+            if let Some(stores) = loadout {
+                let (weapons, capacity, selected) = cg_mission_build::ground_stores(
+                    ground,
+                    ammo_multiplier,
+                    sim.tuning.player,
+                    Some(*stores),
+                );
+                sim.set_player_slot_weapon_stores(lane, weapons, capacity, selected);
+            }
             continue;
         }
         if let Some(stores) = loadout {
@@ -1527,50 +1537,65 @@ mod tests {
     }
 
     #[test]
-    fn ground_lane_ignores_aircraft_loadout_selection() {
+    fn ground_lane_loadout_composes_through_the_roster_table() {
         let mut sim = cg_core::Sim::new();
         let aircraft = sim.objects.spawn_player(telemetry_test_object(0, 0));
-        let ground = sim.objects.spawn_player(telemetry_test_object(0, 0));
-        sim.init_player_slots(&[aircraft, ground], 0);
-        let ground_platform = cg_core::PlayerPlatform::Ground(
+        let tunguska = sim.objects.spawn_player(telemetry_test_object(0, 0));
+        let brdm = sim.objects.spawn_player(telemetry_test_object(0, 0));
+        sim.init_player_slots(&[aircraft, tunguska, brdm], 0);
+        let tunguska_platform = cg_core::PlayerPlatform::Ground(
+            cg_vehicles::resolve_profile("2s6m").expect("2s6m roster profile"),
+        );
+        let brdm_platform = cg_core::PlayerPlatform::Ground(
             cg_vehicles::resolve_profile("brdm").expect("brdm roster profile"),
         );
-        assert!(sim.set_player_slot_platform(1, ground_platform));
-        let roster_stores = cg_core::WeaponStores {
-            cannon: 500,
-            rockets: 7,
-            stingers: 3,
-            hellfires: 2,
-            artillery: 0,
-            wingmen: 0,
-            sidewinders: 0,
-            coax: 250,
-        };
-        assert!(sim.set_player_slot_weapon_stores(
-            1,
-            roster_stores,
-            roster_stores,
-            cg_core::WeaponSlot::Cannon,
-        ));
+        assert!(sim.set_player_slot_platform(1, tunguska_platform));
+        assert!(sim.set_player_slot_platform(2, brdm_platform));
+        // Mirror production construction: ground lanes enter loadout
+        // application carrying the pure roster composition.
+        for (slot, platform) in [(1usize, tunguska_platform), (2, brdm_platform)] {
+            let ground = platform.ground().unwrap();
+            let (weapons, capacity, selected) =
+                cg_mission_build::ground_stores(ground, 1.0, sim.tuning.player, None);
+            assert!(sim.set_player_slot_weapon_stores(slot, weapons, capacity, selected));
+        }
         let selection = cg_mission::LoadoutStores {
-            rockets: 38,
-            stingers: 4,
+            rockets: 12,
+            stingers: 10,
             hellfires: 8,
             show_efams: false,
         };
 
         apply_lane_loadouts(
             &mut sim,
-            &[cg_core::PlayerPlatform::COMANCHE, ground_platform],
-            &[Some(selection), Some(selection)],
+            &[cg_core::PlayerPlatform::COMANCHE, tunguska_platform, brdm_platform],
+            &[Some(selection), Some(selection), Some(selection)],
             1.0,
         );
 
-        assert_eq!(sim.player_slots[1].weapons, roster_stores);
-        assert_eq!(sim.player_slots[1].weapon_capacity, roster_stores);
+        // The aircraft lane takes the oracle byte lanes directly.
         assert_eq!(sim.player_slots[0].weapons.rockets, i64::from(selection.rockets));
         assert_eq!(sim.player_slots[0].weapons.stingers, i64::from(selection.stingers));
         assert_eq!(sim.player_slots[0].weapons.hellfires, i64::from(selection.hellfires));
+
+        // The Tunguska's hardpoint fit allows rockets and stingers: the
+        // lobby bytes overwrite those roster lanes. The fixed cannon fit
+        // keeps its roster capacity, and Hellfires stay unreachable - the
+        // vehicle neither allows them nor carries a table entry for them.
+        let lane = &sim.player_slots[1];
+        assert_eq!(lane.weapons.rockets, 12);
+        assert_eq!(lane.weapons.stingers, 10);
+        assert_eq!(lane.weapons.hellfires, 0);
+        assert_eq!(lane.weapons.cannon, 1500);
+        assert_eq!(lane.weapon_capacity, lane.weapons);
+        assert_eq!(lane.selected_weapon, cg_core::WeaponSlot::Cannon);
+
+        // The BRDM exposes no assignable hardpoints: the same bytes leave
+        // its roster composition untouched.
+        let brdm_ground = brdm_platform.ground().unwrap();
+        let (brdm_weapons, _, _) =
+            cg_mission_build::ground_stores(brdm_ground, 1.0, sim.tuning.player, None);
+        assert_eq!(sim.player_slots[2].weapons, brdm_weapons);
     }
 
     #[test]

@@ -588,13 +588,64 @@ pub enum GroundDischargeKind {
     Gun3,
     /// GUN3 guided-missile branch (control byte 0x40 clear): the dynamic
     /// Stinger-family constructor tracking the launcher lane's target
-    /// link. Player composite loadouts use this for ATGM armament.
+    /// link. Player composite loadouts use this for fire-and-forget missile
+    /// armament.
     Gun3Guided,
-    /// Laser-guided Hellfire family: same guided constructor but the
-    /// Hellfire behavior/payload, and guidance re-reads the launcher's
-    /// live target link every update - the launch platform must hold its
-    /// lock through flight, unlike the fire-and-forget Stinger branch.
-    Hellfire,
+    /// Beam-riding SACLOS ATGM: the heavy guided-missile visual/payload
+    /// family, but no target object is captured. The round rides the
+    /// launcher-maintained barrel/designator beam, so accuracy comes from
+    /// the gunner keeping the sight on target through flight.
+    Atgm,
+}
+
+/// Direct-fire gun caliber/role class. This is semantic armament data rather
+/// than a discharge constructor family: machine guns, autocannons, and heavy
+/// tank guns can share projectile behavior while needing distinct gunnery
+/// presentation and tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundCannonClass {
+    /// Machine guns and light cannon, including coaxial guns.
+    Light,
+    /// Roughly 20-30mm autocannon armament.
+    Medium,
+    /// Heavy direct-fire tank guns.
+    Heavy,
+}
+
+/// Direct-hit damage of one player-ground-vehicle weapon against airborne
+/// and ground victims. The oracle payload normally lives in the projectile's
+/// hitpoint lane; the split lets one weapon class have separate anti-air and
+/// anti-ground lethality without inventing a new projectile behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundWeaponDamage {
+    pub ground: i64,
+    pub air: i64,
+}
+
+impl GroundWeaponDamage {
+    /// Oracle GUN1 tracer payload. This is the stock-equivalent starting
+    /// point for machine guns and autocannons, not a balance prescription.
+    pub const TRACER: Self = Self { ground: 3, air: 3 };
+    /// Light machine-gun payload for coaxial weapons: deliberately weak
+    /// per round, with lethality coming from ammunition capacity rather
+    /// than individual hit strength.
+    pub const LIGHT: Self = Self { ground: 1, air: 1 };
+    /// Light-medium payload for the BRDM's 14.5mm heavy machine gun:
+    /// stock tracer strength, below true autocannon lethality.
+    pub const LIGHT_MEDIUM: Self = Self { ground: 3, air: 3 };
+    /// Medium autocannon payload for 25-30mm infantry-fighting-vehicle
+    /// cannon. The reduced anti-air side reflects the light hulls of the
+    /// helicopter roster without making every hit tank-shell lethal.
+    pub const MEDIUM: Self = Self { ground: 15, air: 15 };
+    /// Oracle GUN2 heavy direct-fire payload.
+    pub const HEAVY: Self = Self { ground: 51, air: 51 };
+    /// Oracle unguided rocket direct-hit payload.
+    pub const ROCKET: Self = Self { ground: 15, air: 15 };
+    /// Stinger-family payload: 15 against ground victims, 30 against
+    /// victims carrying the oracle airborne-target bit.
+    pub const GUIDED_MISSILE: Self = Self { ground: 15, air: 30 };
+    /// Heavy beam-riding ATGM payload, currently the Hellfire-family 100.
+    pub const ATGM: Self = Self { ground: 100, air: 100 };
 }
 
 /// One player-ground-vehicle weapon entry. `slot` selects the deterministic
@@ -604,6 +655,14 @@ pub enum GroundDischargeKind {
 pub struct GroundWeaponProfile {
     pub slot: crate::weapons::WeaponSlot,
     pub discharge: GroundDischargeKind,
+    /// Direct-fire caliber/role class for gun entries. Missile and rocket
+    /// entries leave this `None`; coaxial and light guns use `Light`, which
+    /// preserves the stock cannon sight presentation.
+    pub gun_class: Option<GroundCannonClass>,
+    /// Direct-hit lethality against ground and airborne victims. Roster
+    /// presets initially preserve the discharge family's stock payload;
+    /// per-vehicle balance can override either side independently.
+    pub damage: GroundWeaponDamage,
     pub cadence_ticks: u8,
     pub capacity: i64,
     /// Gun-space muzzle mount table in the 16.16 fixed-point feet convention
@@ -720,6 +779,43 @@ impl GroundTurretProfile {
     }
 }
 
+/// Player-ground target-scan geometry. Ground vehicles have no oracle
+/// player baseline, so the stock-equivalent scan envelope is lifted into
+/// explicit data: the turret-centred direction still comes from the sensor
+/// sweep machinery, while range and cone shape are per-vehicle balance
+/// levers. Horizontal angles are half-angles about the turret azimuth;
+/// the vertical angle is an elevation tolerance about the scan plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundScanProfile {
+    /// Observer detection radius multiplier in 16.16 fixed point. This is
+    /// the ground counterpart of `VehicleProfile::sensor_range_scale` and
+    /// affects both first contact and reacquisition range.
+    pub sensor_range_scale: i32,
+    /// Horizontal half-angle of the circular scan cone in oracle angle
+    /// units. The stock circular envelope is approximately ±26.565 degrees.
+    pub circular_half_angle: i32,
+    /// Horizontal half-angle of the acquisition scan cone in oracle angle
+    /// units. The stock acquisition envelope is approximately ±45 degrees.
+    pub acquisition_half_angle: i32,
+    /// Vertical half-angle in oracle angle units. The stock envelope uses an
+    /// effective vertical slope of 4 (approximately ±75.964 degrees) where
+    /// the oracle scan mode has a vertical test; customized ground envelopes
+    /// apply the angle to circular, priority, and target-memory scans.
+    pub vertical_half_angle: i32,
+}
+
+impl GroundScanProfile {
+    /// Stock-equivalent ground scan envelope. Exact oracle comparisons for
+    /// this profile continue to use the hardcoded stock inequalities; these
+    /// angle values are the balancing baseline for customized vehicles.
+    pub const STANDARD: Self = Self {
+        sensor_range_scale: FIXED_ONE,
+        circular_half_angle: degree_fraction(26_565_051, 1_000_000),
+        acquisition_half_angle: degrees(45),
+        vertical_half_angle: degree_fraction(75_963_757, 1_000_000),
+    };
+}
+
 /// Player-ground behavioral profile. This is the ground counterpart of
 /// [`VehicleProfile`]: presentation-independent deterministic parameters
 /// baked by the content roster. Unlike aircraft there is no oracle player
@@ -738,6 +834,11 @@ pub struct GroundVehicleProfile {
     pub hull_override: Option<i32>,
     pub drive: GroundDriveProfile,
     pub turret: Option<GroundTurretProfile>,
+    /// Target-scan range and aperture geometry. The sweep remains centred
+    /// in azimuth on the composed hull/turret direction; this profile
+    /// controls how far, how wide, and how vertically tolerant that search
+    /// is.
+    pub scan: GroundScanProfile,
     /// Fixed armament table, sorted in weapon-selection order.
     pub weapons: &'static [GroundWeaponProfile],
     /// Collision damage multiplier in 16.16 fixed point.
@@ -769,9 +870,10 @@ pub struct GroundVehicleProfile {
     /// Preflight loadout-screen fit. `None` keeps the vehicle entirely on its
     /// fixed roster weapon table (pure gun platforms, unarmed trucks); `Some`
     /// exposes assignable hardpoints on the preflight screen, and the
-    /// Rockets/Stingers ammunition lanes become loadout-driven instead of
-    /// roster-fixed. The roster weapon entries for those lanes still carry
-    /// cadence/discharge/mount data - the loadout governs round counts only.
+    /// Rockets/Stingers/Hellfires ammunition lanes become loadout-driven
+    /// instead of roster-fixed. The roster weapon entries for those lanes
+    /// still carry cadence/discharge/mount data - the loadout governs round
+    /// counts only.
     pub loadout: Option<GroundLoadoutProfile>,
 }
 
@@ -788,9 +890,10 @@ pub struct GroundLoadoutProfile {
     pub hardpoints: u8,
     pub rockets_allowed: bool,
     pub stingers_allowed: bool,
-    /// Hellfires cost one slot per round (the oracle quantum), so they are
-    /// the densest anti-armor fit - carriers that allow them are the
-    /// balance outliers and the flag stays vehicle-specific.
+    /// The Hellfires compatibility lane costs one slot per round (the
+    /// oracle quantum). Ground vehicles may use that lane for beam-riding
+    /// ATGMs rather than helicopter laser Hellfires; because one round per
+    /// slot is the densest anti-armor fit, the flag stays vehicle-specific.
     pub hellfires_allowed: bool,
 }
 

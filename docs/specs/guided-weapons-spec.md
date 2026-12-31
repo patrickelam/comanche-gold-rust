@@ -544,6 +544,10 @@ It reuses the HELL object class and impact/damage plumbing but replaces the
 target-tracking guidance source. Havoc, Hind, and Werewolf use this behavior
 for their missile class; stock Hellfire aircraft keep the oracle guidance
 above, and the enhanced-Hellfire option never applies to beam riders.
+Player ground vehicles use the same beam-riding missile behavior through
+`GroundDischargeKind::Atgm`. The `WeaponSlot::Hellfires` label on those
+vehicles is an ammunition-lane compatibility name only: the round is a
+SACLOS ATGM rather than the helicopter's laser-guided Hellfire.
 
 ### 7.1 Control and target-assist model
 
@@ -554,15 +558,48 @@ airframe boresight and maneuvers with the launcher.
 
 A live direct target lock supplies magnetism in two tiers, both measured as
 the target's angular error from the raw boresight against octagonal
-apertures. Inside the outer ±5.0° magnetism cone the desired designator
+apertures. Inside the outer ±7.0° magnetism cone the desired designator
 offset is one quarter of the residual yaw/pitch error: the beam visibly leans
 toward the target as a pre-lock cue, but the player still owns almost all of
-the correction. Inside the inner ±3.0° snap cone the offset is the full
+the correction. Inside the inner ±5.0° snap cone the offset is the full
 residual error, so the designator sits exactly on the target for as long as
 the player keeps the boresight inside the aperture. There is no predictive
 lead, no target memory, and no assistance in target-memory mode. If the
 target leaves the outer aperture or the lock is lost, the desired offset
 returns to zero and the servos slew the beam back toward boresight.
+
+Ground vehicles maintain the same positional designator lanes, but their
+source direction is the composed hull-plus-turret barrel sightline rather
+than an airframe boresight. The player scan turn continually writes the
+barrel-minus-hull yaw and pitch offsets into the launcher object, so manual
+turret traverse, lock-on baseline tracking, trim, and recentering all steer
+the beam. Launch attitude zeroes those relative lanes for the initial spawn
+because the firing solution already composes hull and turret angles; the
+live lanes resume ownership on the in-flight beam updates.
+
+The same two-tier magnetism applies on ground, measured from the barrel
+direction rather than the hull: inside the outer ±7.0° cone the beam leans
+toward the locked target at quarter strength, and inside the inner ±5.0°
+cone it sits exactly on target even while the barrel itself is slightly
+off - servo slew lag, deliberate trim, or a maneuvering target. The
+correction rides on top of the barrel lanes through its own servo chase,
+so the beam sweeps rather than teleports when the snap engages or
+releases. The player breaks the exact lock by trimming the barrel out of
+the aperture: stick input always wins, and outside the cone the lanes are
+the bare sightline again. Because the aperture is measured from the barrel
+and the HUD boresight reference projects along the barrel on ground
+platforms, the dotted octagon, the V pipper, and the tiered apex cue read
+exactly as they do in the helicopters.
+
+The beam origin follows the same platform split. For aircraft the launcher
+object origin already sits with the airframe, so the beam starts there. A
+ground vehicle's object origin is the hull terrain-contact point, while the
+physical designator seats with the gun several feet above it; a beam started
+at the contact point lies in the dirt, and a missile converging onto it
+ploughs the ground short of any target. The capture therefore re-runs the
+muzzle attachment chain for player ground launchers and seats the beam at
+the barrel. The barrel tip is displaced along the beam direction itself, so
+the line is the sightline and only the vertical seating matters.
 
 ### 7.2 Missile guidance and flight profile
 
@@ -579,7 +616,14 @@ beam rather than merely copying launcher attitude, both directional error and
 lateral displacement are corrected.
 
 Steering is deliberately limited: a 1.5° proportional band with a 0.5°
-per-solution saturation. The round uses a continuous 38,400 thrust lane,
+per-solution saturation. Because thrust acts along the nose while gravity
+acts on the velocity vector, the pitch command carries angle-of-attack
+feedforward - the current nose-to-flight-path lag angle is added to the beam
+solution, so the flight path rather than the nose converges on the beam.
+Without that compensation the round settles into a parallel equilibrium
+several feet below the beam at the fixed look-ahead distance, which digs
+ground-target shots into the dirt short of the aim point. The round uses a
+continuous 38,400 thrust lane,
 125% of the stock HELL motor, while retaining the HELL drag and half-gravity
 integration. Mid-flight collision scans run every tick rather than only on
 even ticks so the faster round cannot tunnel through small vehicles.

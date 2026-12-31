@@ -475,10 +475,10 @@ and the pipper rejoins the fixed boresight reference.
 
 When a beam-riding aircraft has the missile class selected and a live direct
 lock is available, a dotted octagonal aperture is drawn around the fixed
-boresight center. The aperture represents the ±3.0° raw-boresight inner snap
-cone: its full angular width is 6.0°, scaled through the same optical
+boresight center. The aperture represents the ±5.0° raw-boresight inner snap
+cone: its full angular width is 10.0°, scaled through the same optical
 projection-scalar relationship as the Hellfire engagement rectangle. The
-wider ±5.0° outer magnetism cone is not drawn; its onset is communicated by
+wider ±7.0° outer magnetism cone is not drawn; its onset is communicated by
 the pipper leaning in and the secondary-coloured apex pixel instead. The
 octagon is centered on the raw boresight rather than on the displaced pipper
 because the capture test itself is measured from raw airframe attitude.

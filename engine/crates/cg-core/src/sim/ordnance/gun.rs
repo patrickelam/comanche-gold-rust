@@ -28,6 +28,19 @@ const CANNON_AIM_SEARCH_PRECISION: i64 = feet(1);
 /// retires them; the aim probe uses the same window.
 const CANNON_AIM_PROBE_TICKS: usize = 301;
 
+/// Discrete direct-fire gravity drop over level ground in oracle position
+/// units. `horizontal_distance` and `muzzle_velocity` use the same object
+/// units as the projectile integrator. This is the positive magnitude of the
+/// fire-control ballistic compensation: the exact `(t²+t)/2` accumulation of
+/// the per-tick gravity lane, not a continuous-ballistics approximation.
+pub fn direct_fire_ballistic_drop(horizontal_distance: i64, muzzle_velocity: i32) -> i64 {
+    if horizontal_distance <= 0 || muzzle_velocity <= 0 {
+        return 0;
+    }
+    let flight_ticks = horizontal_distance / i64::from(muzzle_velocity);
+    ((flight_ticks * flight_ticks + flight_ticks) * ORACLE_GRAVITY * -3) >> 4
+}
+
 /// Oracle positional servo chase shared by the cannon azimuth/elevation
 /// channels: inside the proportional band the position closes half the
 /// remaining error per tick; outside it the channel slews at the channel's
@@ -158,6 +171,7 @@ pub(in crate::sim) fn tick_bullet_object(
     object_index: u32,
     collision_snapshot: &[(u32, i64, i64, i64, crate::object::Behavior, u32)],
     ordnance_owners: &std::collections::HashMap<u64, u32>,
+    ordnance_payloads: &std::collections::HashMap<u64, crate::vehicle::GroundWeaponDamage>,
     ordnance_type_profiles: &std::collections::HashMap<u32, CollisionProfile>,
     flight: &Option<FlightServices>,
     projectile_hits: &mut Vec<ProjectileHit>,
@@ -181,7 +195,7 @@ pub(in crate::sim) fn tick_bullet_object(
             // refined BULLET type extents. The owner-link slot
             // protects the launcher object exactly like the
             // oracle scan's owner exclusion.
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
                 ordnance_scan_with_type_profiles(
                     collision_snapshot,
                     object_index,
@@ -205,7 +219,14 @@ pub(in crate::sim) fn tick_bullet_object(
                     hit_x,
                     hit_z,
                     hit_alt,
-                    object.hull,
+                    ordnance_hit_payload(
+                        ordnance_payloads,
+                        object_index,
+                        object.generation,
+                        object.hull,
+                        None,
+                        hit_flags,
+                    ),
                     object.vx,
                     object.vy,
                     object.vz,
@@ -243,7 +264,7 @@ pub(in crate::sim) fn tick_bullet_object(
             // old stored position - a round striking the
             // ground at the victim's feet still counts as an
             // object hit.
-            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, _hit_flags)) =
+            if let Some((hit_index, hit_x, hit_z, hit_alt, _hit_behavior, hit_flags)) =
                 ordnance_scan_with_type_profiles(
                     collision_snapshot,
                     object_index,
@@ -262,7 +283,14 @@ pub(in crate::sim) fn tick_bullet_object(
                     hit_x,
                     hit_z,
                     hit_alt,
-                    object.hull,
+                    ordnance_hit_payload(
+                        ordnance_payloads,
+                        object_index,
+                        object.generation,
+                        object.hull,
+                        None,
+                        hit_flags,
+                    ),
                     object.vx,
                     object.vy,
                     object.vz,

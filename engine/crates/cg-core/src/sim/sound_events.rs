@@ -34,6 +34,36 @@ pub const MISSILE_OBJECT_SOUND_LOOP: ObjectSoundLoop = ObjectSoundLoop {
     base_pitch: 1 << 16,
 };
 
+/// Sound-table number 37 (`COMANCHE.WAV`), written as byte 0x25 by the
+/// byte-decoded wheeled TRCK chassis.
+pub const WHEELED_GROUND_VEHICLE_SOUND_NUMBER: u8 = 37;
+/// Player-facing ground propulsion sound. Player ground vehicles have no
+/// stock player-driven baseline; the host uses the wheeled stock loop for
+/// every chassis because it reads as the clearest continuous engine/whirr.
+pub const PLAYER_GROUND_VEHICLE_SOUND_NUMBER: u8 = WHEELED_GROUND_VEHICLE_SOUND_NUMBER;
+
+/// Player ground-vehicle motion loop binding derived from the byte-decoded
+/// wheeled-chassis speed relationship: pitch is `(speed + 1) * 2` in the
+/// oracle's 16.16 mixer-rate units and range class is
+/// `max(4, 10 - (speed >> 12))`. Stock NPC ground vehicles only drive
+/// forward; player vehicles use the speed magnitude so reverse keeps the
+/// motion loop audible instead of producing a nonpositive rate. At zero speed
+/// the rate falls below the positional scanner cutoff, making this layer a
+/// motion loop rather than an engine-idle bed.
+pub fn ground_vehicle_motion_sound_loop(forward_speed: i64) -> ObjectSoundLoop {
+    let speed = forward_speed.unsigned_abs();
+    let base_pitch = speed
+        .saturating_add(1)
+        .saturating_mul(2)
+        .min(u64::from(u32::MAX)) as u32;
+    let range_class = (10i64 - (speed >> 12) as i64).max(4) as u8;
+    ObjectSoundLoop {
+        sound_number: PLAYER_GROUND_VEHICLE_SOUND_NUMBER,
+        range_class,
+        base_pitch,
+    }
+}
+
 /// Packed positional one-shot identity used by the oracle direct-fire
 /// constructors (`AH` sound number, `AL` range class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

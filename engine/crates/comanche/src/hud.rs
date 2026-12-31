@@ -445,6 +445,15 @@ pub struct RadarScopeInput<'a> {
     pub pens: RadarPens,
 }
 
+/// Ballistic gun-sight data for the selected ground-vehicle weapon. The
+/// class selects the sight family; the muzzle velocity shapes its drop and
+/// lead geometry. `None` preserves the stock cannon sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundGunSightInput {
+    pub class: cg_core::GroundCannonClass,
+    pub muzzle_velocity: i32,
+}
+
 pub struct HudInput<'a> {
     pub player: &'a Object,
     pub tick: i64,
@@ -505,6 +514,9 @@ pub struct HudInput<'a> {
     /// not the helicopter gun-servo lane, so the cannon sight projector
     /// consumes these instead of `dynamics.cannon_servos` when present.
     pub ground_turret_servos: Option<(u32, u32)>,
+    /// Selected ground direct-fire gun sight data. This affects only the
+    /// presentation of Cannon/Coax sights on ground platforms.
+    pub ground_gun_sight: Option<GroundGunSightInput>,
     /// True when the player platform is a ground vehicle. Ground hulls
     /// inherit terrain attitude, so HUD elements that roll with the
     /// airframe on a helicopter - the compass tape's roll shear - must pin

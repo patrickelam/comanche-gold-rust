@@ -83,8 +83,8 @@ pub trait WorldState {
     fn ammo_rockets(&self) -> i64;
     fn ammo_hellfire(&self) -> i64;
     fn ammo_stinger(&self) -> i64;
-    /// Aircraft capability gates for ROCK/HELL/STIN. Defaults preserve legacy
-    /// test worlds; sim adapters must override them from the aircraft type.
+    /// Player-platform capability gates for ROCK/HELL/STIN. Defaults preserve
+    /// legacy test worlds; sim adapters must override them from the platform.
     fn has_rocket_capability(&self) -> bool {
         true
     }

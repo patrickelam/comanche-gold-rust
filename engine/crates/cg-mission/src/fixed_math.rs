@@ -42,7 +42,7 @@ pub const fn oracle_angle_degrees_signed(degrees: u32) -> i32 {
 /// Fractional-degree angle constructed as the oracle degree quantum times
 /// `numerator / denominator`, with integer truncation after multiplication.
 pub const fn oracle_angle_degree_fraction(numerator: u32, denominator: u32) -> u32 {
-    ANGLE_UNITS_PER_DEGREE * numerator / denominator
+    ((ANGLE_UNITS_PER_DEGREE as u64 * numerator as u64) / denominator as u64) as u32
 }
 
 /// Signed view of [`oracle_angle_degree_fraction`].

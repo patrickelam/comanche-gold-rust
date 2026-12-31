@@ -148,6 +148,18 @@ impl MissionSession {
     /// actually occurred. Authoritative world updates therefore do not need
     /// to republish the cannon lane for audio in thin-client mode.
     pub(crate) fn service_fire_feedback(&mut self, trigger_held: bool) {
+        // Ground platforms never use the unconfirmed feedback voice: their
+        // discharge constructors submit the positional direct-fire report
+        // per accepted authoritative shot (the oracle mixer submission the
+        // helicopter class-0 path lacks), so the correct ownship report
+        // already arrives with the world stream. The feedback voice would
+        // double every shot - and it is the wrong report besides, since the
+        // cadence window and staged sample both come from the aircraft
+        // fallback profile rather than the ground roster.
+        if self.mission_config.platform.ground().is_some() {
+            self.fire_feedback.reset();
+            return;
+        }
         let Some(view) = self.mp_mission_view.as_ref() else {
             self.fire_feedback.reset();
             return;
@@ -310,6 +322,7 @@ impl MissionSession {
             21 => Some("BASE012.WAV"),
             37 => Some("COMANCHE.WAV"),
             38 => Some("WING061.WAV"),
+            40 => Some("TANK.WAV"),
             _ => None,
         }
     }
@@ -542,7 +555,19 @@ impl MissionSession {
                 (self.cam.x - object.x) as i32,
                 (self.cam.z - object.z) as i32,
             );
-            let pan = audio::positional_pan_byte(scanner_bearing, self.cam.angle);
+            // Player-driven ground vehicles are an extension case the stock
+            // scanner never faced: most of their first-person cameras sit
+            // exactly above the hull origin, making the horizontal bearing
+            // degenerate and its pan byte spuriously yaw-dependent. Center
+            // that one loop; every remote/stock object keeps the byte-exact
+            // positional scanner pan.
+            let local_ground_player = mission_view.player == Some(id)
+                && object.behavior == cg_core::object::Behavior::Vehicle;
+            let pan = if local_ground_player {
+                0
+            } else {
+                audio::positional_pan_byte(scanner_bearing, self.cam.angle)
+            };
             // Oracle cockpit camera velocity lanes DAT_004b3b8c/90 are
             // copies of the tracked aircraft's horizontal velocities.
             // The scanner multiplies object-minus-camera horizontal

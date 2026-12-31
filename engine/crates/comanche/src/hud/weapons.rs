@@ -108,6 +108,303 @@ pub(crate) fn draw_cannon_sight(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Player-ground ballistic gun sights
+// ---------------------------------------------------------------------------
+
+/// Medium-autocannon holdover rows in yards. The plain dots sit directly on
+/// the reticle centerline below the stock cannon box.
+const MEDIUM_DROP_ROWS_YARDS: [i64; 4] = [100, 200, 300, 400];
+/// Heavy direct-fire holdover rows in yards. These are deliberately sparse
+/// compared with sniper-style Christmas-tree sights.
+const HEAVY_DROP_ROWS_YARDS: [i64; 4] = [200, 400, 600, 800];
+const GROUND_SIGHT_REFERENCE_DISTANCE: i64 = (32 * cg_core::flight::CELL_UNITS) as i64;
+const GROUND_SIGHT_PROBE_RADIANS: f64 = std::f64::consts::PI / 90.0;
+
+fn range_units_for_yards(yards: i64) -> i64 {
+    yards * 3 * cg_mission::POSITION_UNITS_PER_FOOT
+}
+
+/// Level-shot angular holdover for one nominal range row. The drop magnitude
+/// comes from the same discrete tick integral as live direct-fire ordnance,
+/// so tuning `GroundWeaponProfile::muzzle_velocity` reshapes the reticle
+/// exactly the way it reshapes the projectile arc.
+pub(crate) fn ground_drop_angle_for_yards(yards: i64, muzzle_velocity: i32) -> f64 {
+    let range = range_units_for_yards(yards);
+    let drop = cg_core::sim::direct_fire_ballistic_drop(range, muzzle_velocity);
+    (drop as f64 / range as f64).atan()
+}
+
+/// Local screen-space orientation basis at the projected barrel direction.
+/// `down` represents gravity drop in the sight plane; `right` is the matching
+/// lateral direction. Ballistic positions themselves are projected exactly;
+/// these unit lanes only orient fixed-size tick marks without making the
+/// marks part of the ballistic calibration.
+#[derive(Debug, Clone, Copy)]
+struct GroundReticleBasis {
+    down_unit_x: f64,
+    down_unit_y: f64,
+    right_unit_x: f64,
+    right_unit_y: f64,
+}
+
+impl GroundReticleBasis {
+    fn offset_pixels(&self, point: (i32, i32), right_pixels: f64, down_pixels: f64) -> (i32, i32) {
+        (
+            (f64::from(point.0)
+                + self.right_unit_x * right_pixels
+                + self.down_unit_x * down_pixels)
+                .round() as i32,
+            (f64::from(point.1)
+                + self.right_unit_y * right_pixels
+                + self.down_unit_y * down_pixels)
+                .round() as i32,
+        )
+    }
+}
+
+/// Ballistic sight reference point in world spherical coordinates. The
+/// barrel direction is decomposed into horizontal azimuth and elevation;
+/// holdover subtracts elevation about the world-horizontal axis and lead
+/// changes azimuth about the world vertical axis. This deliberately does
+/// not bias the turret's pitch/yaw joint angles: those axes rotate with the
+/// hull, which would tilt the gravity ladder whenever the chassis sits on
+/// sloped ground.
+fn ballistic_ground_sight_world_point(
+    input: &HudInput<'_>,
+    turret_yaw: u32,
+    turret_pitch: u32,
+    drop_radians: f64,
+    lateral_radians: f64,
+) -> (i64, i64, i64) {
+    let (center_x, center_alt, center_z) = ground_turret_sight_world_point(
+        input.player,
+        input.camera_position,
+        GROUND_SIGHT_REFERENCE_DISTANCE,
+        turret_yaw,
+        turret_pitch,
+    );
+    let (camera_x, camera_z, camera_alt) = input.camera_position;
+    let dx = (center_x - camera_x) as f64;
+    let dy = (center_alt - camera_alt) as f64;
+    let dz = (center_z - camera_z) as f64;
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    let length = (dx * dx + dy * dy + dz * dz).sqrt();
+    if horizontal < 1.0 || length < 1.0 {
+        return (center_x, center_alt, center_z);
+    }
+    let azimuth = dx.atan2(dz) + lateral_radians;
+    let elevation = dy.atan2(horizontal) - drop_radians;
+    let adjusted_horizontal = length * elevation.cos();
+    let offset_x = (adjusted_horizontal * azimuth.sin()).round() as i64;
+    let offset_y = (length * elevation.sin()).round() as i64;
+    let offset_z = (adjusted_horizontal * azimuth.cos()).round() as i64;
+    (
+        cg_render::object_position32(camera_x + offset_x),
+        camera_alt + offset_y,
+        cg_render::object_position32(camera_z + offset_z),
+    )
+}
+
+fn project_ballistic_ground_sight_point(
+    input: &HudInput<'_>,
+    turret_yaw: u32,
+    turret_pitch: u32,
+    drop_radians: f64,
+    lateral_radians: f64,
+) -> Option<(i32, i32)> {
+    let (aim_x, aim_alt, aim_z) = ballistic_ground_sight_world_point(
+        input,
+        turret_yaw,
+        turret_pitch,
+        drop_radians,
+        lateral_radians,
+    );
+    (input.project_world)(aim_x, aim_alt, aim_z)
+}
+
+fn ground_reticle_basis(
+    input: &HudInput<'_>,
+    turret_yaw: u32,
+    turret_pitch: u32,
+    center: (i32, i32),
+) -> Option<GroundReticleBasis> {
+    let down_probe = project_ballistic_ground_sight_point(
+        input,
+        turret_yaw,
+        turret_pitch,
+        GROUND_SIGHT_PROBE_RADIANS,
+        0.0,
+    )?;
+    let right_probe = project_ballistic_ground_sight_point(
+        input,
+        turret_yaw,
+        turret_pitch,
+        0.0,
+        GROUND_SIGHT_PROBE_RADIANS,
+    )?;
+    let raw_down_x = f64::from(down_probe.0 - center.0);
+    let raw_down_y = f64::from(down_probe.1 - center.1);
+    let raw_right_x = f64::from(right_probe.0 - center.0);
+    let raw_right_y = f64::from(right_probe.1 - center.1);
+    let down_len = (raw_down_x * raw_down_x + raw_down_y * raw_down_y).sqrt();
+    let right_len = (raw_right_x * raw_right_x + raw_right_y * raw_right_y).sqrt();
+    if down_len < 0.25 || right_len < 0.25 {
+        return None;
+    }
+    Some(GroundReticleBasis {
+        down_unit_x: raw_down_x / down_len,
+        down_unit_y: raw_down_y / down_len,
+        right_unit_x: raw_right_x / right_len,
+        right_unit_y: raw_right_y / right_len,
+    })
+}
+
+fn draw_reticle_line(frame: &mut Frame, pen: u8, p0: (i32, i32), p1: (i32, i32)) {
+    draw_line_indexed(
+        &mut frame.pixels,
+        frame.width,
+        frame.width,
+        frame.height,
+        p0.0,
+        p0.1,
+        p1.0,
+        p1.1,
+        pen,
+    );
+}
+
+fn draw_bold_reticle_dot(frame: &mut Frame, pen: u8, point: (i32, i32)) {
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            plot_indexed(
+                &mut frame.pixels,
+                frame.width,
+                frame.width,
+                frame.height,
+                point.0 + dx,
+                point.1 + dy,
+                pen,
+            );
+        }
+    }
+}
+
+fn draw_horizontal_reticle_tick(
+    frame: &mut Frame,
+    pen: u8,
+    basis: &GroundReticleBasis,
+    center: (i32, i32),
+    half_width: i32,
+) {
+    let left = basis.offset_pixels(center, -f64::from(half_width), 0.0);
+    let right = basis.offset_pixels(center, f64::from(half_width), 0.0);
+    draw_reticle_line(frame, pen, left, right);
+}
+
+fn draw_medium_ground_gun_reticle(
+    frame: &mut Frame,
+    colors: HudColors,
+    input: &HudInput<'_>,
+    turret_yaw: u32,
+    turret_pitch: u32,
+    muzzle_velocity: i32,
+) {
+    for yards in MEDIUM_DROP_ROWS_YARDS {
+        let drop = ground_drop_angle_for_yards(yards, muzzle_velocity);
+        if let Some(point) =
+            project_ballistic_ground_sight_point(input, turret_yaw, turret_pitch, drop, 0.0)
+        {
+            draw_bold_reticle_dot(frame, colors.secondary, point);
+        }
+    }
+}
+
+fn draw_heavy_ground_gun_reticle(
+    frame: &mut Frame,
+    colors: HudColors,
+    input: &HudInput<'_>,
+    center: (i32, i32),
+    turret_yaw: u32,
+    turret_pitch: u32,
+    basis: &GroundReticleBasis,
+    muzzle_velocity: i32,
+) {
+    let metric_scale = ((frame.width as i32) + 64) >> 7;
+    // Compact battle-zero arms: deliberately much shorter than the stock
+    // cannon box's outward ticks, leaving the tree below as the heavy gun's
+    // visual identity.
+    draw_horizontal_reticle_tick(frame, colors.primary, basis, center, metric_scale + 2);
+
+    let mut spine_top = center;
+    for (row_index, yards) in HEAVY_DROP_ROWS_YARDS.iter().copied().enumerate() {
+        let drop = ground_drop_angle_for_yards(yards, muzzle_velocity);
+        let Some(row_center) =
+            project_ballistic_ground_sight_point(input, turret_yaw, turret_pitch, drop, 0.0)
+        else {
+            continue;
+        };
+        draw_reticle_line(frame, colors.secondary, spine_top, row_center);
+        draw_horizontal_reticle_tick(
+            frame,
+            colors.secondary,
+            basis,
+            row_center,
+            metric_scale + row_index as i32,
+        );
+        spine_top = row_center;
+    }
+}
+
+fn draw_ground_cannon_sight(
+    frame: &mut Frame,
+    colors: HudColors,
+    input: &HudInput<'_>,
+    center_x: i32,
+    center_y: i32,
+    turret_yaw: u32,
+    turret_pitch: u32,
+) {
+    let Some(sight) = input.ground_gun_sight else {
+        draw_cannon_sight(frame, colors, center_x, center_y);
+        return;
+    };
+    match sight.class {
+        cg_core::GroundCannonClass::Light => {
+            draw_cannon_sight(frame, colors, center_x, center_y);
+        }
+        cg_core::GroundCannonClass::Medium => {
+            draw_cannon_sight(frame, colors, center_x, center_y);
+            draw_medium_ground_gun_reticle(
+                frame,
+                colors,
+                input,
+                turret_yaw,
+                turret_pitch,
+                sight.muzzle_velocity,
+            );
+        }
+        cg_core::GroundCannonClass::Heavy => {
+            if let Some(basis) =
+                ground_reticle_basis(input, turret_yaw, turret_pitch, (center_x, center_y))
+            {
+                draw_heavy_ground_gun_reticle(
+                    frame,
+                    colors,
+                    input,
+                    (center_x, center_y),
+                    turret_yaw,
+                    turret_pitch,
+                    &basis,
+                    sight.muzzle_velocity,
+                );
+            } else {
+                draw_cannon_sight(frame, colors, center_x, center_y);
+            }
+        }
+    }
+}
+
 /// Rocket steering cue, spec §2.3: an exact I-beam - horizontal lines across
 /// the full width at top and bottom plus one vertical centre line. Half-size
 /// is `(width+0x40)>>7` horizontally and `(height+0x20)>>6` vertically.
@@ -666,7 +963,15 @@ pub(crate) fn draw_weapon_sight(
                     turret_pitch,
                 );
                 if let Some((screen_x, screen_y)) = (input.project_world)(aim_x, aim_alt, aim_z) {
-                    draw_cannon_sight(frame, colors, screen_x, screen_y);
+                    draw_ground_cannon_sight(
+                        frame,
+                        colors,
+                        input,
+                        screen_x,
+                        screen_y,
+                        turret_yaw,
+                        turret_pitch,
+                    );
                 }
             } else {
                 for (mount_index, visible) in input.cannon_reticle_mounts.iter().copied().enumerate() {

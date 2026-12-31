@@ -1477,7 +1477,11 @@ export default function Editor({ retail, custom, units, terrains, onError, onLob
         <SaveAsModal
           sourceStem={missionId.slice(7)}
           sourceTitle={doc.title}
-          onCancel={() => setForkOps(null)}
+          onCancel={() => {
+            const targetMissionId = missionId;
+            setForkOps(null);
+            if (targetMissionId) void loadDoc(targetMissionId, { keepSelection: true });
+          }}
           onError={onError}
           onSaved={async (stem, title) => {
             try {

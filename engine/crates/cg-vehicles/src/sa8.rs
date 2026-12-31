@@ -3,7 +3,7 @@
 use super::{deg, feet, VehicleSpec};
 use cg_core::{
     ground_speed_mph, muzzle_velocity_fps, GroundChassisKind, GroundDischargeKind, GroundDriveProfile, GroundLoadoutProfile,
-    GroundTurretProfile, GroundVehicleProfile, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
+    GroundTurretProfile, GroundScanProfile, GroundVehicleProfile, GroundWeaponDamage, GroundWeaponProfile, WeaponSlot, FIXED_ONE,
 };
 
 pub const SPEC: VehicleSpec = VehicleSpec {
@@ -21,6 +21,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
         // the real rotating launcher.
         slot: WeaponSlot::Stingers,
         discharge: GroundDischargeKind::Gun3Guided,
+        gun_class: None,
+        damage: GroundWeaponDamage::GUIDED_MISSILE,
         cadence_ticks: 64,
         capacity: 16,
         mounts: &[],
@@ -33,6 +35,8 @@ const ARMAMENT: &[GroundWeaponProfile] = &[
     GroundWeaponProfile {
         slot: WeaponSlot::Rockets,
         discharge: GroundDischargeKind::Gun3,
+        gun_class: None,
+        damage: GroundWeaponDamage::ROCKET,
         cadence_ticks: 16,
         capacity: 0,
         mounts: &[],
@@ -73,6 +77,7 @@ pub fn profile() -> GroundVehicleProfile {
             lock_on_rate: deg(1.2),
             center_rate: deg(1.1),
         }),
+        scan: GroundScanProfile::STANDARD,
         weapons: ARMAMENT,
         collision_damage_scale: FIXED_ONE,
         camera_height: feet(8.5),

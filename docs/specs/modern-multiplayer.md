@@ -549,6 +549,13 @@ object-generation inconsistency, decode failure, or reconnect.
   a false positive that later reconciliation simply leaves unconfirmed.
   Rocket/missile launch objects and their positional reports remain
   authoritative-server effects.
+- Ground-platform lanes never use the unconfirmed feedback voice. Their
+  discharge constructors submit the positional direct-fire report per
+  accepted authoritative shot (the oracle mixer submission the helicopter
+  class-0 path lacks), so the correct ownship report already arrives with
+  the world stream; the feedback voice would double every shot, and both
+  its cadence window and its staged sample come from the aircraft fallback
+  profile rather than the ground roster.
 
 ## 7. Server mission construction
 
@@ -575,8 +582,14 @@ verified mission bundle bytes the client uses:
   STARTPOS slots with `mp_spawn_pose` deconfliction and the per-player
   common-init RNG draws.
 - `init_player_slots` installs the per-slot lanes; each roster entry's
-  `LoadoutSelection` is applied through `set_player_slot_loadout` before
-  tick 0 in roster slot order, matching client launch order.
+  `LoadoutSelection` is applied before tick 0 in roster slot order,
+  matching client launch order. Aircraft lanes apply through
+  `set_player_slot_loadout`; ground lanes compose through the same
+  deterministic roster-table resolver as single-player construction
+  (`cg_mission_build::ground_stores`), so the lobby byte counts overwrite
+  only the families the vehicle's hardpoint fit allows and vehicles
+  without a loadout profile keep their roster stores regardless of the
+  bytes.
 - Lobby modifiers resolve identically to the client: `ammo_multiplier`,
   damage scales, `infinite_ammo`, `invulnerable_players`,
   `gameplay_tuning`, and the `enhanced_rockets`/`enhanced_cannon`/

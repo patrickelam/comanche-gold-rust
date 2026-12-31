@@ -795,6 +795,7 @@ impl NetSession {
                     sample.continuous_frontier,
                     sample.edge_frontier,
                     environment,
+                    sample.ground_seed,
                 );
                 report.rebase_micros = rebase_start.elapsed().as_micros() as u64;
                 // Attribution trace for significant corrections. Half a
@@ -1005,6 +1006,7 @@ mod tests {
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
             platform: cg_core::PlayerPlatform::COMANCHE,
+            ground_lock_active: false,
         };
         const PACKET_COUNT: u64 = 12;
         let repeated_event = cg_netproto::WorldEvent {
@@ -1124,6 +1126,7 @@ mod tests {
             enhanced_rockets: false,
             vehicle: cg_core::VehicleProfile::COMANCHE,
             platform: cg_core::PlayerPlatform::COMANCHE,
+            ground_lock_active: false,
         };
         let event = cg_netproto::WorldEvent {
             event_id: 55,

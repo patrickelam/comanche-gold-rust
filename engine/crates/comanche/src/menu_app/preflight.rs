@@ -398,6 +398,12 @@ impl GameApp {
                         );
                     }
                 }
+                flow.loadout_atgm = definition.ground.is_some_and(|ground| {
+                    ground
+                        .weapons
+                        .iter()
+                        .any(|entry| entry.discharge == cg_core::GroundDischargeKind::Atgm)
+                });
                 // The loadout follows the platform fit: switching to a
                 // fixed-geometry helicopter drops any external stores and
                 // closes the EFAMS boundary exactly like the oracle toggle,

@@ -30,7 +30,7 @@ The retail executable is used only as a behavior reference during development. I
 - GPU renderer enabled by default for interactive presentation, with byte-faithful CPU Original and higher-precision CPU Enhanced software modes.
 - Higher internal resolutions, window scaling, configurable keyboard controls, and gamepad support.
 - Optional tuning for health, ammo, detection range, weapon availability, and enemy density.
-- Optional gameplay enhancements for the cannon, rockets, Hellfires, and flyable aircraft roster.
+- Optional gameplay enhancements for the cannon, rockets, Hellfires, and combined aircraft/ground-vehicle roster.
 - Server-authoritative multiplayer with browser-managed co-op lobbies.
 - Browser-based mission editor with validation, map previews, retail-mission cloning, packaging, and Model Context Protocol (MCP) automation.
 - Headless rendering, replay, diagnostics, and game-format inspection tools.
@@ -42,11 +42,15 @@ The Options → Enhancements menu exposes gameplay modifiers. Weapon enhancement
 - **Enhanced Cannon:** leads moving targets and raises the ballistic aim just enough to clear terrain.
 - **Enhanced Rockets:** adds rail-aware launch corrections, an I-beam solution cue, weak target tracking, and every-tick collision checks.
 - **Enhanced Hellfires:** gives normal Hellfires GPS/Sidewinder fire-and-forget guidance.
-- **Aircraft Selection:** toggles the extra flyable helicopters. On by default in single player; off restores the stock all-Comanche campaign. Multiplayer uses the lobby permission.
+- **Aircraft Selection:** toggles the extra flyable helicopters and experimental driveable ground vehicles. On by default in single player; off restores the stock all-Comanche campaign. Multiplayer uses the lobby permission.
 
 ### Flyable helicopter roster
 
 You can fly more than the RAH-66 Comanche. The preflight loadout flow offers ten additional helicopters: AH-64D Apache Longbow, MH-60L Black Hawk, SA-342 Gazelle, Mi-28 Havoc, Mi-24 Hind, Mi-8MTV Hip, Denel Rooivalk, AH-1W Super Cobra, Eurocopter Tiger, and Ka-50 Werewolf. Each airframe has its own handling, sensors, gun traverse, weapons capacity, hardpoint layout, and cockpit. Multiplayer hosts choose whether players can use the expanded roster.
+
+### Experimental ground vehicles
+
+The same roster includes fifteen player-driven ground vehicles: BRDM-2, BMP-2, T-80, T-90, M1A2 Abrams, M3 Bradley, WZ551, HMMWV, ZSU-23-4, 2S6M Tunguska, SA-8 Gecko, SA-9 Gaskin, SA-13 Gopher, M109 Howitzer, and M35 Truck. Driving is manual, with distinct wheeled and tracked behavior, true reverse, articulated turrets, per-vehicle weapons and gunsights, collision, death/respawn, and mixed-platform multiplayer support. This is an experimental fun feature rather than a balanced combined-arms simulation; missions remain designed around helicopter speed and altitude.
 
 <p>
   <img src="docs/screenshots/helicopter-stats.svg" alt="Helicopter balance dashboard comparing flyable aircraft profiles" width="100%">

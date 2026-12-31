@@ -94,6 +94,34 @@ Collective presets are persistent lever positions. Digit keys do not nudge the l
 
 The momentary-down input wins if both momentary endpoints are held.
 
+## Ground vehicles
+
+Player-driven ground vehicles use arcade driving actions rather than helicopter cyclic and collective semantics. The arrow-key defaults intentionally overlap the cyclic defaults because the two control schemes apply to different platform types.
+
+| Action | Default | Meaning |
+|---|---|---|
+| `vehicle_forward` | `Up,Numpad8` | forward throttle while held |
+| `vehicle_reverse` | `Down,Numpad2` | reverse throttle while held |
+| `vehicle_steer_left` | `Left,Numpad4` | steer left |
+| `vehicle_steer_right` | `Right,Numpad6` | steer right |
+| `vehicle_brake` | `LeftShift` | brake while held |
+
+`[vehicle] invert_reverse_steering` defaults to `true`, flipping the steering demand while backing up so reverse driving keeps car-like controls. Set it to `false` for raw transmission-style steering that always turns the same way.
+
+## Ground turrets
+
+Armed ground vehicles slew their turrets with manual input. Without a target lock the inputs steer the turret absolutely. With a lock they write persistent trim over the fire-control baseline; changing target, breaking lock, or using recenter clears the trim, and losing lock leaves the turret at its current aim rather than snapping back.
+
+| Action | Default | Meaning |
+|---|---|---|
+| `turret_left` | `J` | slew/trim turret left |
+| `turret_right` | `L` | slew/trim turret right |
+| `turret_up` | `I` | elevate/trim turret |
+| `turret_down` | `K` | depress/trim turret |
+| `turret_recenter` | `T` | clear trim or walk an unlocked turret toward center |
+
+These defaults overlap helicopter flight-system keys that have no meaning on a ground platform. `turret_recenter` also shares the multiplayer respawn key, which is meaningful only while dead.
+
 ## Flight systems
 
 | Action | Default | Meaning |
@@ -204,6 +232,7 @@ When the Team Mate View or External Team Mate mode (bytes 10/11) is in the list,
 | `optical_zoom_in` | `Semicolon` | optical/TADS zoom in |
 | `optical_zoom_out` | `Quote` | optical/TADS zoom out |
 | `zoom_fine` | `RightShift` | fine zoom step |
+| `zoom_preset_step` | unbound | step through `[zoom] zoom_presets` |
 | `mfd_zoom_in` | `Period` | MFD zoom in |
 | `mfd_zoom_out` | `Comma` | MFD zoom out |
 | `hud_detail` | `D` | cycle HUD detail |
@@ -211,6 +240,8 @@ When the Team Mate View or External Team Mate mode (bytes 10/11) is in the list,
 | `map_detail` | `I` | cycle map detail |
 | `help_overlay` | `Slash` | help overlay |
 | `team_mate_orders` | `M` | open/cancel wingman orders |
+
+`[zoom] zoom_presets` is a comma-separated list of magnification percentages of the selected platform's gunsight cap: `0` is unzoomed and `100` is that platform's maximum. Entries sort ascending, so `0,100` toggles directly between the endpoints and `0,50,100` adds a halfway stop.
 
 While the wingman-order modal is open, digits 1 through 8 select orders instead of collective detents: Follow and Engage, Engage Air, Engage Ground, Follow and Evade, Scout Ahead, Cover Me, Stay Here, and Patrol Base.
 

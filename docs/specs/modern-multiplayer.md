@@ -52,8 +52,7 @@ predict only their own airframe.
   naming both revisions, and `JOIN_ACCEPT` echoes the server codec for the
   client to verify. `MODERN_CODEC_VERSION` is also carried in every modern
   state message; a post-negotiation decode mismatch is corrupt or hostile
-  traffic rather than a supported peer configuration. The current version
-  is 7; version 7 lane entries add multi-cannon servo command/state lanes.
+  traffic rather than a supported peer configuration.
 - `PROTO_VERSION` has one shared definition in `cg-netproto`; client and
   server do not maintain independent copies.
 - Epochs use the existing lobby epoch counter. Entity identity is always
@@ -505,9 +504,9 @@ object-generation inconsistency, decode failure, or reconnect.
   dynamics, and both applied-input frontiers must all describe the SAME
   authoritative server tick and object generation. To make such samples
   exist, every lane snapshot carries its `continuous_input_seq_applied` and
-  `newest_edge_seq_applied` frontiers in the lane wire state itself (wire
-  codec version 3); the client pairs the lane entry with the object entry
-  at exactly the lane's server tick. Heartbeat player objects are never
+  `newest_edge_seq_applied` frontiers in the lane wire state itself; the
+  client pairs the lane entry with the object entry at exactly the lane's
+  server tick. Heartbeat player objects are never
   suppressed server-side, and lane-priority fragments carry their changed
   lanes' player objects at the same tick for this purpose. A missing
   exact-tick object entry therefore means its datagram was lost; prediction

@@ -109,6 +109,29 @@ struct HttpResp {
     set_cookie: Option<String>,
 }
 
+/// Whether the buffered response already contains the complete head and
+/// content-length-delimited body. The loopback server can close the socket
+/// with a reset after the final byte on some platforms; a complete response
+/// remains valid even when the close is not a graceful EOF.
+fn complete_http_response(bytes: &[u8]) -> bool {
+    let Some(head_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&bytes[..head_end]);
+    let Some(content_length) = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim().eq_ignore_ascii_case("content-length"))
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+    else {
+        return false;
+    };
+    bytes.len() >= head_end + 4 + content_length
+}
+
 impl Http {
     fn new(host: &str) -> Http {
         Http { host: host.to_string(), cookie: None }
@@ -146,9 +169,20 @@ impl Http {
         stream.write_all(request_head.as_bytes()).unwrap();
         stream.write_all(&body_bytes).unwrap();
         let mut response_bytes = Vec::new();
-        stream
-            .read_to_end(&mut response_bytes)
-            .unwrap_or_else(|error| panic!("{method} {path} response read failed: {error}"));
+        let mut read_buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(count) => {
+                    response_bytes.extend_from_slice(&read_buf[..count]);
+                    if complete_http_response(&response_bytes) {
+                        break;
+                    }
+                }
+                Err(_) if complete_http_response(&response_bytes) => break,
+                Err(error) => panic!("{method} {path} response read failed: {error}"),
+            }
+        }
         let text = String::from_utf8_lossy(&response_bytes).to_string();
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         let status: u16 = head

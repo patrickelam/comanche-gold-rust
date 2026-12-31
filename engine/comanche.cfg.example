@@ -403,8 +403,9 @@ rocket_burst_mode = 1x
 enhanced_cannon = false
 # Hellfires use fire-and-forget guidance after launch. Default: false
 enhanced_hellfires = false
-# Allow flying the roster's other helicopters in singleplayer missions.
-# false restores the original always-a-Comanche campaign. Default: true
+# Allow selecting the roster's other helicopters and experimental ground
+# vehicles in singleplayer missions. false restores the original
+# always-a-Comanche campaign. Default: true
 allow_aircraft_selection = true
 
 [gameplay-tuning]

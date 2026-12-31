@@ -732,7 +732,7 @@ error visible at modern pixel scales.
 
 ## CPU Enhanced presentation mode
 
-`[enhancements] renderer = cpu-enhanced` is a presentation-only software
+`[video] renderer = cpu-enhanced` is a presentation-only software
 renderer variant. CPU Original remains the canonical oracle implementation:
 it keeps the direct byte-decoded rolled terrain/object/cloud ray seeds and
 all of the quantization behavior described above. CPU Enhanced keeps the

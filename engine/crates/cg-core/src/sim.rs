@@ -329,6 +329,10 @@ pub struct SimInputs {
     /// Edge-triggered landing-gear actuator command (oracle G key, control
     /// byte 6 bit 0x01 for that tick).
     pub gear_toggle: bool,
+    /// Input-owned altitude-lock/external-target level (oracle control byte
+    /// 6 bit 0x10). Unlike the Vertical Stabilizer configuration bit 0x20,
+    /// this is live mapper state sampled with the input generation.
+    pub altitude_lock: bool,
     /// Edge-triggered weapon-bay/stores actuator command (oracle F/backslash,
     /// control byte 6 bit 0x04 for that tick).
     pub stores_toggle: bool,
@@ -3494,6 +3498,7 @@ impl Sim {
                             is_player,
                             flight.as_ref().unwrap(),
                             inputs.flight,
+                            inputs.altitude_lock,
                             oracle_input,
                             inputs.gear_toggle,
                             inputs.rotor_toggle,

@@ -1063,6 +1063,7 @@ impl Sim {
                             true,
                             flight,
                             inputs.flight,
+                            inputs.altitude_lock,
                             oracle_input,
                             inputs.gear_toggle,
                             inputs.rotor_toggle,

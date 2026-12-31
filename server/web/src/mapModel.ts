@@ -57,6 +57,8 @@ export const UNIT_COLORS: Record<string, [string, string]> = {
   other: ["#dcdcdc", "#fafafa"],
 };
 
+export const START_POSITION_COLOR = "#16995f";
+
 /** Retail moving-map pen colors, byte-decoded from the oracle's standard
  *  color table (`comanche/src/mission_session/mfd_tads.rs` +
  *  `comanche/src/mfd.rs::draw_map_objects`): hostile objects scan red,
@@ -172,6 +174,23 @@ export const placementCategory = (
   placement: Placement,
 ): string => catalogUnitFor(missionDoc, units, placement.type_index)?.category ?? "other";
 
+export const startPositionSlots = (
+  missionDoc: MissionDocument | null | undefined,
+  units: CatalogUnit[],
+): Map<number, number> => {
+  const slots = new Map<number, number>();
+  let count = 0;
+  for (const placement of missionDoc?.placements ?? []) {
+    const catalogUnit = catalogUnitFor(missionDoc, units, placement.type_index);
+    const typeStem = missionDoc?.ai_types[placement.type_index] ?? "";
+    if (catalogUnit?.move_verb.toUpperCase() === "EDIT" || typeStem.toUpperCase() === "STARTPOS") {
+      count += 1;
+      slots.set(placement.id, count);
+    }
+  }
+  return slots;
+};
+
 /** Oracle `.POS` player-count gate: tier 0 is the always-loaded segment,
  *  tier 1 is added for two players, tier 2 for three, and so on through
  *  the ten-player table. Counts outside the supported table clamp to its
@@ -195,6 +214,7 @@ export function buildMissionUnits(
     onPlaced?: (placementId: number, worldX: number, worldY: number) => void;
   },
 ): MapUnitT[] {
+  const startSlots = startPositionSlots(missionDoc, units);
   return (missionDoc?.placements ?? [])
     .filter((placement) => opts?.playerCount == null || placementLoadsForPlayerCount(placement, opts.playerCount))
     .filter((placement) => !opts?.includeCategory || opts.includeCategory(placementCategory(missionDoc, units, placement)))
@@ -223,14 +243,17 @@ export function buildMissionUnits(
       const isPlayerAsset =
         placement.type_index === 0 || catalogUnit?.stem.toUpperCase() === "PLAYER";
       const isWingmanAsset = team === "blue" && catalogUnit?.move_verb.toUpperCase() === "WING";
+      const startSlot = startSlots.get(placement.id);
       return {
         id: placement.id,
         x: cellX,
         y: cellY,
         yaw: placement.yaw,
-        label: `${missionDoc?.ai_types[placement.type_index] ?? "?"} #${placement.id}${groupLabel}`,
+        label: startSlot != null
+          ? `Start Position ${startSlot} · ${missionDoc?.ai_types[placement.type_index] ?? "?"} #${placement.id}${groupLabel}`
+          : `${missionDoc?.ai_types[placement.type_index] ?? "?"} #${placement.id}${groupLabel}`,
         kind: category,
-        color: isPlayerAsset || isWingmanAsset ? MAP_PEN.friendly : teamPenColor(team),
+        color: startSlot != null ? START_POSITION_COLOR : isPlayerAsset || isWingmanAsset ? MAP_PEN.friendly : teamPenColor(team),
         outline,
         icon: glyph,
         maskIcon: glyph !== undefined,

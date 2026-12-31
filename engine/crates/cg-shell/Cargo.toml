@@ -5,8 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-pixels = "0.15.0"
-winit = "0.30.12"
+pixels = "0.17.2"
+winit = "0.30.13"
+# winit's browser backend schedules with `web_time::Instant` rather than
+# std's (which panics on wasm32-unknown-unknown). Using the same type on
+# every target keeps one code path: web-time is a zero-cost re-export of
+# the standard clock on native platforms.
+web-time = "1.1"
+
+# GPU device creation is promise-based in the browser: the pixels builder
+# only exposes `build_async` there, and completion must be awaited without
+# blocking the event loop. web-sys/wasm-bindgen back the owned-canvas
+# window setup - winit's web backend reports a zero surface size until the
+# first resize when it improvises its own canvas, so the shell binds a
+# explicitly sized page canvas instead.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+wasm-bindgen = "=0.2.130"
+web-sys = { version = "=0.3.107", features = ["Document", "Element", "HtmlCanvasElement", "Location", "Window"] }
 
 # gilrs has two mutually exclusive Windows backends: `wgi` (its default, based
 # on the WinRT Windows.Gaming.Input API) and `xinput`. WinRT does not exist on
@@ -16,9 +32,20 @@ winit = "0.30.12"
 # selects the xinput backend (which also loads XInput dynamically, so it adds
 # no import-table entries of its own); every other target keeps wgi.
 [target.'cfg(not(all(target_os = "windows", target_vendor = "win7")))'.dependencies]
-gilrs = "0.11.0"
+gilrs = "0.11.2"
 gilrs-core = "0.6.8"
 
+# The Windows 7 build supplements gilrs/XInput with a DirectInput 8 backend
+# for the legacy HID joysticks and HOTAS devices XInput cannot see.
+# DirectInput 8 is an in-box Windows 7 component, so the windows crate
+# dependency adds imports only from libraries that already ship with the
+# operating system. Version 0.52 is shared with the rest of the dependency
+# graph so no second windows crate lineage enters the build.
 [target.'cfg(all(target_os = "windows", target_vendor = "win7"))'.dependencies]
-gilrs = { version = "0.11.0", default-features = false, features = ["xinput"] }
+gilrs = { version = "0.11.2", default-features = false, features = ["xinput"] }
 gilrs-core = { version = "0.6.8", default-features = false, features = ["xinput"] }
+windows = { version = "0.52.0", features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

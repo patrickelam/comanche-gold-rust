@@ -13,6 +13,7 @@ members = [
     "crates/cg-harness",
     "crates/cg-tools",
     "crates/comanche",
+    "crates/comanche-web",
 ]
 
 [workspace.package]

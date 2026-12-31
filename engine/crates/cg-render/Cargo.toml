@@ -7,6 +7,10 @@ license.workspace = true
 [dependencies]
 cg-asset = { path = "../cg-asset" }
 cg-mission = { path = "../cg-mission" }
+# Render-timing instrumentation: web-time re-exports the std clock on
+# native and uses performance.now() in the browser, where std Instant
+# panics at runtime.
+web-time = "1.1"
 
 [features]
 march-counters = []

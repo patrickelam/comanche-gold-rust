@@ -22,6 +22,7 @@ RENDER = ENGINE / "cg-render" / "src"
 MISSION_BUILD = ENGINE / "cg-mission-build" / "src"
 SHELL = ENGINE / "cg-shell" / "src"
 COMANCHE_MAIN = ENGINE / "comanche" / "src" / "main.rs"
+COMANCHE_LIB = ENGINE / "comanche" / "src" / "lib.rs"
 COMANCHE_REPLAY_RUNNER = ENGINE / "comanche" / "src" / "replay_runner.rs"
 CG_HARNESS_REC_ARTIFACT = ENGINE / "cg-harness" / "src" / "rec_artifact.rs"
 CG_TOOLS_MANIFEST = ENGINE / "cg-tools" / "Cargo.toml"
@@ -163,6 +164,11 @@ def check_comanche_host_shape() -> None:
         failures.append("engine/crates/comanche/src/main.rs is missing")
         return
     text = COMANCHE_MAIN.read_text(encoding="utf-8")
+    module_declarations = text
+    declaration_owner = "main.rs"
+    if COMANCHE_LIB.exists():
+        module_declarations += "\n" + COMANCHE_LIB.read_text(encoding="utf-8")
+        declaration_owner = "main.rs or lib.rs"
     for module in (
         "asset_stack",
         "cli_config",
@@ -178,8 +184,8 @@ def check_comanche_host_shape() -> None:
         "replay_runner",
         "session_tests",
     ):
-        if f"mod {module};" not in text:
-            failures.append(f"comanche main.rs does not declare extracted host module `{module}`")
+        if not re.search(rf"(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(module)}\s*;", module_declarations):
+            failures.append(f"comanche {declaration_owner} does not declare extracted host module `{module}`")
     if "impl FrameSource for MissionSession" in text:
         failures.append("comanche main.rs contains the MissionSession FrameSource implementation; keep it in mission_session.rs")
     if len(text.splitlines()) > 400:

@@ -10,7 +10,7 @@ Mainline builds are published as [GitHub Releases](https://github.com/patrickela
 
 The experimental Windows 7 package targets Windows 7 SP1 x64 with two limitations:
 
-- Gamepad support is limited to XInput (Xbox-compatible) controllers. HID joysticks and HOTAS devices are not visible to this build, because the `Windows.Gaming.Input` backend used on newer Windows versions does not exist on Windows 7.
+- Gamepads and joysticks are read through XInput and DirectInput 8 rather than the `Windows.Gaming.Input` backend used on newer Windows versions, which does not exist on Windows 7. Xbox-compatible controllers work as elsewhere; HID joysticks and HOTAS devices bind as raw physical elements only (see `docs/joystick-setup.md`), with no standard gamepad face mapping.
 - DirectX 12 does not exist on Windows 7, so graphics presentation relies on the remaining backends. GPU vendor drivers with OpenGL or Vulkan support are required; the drivers that ship with Windows 7 itself are not sufficient.
 
 The dedicated server is published as a Linux x86-64 Docker image at `ghcr.io/patrickelam/comanche-gold-rust/cg-server`. Each release is tagged by version, and `latest` follows the newest mainline release.

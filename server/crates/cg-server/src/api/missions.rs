@@ -77,6 +77,9 @@ pub(super) async fn create_mission(State(state): State<S>, Json(body): Json<NewM
         doc
     };
     let mut doc = doc;
+    if let Some(stem) = &body.stem {
+        doc.stem = stem.to_ascii_uppercase();
+    }
     if let Some(title) = &body.title {
         doc.title = title.clone();
     }
@@ -361,20 +364,50 @@ pub(super) async fn validate(
     Json(serde_json::to_value(&report).unwrap_or_default()).into_response()
 }
 
+/// Download filename for a mission export: `<STEM> - <title>.<ext>`. The
+/// title is freeform user text, so characters that are unsafe in a header
+/// value or a Windows/macOS/Linux filename are blanked out, whitespace is
+/// collapsed, and trailing dots are dropped. Falls back to the bare stem
+/// when the title is empty or just repeats the stem.
+fn download_filename(doc: &MissionDocument, ext: &str) -> String {
+    let stem = doc.stem.to_ascii_uppercase();
+    let sanitized: String = doc
+        .title
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let title = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title.trim_end_matches('.').trim();
+    if title.is_empty() || title.eq_ignore_ascii_case(&stem) {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem} - {title}.{ext}")
+    }
+}
+
 pub(super) async fn export_zip(State(state): State<S>, AxumPath(mission_ref): AxumPath<String>) -> Response {
     let doc = match mission_or_404(&state, &mission_ref) {
         Ok(doc) => doc,
         Err(response) => return response,
     };
     match cg_mission_edit::export_zip(&doc) {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/zip"),
-                (header::CONTENT_DISPOSITION, "attachment; filename=\"mission.zip\""),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let filename = download_filename(&doc, "zip");
+            (
+                [
+                    (header::CONTENT_TYPE, "application/zip".to_string()),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         Err(error) => err(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
     }
 }
@@ -385,14 +418,17 @@ pub(super) async fn export_pff(State(state): State<S>, AxumPath(mission_ref): Ax
         Err(response) => return response,
     };
     match cg_mission_edit::export_pff(&doc) {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CONTENT_DISPOSITION, "attachment; filename=\"mission.pff\""),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let filename = download_filename(&doc, "pff");
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         Err(error) => err(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 /// Headless frontend capture used by visual regression tooling. The capture
 /// renders one logical 320×200 indexed frame through the exact interactive
 /// GameApp paint path; it does not synthesize a separate test layout.
-pub(crate) fn capture_menu_frame(
+pub fn capture_menu_frame(
     assets: Vfs,
     game_dir: std::path::PathBuf,
     record_name: &str,
@@ -190,7 +190,7 @@ fn scale_frontend_capture(
 /// The oracle negotiates its frontend in the 640×480 menus video mode, so
 /// the dump reports and emits that geometry: the logical render stays
 /// 320×200 and is floor-sampled up for the corpus only.
-pub(crate) fn dump_frontend_corpus(assets: Vfs, game_dir: std::path::PathBuf, outdir: &str) {
+pub fn dump_frontend_corpus(assets: Vfs, game_dir: std::path::PathBuf, outdir: &str) {
     let dir = std::path::Path::new(outdir);
     std::fs::create_dir_all(dir).expect("create frontend dump dir");
     let mut app = GameApp::new(assets, game_dir);
@@ -255,7 +255,7 @@ pub(crate) fn dump_frontend_corpus(assets: Vfs, game_dir: std::path::PathBuf, ou
     println!("wrote {} screens -> {outdir}", screens.len());
 }
 
-pub(crate) fn menu(assets: Vfs, game_dir: std::path::PathBuf) {
+pub fn menu(assets: Vfs, game_dir: std::path::PathBuf) {
     let mut app = GameApp::new(assets, game_dir);
     // Host extension on the interactive path only: the MAIN record gains
     // its `OPTS` Options row here, never inside `GameApp::new`, so the
@@ -265,7 +265,9 @@ pub(crate) fn menu(assets: Vfs, game_dir: std::path::PathBuf) {
     if let Some(tables) = app.mnu.as_mut() {
         fontmgr::inject_options_row(tables);
     }
-    app.menu_audio = rodio::OutputStream::try_default().ok();
+    app.menu_audio = rodio::OutputStream::try_default()
+        .map_err(|error| eprintln!("menu audio output stream unavailable: {error}"))
+        .ok();
     app.start_menu_music();
     // The menu framebuffer intentionally remains the oracle logical 320×200
     // surface, but that logical size is not a window-size preference. Open at

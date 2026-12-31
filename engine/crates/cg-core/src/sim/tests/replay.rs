@@ -120,6 +120,42 @@ fn replay_control_frame_bypasses_assist_processing() {
 }
 
 #[test]
+fn semantic_altitude_lock_matches_packed_control_physics() {
+    let make_sim = || {
+        let mut sim = Sim::new();
+        sim.flight = Some(flat_flight_services());
+        spawn_player(&mut sim);
+        let player_id = sim.player.unwrap();
+        let player = sim.objects.get_mut(player_id).unwrap();
+        player.dynamics.external_altitude_target = 0x100000;
+        player.dynamics.agl = 0;
+        player.dynamics.agl_prev = 0;
+        player.dynamics.agl_prev2 = 0;
+        sim
+    };
+
+    let mut live_sim = make_sim();
+    live_sim.step(&SimInputs {
+        flight: FlightInput { collective: 0x200, ..FlightInput::default() },
+        altitude_lock: true,
+        ..SimInputs::default()
+    });
+
+    let mut replay_sim = make_sim();
+    // Easy mode forces byte6 bits 0x20/0x40 in the live mapper; byte 7's
+    // Advanced-response bit is clear in both frames.
+    let packed = crate::replay::OracleControlFrame::new([0, 0, 0, 0x80, 0, 0, 0x70, 0]);
+    replay_sim.step(&SimInputs { oracle_control: Some(packed), ..SimInputs::default() });
+
+    let live = live_sim.objects.get(live_sim.player.unwrap()).unwrap();
+    let replay = replay_sim.objects.get(replay_sim.player.unwrap()).unwrap();
+    assert_eq!(live.dynamics.target, 0x100000);
+    assert_eq!(live.dynamics.target, replay.dynamics.target);
+    assert_eq!(live.dynamics.collective_eff, replay.dynamics.collective_eff);
+    assert_eq!(live.dynamics.collective_eff, 0xff);
+}
+
+#[test]
 fn replay_special_command_updates_external_target_without_axis_confusion() {
     let mut sim = Sim::new();
     sim.flight = Some(flat_flight_services());

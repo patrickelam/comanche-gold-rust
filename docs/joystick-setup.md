@@ -2,7 +2,7 @@
 
 How to bind a joystick or HOTAS — walkthrough using a Logitech Extreme 3D Pro as the example. Read [controls.md](controls.md#gamepad) first for the binding model; this document is the practical recipe.
 
-Platform note: the experimental Windows 7 build does not support HID joysticks or HOTAS devices — it is limited to XInput (Xbox-compatible) controllers, and this walkthrough does not apply to it. Use the Windows 10+ package for joystick and HOTAS support.
+Platform note: on the experimental Windows 7 build, joysticks and HOTAS devices are read through DirectInput 8 and this walkthrough applies as written, with one difference — a POV hat has no axis or button index of its own, so each hat appears as four extra buttons (`up`/`down`/`left`/`right`) numbered after the device's physical buttons, with diagonals pressing both adjacent directions at once. XInput (Xbox-compatible) controllers behave the same as on newer Windows.
 
 ## The short version
 
@@ -68,7 +68,7 @@ view_cycle_next = sdl:b5
 
 Notes:
 
-- `device` is a case-insensitive substring of the probe's reported name — use whatever `device 0: ...` printed. Restart the game after changing it.
+- `device` is a case-insensitive substring of the probe's reported name — use whatever `device 0: ...` printed. Options → Controls → Input Device selects a connected device and applies it immediately; restart the game after changing the key by hand while it is running.
 - Comma-separated tokens are alternatives. On axis lines the first source deflected past the deadzone wins, so the same config works on a gamepad (`gamepad:` names) and the joystick (`sdl:` indexes); on action lines every token is simply an additional input for that function. A pure-joystick setup can drop the `gamepad:` alternatives.
 - Stick axes are normalized −1..1 around centre. A non-centering throttle reads −1 at one end of travel and +1 at the other, and the position-style collective lever maps that onto its full range — rest at either end is a valid lever position.
 - The remaining buttons bind exactly the same way on their action lines: `menu_accept = Enter,sdl:b1`, `mission_exit = Escape,sdl:b7`, and so on. Anything you don't bind does nothing — there are no compiled defaults.
@@ -79,7 +79,7 @@ Every tuning key below is also editable in the menu on the Options → Controls 
 
 - Throttle direction backwards: `invert_collective = true` (the Reverse Collective row).
 - Throttle reaches the extremes early or not at all: `collective_endpoint_margin_percent = 5` saturates the outer lever travel (the Endpoint Margin row).
-- Axis direction wrong on the cyclic or pedals: flip the Reverse rows on the Options → Controls page (the shared `[controls] invert_*` keys). The `[controls] pad_invert_pitch` / `pad_invert_roll` / `pad_invert_yaw` keys remain as hand-edit overrides for hardware whose physical travel disagrees with every other input.
+- Axis direction wrong on the cyclic or pedals: flip the Reverse rows on the Options → Controls page (the shared `[controls] invert_*` keys) when every input device should reverse. Use the Pad Reverse rows instead when only the joystick or gamepad disagrees; they write the `[controls] pad_invert_pitch` / `pad_invert_roll` / `pad_invert_yaw` tri-state keys as Follow Shared, Normal, or Reversed.
 - Axes too twitchy or too dull near centre: `deadzone_percent` and the sensitivity rows.
 
 ## How collective ownership works
@@ -89,7 +89,7 @@ A configured `collective_axis` is authoritative: every tick its position sets th
 ## Troubleshooting
 
 - **Nothing on the device works**: check the probe sees it at all (a `device N:` block with nonzero counts). If the probe prints "No gamepad is connected yet; waiting for one...", Windows/gilrs isn't seeing the stick — check `joy.cpl` and Device Manager.
-- **Probe sees it but the game doesn't**: the `device` string doesn't match, or the game wasn't restarted after editing.
+- **Probe sees it but the game doesn't**: the `device` string doesn't match, or a hand edit made while the game was running has not been reloaded. Choosing the device through Options → Controls applies immediately.
 - **Events print in the probe but not in game, for one control**: the binding token doesn't match the probed index — `sdl:a3` is axis 3 exactly as probed, no renumbering.
 - **The probe exits before you finish**: run it with no number so it waits for `Ctrl+C`.
 - **Collective pinned at one end with the throttle centered**: a throttle bound through a gamepad-style stick element (`gamepad:right_y`) reads −1..1 and rests at centre = half lever; that's correct for a stick but wrong-feeling for a throttle. Bind the physical axis (`sdl:aN`) or use `invert_collective` / the endpoint margin to taste.

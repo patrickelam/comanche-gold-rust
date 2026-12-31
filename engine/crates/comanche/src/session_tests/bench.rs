@@ -39,7 +39,7 @@ fn bench_render_adaptive_overscan_1280x800() {
     for &roll in &[0u32, 0x1100_0000, 0x2200_0000] {
         session.view.roll = roll as i32;
         session.render(&mut indexed);
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         for _ in 0..reps {
             session.render(&mut indexed);
         }
@@ -195,7 +195,7 @@ fn measure_presentation_case(
     let mut indexed = vec![0u8; width * height];
     session.render(&mut indexed);
     let reps = 8;
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     for _ in 0..reps {
         session.render(&mut indexed);
     }
@@ -231,7 +231,7 @@ fn presentation_lookup_and_copy_microbench(session: &MissionSession) {
     let occupied_slots = std::hint::black_box(&occupied_slots);
     let reps = 2000;
     let mut probe = 0usize;
-    let linear_start = std::time::Instant::now();
+    let linear_start = web_time::Instant::now();
     for _ in 0..reps {
         let mut accumulator = 0usize;
         // The production consumers are the moving-map and radar object scans,
@@ -248,7 +248,7 @@ fn presentation_lookup_and_copy_microbench(session: &MissionSession) {
         probe = probe.wrapping_add(accumulator);
     }
     let linear_per = linear_start.elapsed().as_secs_f64() / reps as f64;
-    let indexed_start = std::time::Instant::now();
+    let indexed_start = web_time::Instant::now();
     for _ in 0..reps {
         let lookup = first_object_binding_indices_by_slot(object_models);
         let mut accumulator = 0usize;
@@ -268,14 +268,14 @@ fn presentation_lookup_and_copy_microbench(session: &MissionSession) {
     let source = vec![0x5au8; buffer_len];
     let copy_reps = 200;
     let mut copy_probe = 0usize;
-    let clone_start = std::time::Instant::now();
+    let clone_start = web_time::Instant::now();
     for _ in 0..copy_reps {
         let copied = std::hint::black_box(source.clone());
         copy_probe = copy_probe.wrapping_add(copied[buffer_len / 2] as usize);
     }
     let clone_per = clone_start.elapsed().as_secs_f64() / copy_reps as f64;
     let mut scratch = Vec::with_capacity(buffer_len);
-    let scratch_start = std::time::Instant::now();
+    let scratch_start = web_time::Instant::now();
     for _ in 0..copy_reps {
         scratch.clear();
         scratch.extend_from_slice(std::hint::black_box(&source));
@@ -360,7 +360,7 @@ fn bench_render_c1m4_1280x800() {
     session.render(&mut indexed);
     let reps = 5;
     cg_render::voxel::reset_negative_mip_cache_stats();
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     for _ in 0..reps {
         session.render(&mut indexed);
     }
@@ -422,7 +422,7 @@ fn bench_render_c1m4_1900x1200() {
     session.render(&mut indexed);
     let reps = 5;
     cg_render::voxel::reset_negative_mip_cache_stats();
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     for _ in 0..reps {
         session.render(&mut indexed);
     }

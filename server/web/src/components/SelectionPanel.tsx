@@ -4,7 +4,7 @@
 // control/state, tier gate).
 
 import { useState } from "react";
-import { TEAM_META, effectiveTeam, type TeamSide } from "../mapModel";
+import { TEAM_META, effectiveTeam, startPositionSlots, type TeamSide } from "../mapModel";
 import {
   TEAM_OVERRIDE_BOTH,
   TEAM_OVERRIDE_ENEMY,
@@ -102,6 +102,7 @@ export function SelectionPanel({
   const team = effectiveTeam(placement, catalogUnit);
   // What "inherit .AI" resolves to for this unit type.
   const inherited = catalogUnit ? effectiveTeam({ team_bits: 0 }, catalogUnit) : "neutral";
+  const startSlot = startPositionSlots(doc, units).get(placement.id);
   const { group, ordinal } = decodeRouteByte(placement.route);
   const parseNumber = (text: string) => (Number.isFinite(Number(text)) ? Number(text) : 0);
   const rowClass = "flex items-center justify-between gap-2";
@@ -110,9 +111,14 @@ export function SelectionPanel({
   return (
     <div className="space-y-1.5">
       <div className="font-semibold">
-        #{placement.id} {typeStem}
+        {startSlot != null ? `Start Position ${startSlot} · ` : ""}#{placement.id} {typeStem}
         {teamBadge(team)}
       </div>
+      {startSlot != null && (
+        <div className="rounded border border-emerald-900 bg-emerald-950/40 px-1.5 py-1 text-[11px] text-emerald-300">
+          spawn order {startSlot} — solo and roster slot 1 use Start Position 1
+        </div>
+      )}
       {/* Live 3DO render — the "which gas tank is it" thumbnail. */}
       <PreviewImg
         key={typeStem}

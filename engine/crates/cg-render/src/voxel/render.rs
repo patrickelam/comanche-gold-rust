@@ -104,7 +104,7 @@ fn render_full_impl(
     mut pre_terrain: Option<&mut dyn FnMut(&mut Frame)>,
 ) -> VoxelRenderTiming {
     let mut timing = VoxelRenderTiming::default();
-    let setup_start = std::time::Instant::now();
+    let setup_start = web_time::Instant::now();
     let width = frame.width as i64;
     let height = frame.height as i64;
     let projection_width = if params.projection_width > 0 {
@@ -1276,22 +1276,22 @@ fn render_full_impl(
     // high/low splitting remains the caller's compositor responsibility.
     if let Some(clouds) = clouds.filter(|layer| layer.altitude != 0) {
         if camera.alt < clouds.altitude as i64 {
-            let cloud_start = std::time::Instant::now();
+            let cloud_start = web_time::Instant::now();
             render_cloud_plane_oracle(frame, clouds, camera, params, &projection, terrain_pitch_ca, parallel);
             timing.cloud_plane += cloud_start.elapsed();
-            let terrain_start = std::time::Instant::now();
+            let terrain_start = web_time::Instant::now();
             render_terrain_pass(frame, parallel);
             timing.terrain_march += terrain_start.elapsed();
         } else {
-            let terrain_start = std::time::Instant::now();
+            let terrain_start = web_time::Instant::now();
             render_terrain_pass(frame, parallel);
             timing.terrain_march += terrain_start.elapsed();
-            let cloud_start = std::time::Instant::now();
+            let cloud_start = web_time::Instant::now();
             render_cloud_plane_oracle(frame, clouds, camera, params, &projection, terrain_pitch_ca, parallel);
             timing.cloud_plane += cloud_start.elapsed();
         }
     } else {
-        let terrain_start = std::time::Instant::now();
+        let terrain_start = web_time::Instant::now();
         render_terrain_pass(frame, parallel);
         timing.terrain_march += terrain_start.elapsed();
     }

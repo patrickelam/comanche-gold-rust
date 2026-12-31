@@ -65,7 +65,7 @@ pub(crate) use view::*;
 /// simulation or canonical rendering.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FrameTimingAccum {
-    window_start: Option<std::time::Instant>,
+    window_start: Option<web_time::Instant>,
     frames: u32,
     advance: std::time::Duration,
     render: std::time::Duration,
@@ -80,7 +80,7 @@ pub(crate) struct FrameTimingAccum {
 
 impl FrameTimingAccum {
     pub(crate) fn record(&mut self, timing: cg_shell::PresentedFrameTiming) {
-        self.record_at(timing, std::time::Instant::now());
+        self.record_at(timing, web_time::Instant::now());
     }
 
     /// `now` is a parameter rather than a direct clock read so the windowing
@@ -88,7 +88,7 @@ impl FrameTimingAccum {
     pub(crate) fn record_at(
         &mut self,
         timing: cg_shell::PresentedFrameTiming,
-        now: std::time::Instant,
+        now: web_time::Instant,
     ) {
         let window_start = *self.window_start.get_or_insert(now);
         self.frames += 1;
@@ -387,13 +387,13 @@ pub(crate) struct MissionSession {
     /// Start of the publication/prediction quantum awaiting its
     /// rendered-frame completion. Diagnostic only; never read by simulation
     /// or protocol logic.
-    pub(crate) mp_input_visible_start: Option<std::time::Instant>,
+    pub(crate) mp_input_visible_start: Option<web_time::Instant>,
     pub(crate) mp_diag_input_visible_micros: u128,
     pub(crate) mp_diag_input_visible_max_micros: u128,
     pub(crate) mp_diag_input_visible_count: u64,
     /// Last completed presented-frame timestamp and aggregate inter-frame
     /// intervals for the same diagnostic window.
-    pub(crate) mp_last_frame_complete: Option<std::time::Instant>,
+    pub(crate) mp_last_frame_complete: Option<web_time::Instant>,
     pub(crate) mp_diag_frame_interval_micros: u128,
     pub(crate) mp_diag_frame_interval_max_micros: u128,
     pub(crate) mp_diag_frame_interval_count: u64,
@@ -587,7 +587,7 @@ pub(crate) struct MissionSession {
     /// `--fps` diagnostic readout state: presented-frame count in the
     /// current one-second window and the last completed measurement.
     pub(crate) show_fps: bool,
-    pub(crate) fps_window_start: std::time::Instant,
+    pub(crate) fps_window_start: web_time::Instant,
     pub(crate) fps_frames: u32,
     pub(crate) fps_value: u32,
     /// Shell-reported per-stage CPU frame timing: accumulation for the
@@ -1393,7 +1393,8 @@ impl FrameSource for MissionSession {
         // reader. The per-axis merge is the oracle's byte-decoded rule: the
         // keyboard value wins whenever nonzero, otherwise the gamepad axis.
         let axes = self.input_integrator.update(input, &self.keybinds);
-        let gamepad_axes_raw = input::gamepad_axes(&input.gamepad, &self.gamepad_settings);
+        let gamepad_axes_raw =
+            input::gamepad_axes(&input.gamepad, &self.gamepad_settings, &self.keybinds);
         let axes = FlightInput {
             pitch: input::merge_axis(axes.pitch, gamepad_axes_raw.pitch),
             roll: input::merge_axis(axes.roll, gamepad_axes_raw.roll),
@@ -1552,62 +1553,11 @@ impl FrameSource for MissionSession {
         }
         self.previous_mapper_collective = mapper_collective_byte;
 
-        // cg-core does not yet expose a live-input byte6-bit-0x10 channel.
-        // Reproduce its observable control result at the shell boundary: with
-        // the Vertical Stabilizer present, force the internal target to the
-        // external target and feed a neutral stick so ordinary stick deflection
-        // cannot perturb it; without the stabilizer, evaluate the byte-decoded
-        // feedback controller here and pass its collective byte through the
-        // manual path. The K/L command parameter itself is written into the
-        // same public dynamics field consumed by replay command 0x0d.
-        let mut output_collective_axis = collective_axis;
-        let stabilizer_present = if self.mission_config.player_slot_count != 0 {
-            // Networked sessions never step the startup sim, so its flight
-            // tuning is frozen mission-load configuration - including any
-            // dead pause-menu writes. The immutable mission config is the
-            // authoritative copy.
-            self.mission_config
-                .flight_tuning
-                .map(|tuning| {
-                    tuning.assists.vertical_stabilizer
-                        || tuning.flight_model == cg_core::FlightModel::Easy
-                })
-                .unwrap_or(true)
-        } else {
-            self.sim
-                .flight
-                .as_ref()
-                .map(|services| {
-                    services.tuning.assists.vertical_stabilizer
-                        || services.tuning.flight_model == cg_core::FlightModel::Easy
-                })
-                .unwrap_or(true)
-        };
-        if self.altitude_lock_active {
-            if stabilizer_present {
-                if let Some(player) = self.sim.player.and_then(|id| self.sim.objects.get_mut(id)) {
-                    player.dynamics.target = player.dynamics.external_altitude_target;
-                }
-                output_collective_axis = 512;
-            } else if let Some(player) = self.presentation_player_object() {
-                // The feedback controller consumes live ownship dynamics:
-                // the replicated view's predicted/replicated object in networked
-                // mode, the stepped sim object in single-player.
-                let state = player.dynamics;
-                let target = state.external_altitude_target;
-                let eff_altitude_byte = (-(state.agl.wrapping_sub(target)) >> 12)
-                    .wrapping_add((state.agl_prev.wrapping_sub(state.agl)) >> 6)
-                    .wrapping_add(128)
-                    .clamp(0, 255);
-                output_collective_axis = eff_altitude_byte * 4;
-            }
-        }
-
         // The configurable cyclic-limit override travels with the input frame
         // so the control-processing layer can reverse the limiter. Oracle scan
         // normalization makes either Shift key feed the right-Shift slot.
         let axes = FlightInput {
-            collective: output_collective_axis,
+            collective: collective_axis,
             right_shift: input::action_down_oracle_shift_normalized(
                 input,
                 &self.keybinds,
@@ -1964,7 +1914,7 @@ impl FrameSource for MissionSession {
                         self.message = None;
                     }
                 }
-                let input_predict_start = std::time::Instant::now();
+                let input_predict_start = web_time::Instant::now();
                 // The local lane's input generation is packed into the
                 // oracle's 8-byte control record exactly as the recording
                 // mapper produces it, published to the server, and predicted
@@ -2161,7 +2111,7 @@ impl FrameSource for MissionSession {
                 // Publish at most one input generation. The packed record is
                 // sent to the authoritative server and locally predicted
                 // immediately in the same presented quantum.
-                let advance_start = std::time::Instant::now();
+                let advance_start = web_time::Instant::now();
                 let direct_terrain = self.terrain.clone();
                 let contact_terrain = self.terrain.clone();
                 let direct_height = move |x: i32, z: i32| {
@@ -2304,6 +2254,7 @@ impl FrameSource for MissionSession {
                     tm_hold_modified,
                     rotor_toggle,
                     gear_toggle,
+                    altitude_lock: self.altitude_lock_active,
                     stores_toggle,
                     wingman_order,
                     waypoint_cycle_events,
@@ -2315,7 +2266,7 @@ impl FrameSource for MissionSession {
             self.finish_oracle_replay_tick();
         }
 
-        let presentation_update_start = std::time::Instant::now();
+        let presentation_update_start = web_time::Instant::now();
         // Forward cockpit panel slide uses a smoothed signed copy of player
         // pitch: state += (pitch-state)>>5 in oracle angular units.
         if let Some(player) = self.presentation_player_object() {
@@ -2560,7 +2511,7 @@ impl FrameSource for MissionSession {
             radius: 0,
             table_index: u32::MAX,
         });
-        let camera_prepare_start = std::time::Instant::now();
+        let camera_prepare_start = web_time::Instant::now();
         let mission_view_active = self.mp_mission_view.is_some();
         let mission_view_player = self
             .mp_mission_view
@@ -2711,7 +2662,7 @@ impl FrameSource for MissionSession {
                 cg_shell::frame_diag::STAGE_CAMERA_PREPARE,
                 camera_prepare_start.elapsed(),
             );
-            let camera_update_start = std::time::Instant::now();
+            let camera_update_start = web_time::Instant::now();
             self.camera_system.update_tracking(&tracked_snapshot);
             // Oracle FUN_004b4538 death-sequencer override (DAT_004b3ba0):
             // FUN_004b3bd0 sets the latch solely when DAT_0040eb48 < 2 and
@@ -2839,7 +2790,7 @@ impl FrameSource for MissionSession {
         }
         self.diag_prev_camera_pose = Some(view);
 
-        let audio_update_start = std::time::Instant::now();
+        let audio_update_start = web_time::Instant::now();
         // Select and lazily start the ownship loop now that camera dispatch is
         // known. Oracle caseD compares the object index with DAT_00449af8, the
         // aux5-driven interior tracked-object override: equality selects sound
@@ -3035,7 +2986,7 @@ impl FrameSource for MissionSession {
             single_player_view = MissionView::from_sim(&self.sim);
             &single_player_view
         };
-        let total_start = std::time::Instant::now();
+        let total_start = web_time::Instant::now();
         let gpu_fast_world = self.renderer_mode == RendererMode::Gpu && !self.gpu_fallback_reported;
         if gpu_fast_world {
             // Interactive GPU presentation consumes the indexed frame only as
@@ -3228,7 +3179,7 @@ impl FrameSource for MissionSession {
             roll_shear_a: celestial_shear_a,
             roll_shear_b: celestial_shear_b,
         };
-        let terrain_start = std::time::Instant::now();
+        let terrain_start = web_time::Instant::now();
         let cloud_layer = self.clouds.as_ref();
         let star_field = self.star_field.as_ref();
         let star_seed = &mut self.star_twinkle_seed;
@@ -3372,7 +3323,7 @@ impl FrameSource for MissionSession {
         // Oracle object ordering: visible objects shell-sort far-to-near
         // before drawing (the cloud-plane high/low split is a compositor
         // follow-up). Key on camera-space forward depth of the origin.
-        let objects_start = std::time::Instant::now();
+        let objects_start = web_time::Instant::now();
         let poly_camera_yaw_cos = cg_render::voxel_cos(self.cam.angle);
         let poly_camera_yaw_sin = cg_render::voxel_sin(self.cam.angle);
         let mut draw_order: Vec<(i64, usize)> = Vec::new();
@@ -3482,7 +3433,7 @@ impl FrameSource for MissionSession {
             }
         }
         let objects_elapsed = objects_start.elapsed();
-        let ordnance_start = std::time::Instant::now();
+        let ordnance_start = web_time::Instant::now();
         // Ordnance visual pass - byte-verified oracle visuals (visual-exact
         // spec): projectile polygon bodies at full attitude, textured motor
         // flares, cannon tracer dots near/far plus the bullet.3do tetrahedron
@@ -3948,7 +3899,7 @@ impl FrameSource for MissionSession {
             0
         };
         let ordnance_elapsed = ordnance_start.elapsed();
-        let rotate_start = std::time::Instant::now();
+        let rotate_start = web_time::Instant::now();
         // CPU Enhanced renders terrain, objects, clouds, celestial imagery,
         // ordnance, precipitation, and flare imagery into an unrolled
         // overscan frame, then applies the continuous oracle shear-composite
@@ -3978,7 +3929,7 @@ impl FrameSource for MissionSession {
             );
         }
         let rotate_elapsed = rotate_start.elapsed();
-        let whiteout_start = std::time::Instant::now();
+        let whiteout_start = web_time::Instant::now();
         // In-cloud whiteout is a whole-scene framebuffer remap in the oracle:
         // after world/object composition but before cockpit art and HUD.
         if render_cpu_world {
@@ -4005,7 +3956,7 @@ impl FrameSource for MissionSession {
                 world_viewport.h,
             );
         }
-        let cockpit_hud_start = std::time::Instant::now();
+        let cockpit_hud_start = web_time::Instant::now();
         let closeup_view = matches!(
             view.viewport,
             camera::ViewportShape::LeftMfdCloseup | camera::ViewportShape::RightMfdCloseup
@@ -4052,7 +4003,7 @@ impl FrameSource for MissionSession {
         // before the sensor-feed copy and panel compositing so transparent
         // lower-panel openings never show raw void.
         self.fill_aperture_extension_holes();
-        let sensor_copy_start = std::time::Instant::now();
+        let sensor_copy_start = web_time::Instant::now();
         let mut pre_panel_pixels = std::mem::take(&mut self.pre_panel_scratch);
         pre_panel_pixels.clear();
         if pre_panel_required {
@@ -4076,7 +4027,7 @@ impl FrameSource for MissionSession {
                 occlusion_grid: Some(self.terrain_occlusion.as_ref()),
                 use_mmx: true,
             });
-        let mfd_pages_start = std::time::Instant::now();
+        let mfd_pages_start = web_time::Instant::now();
         let hud_scale = (self.frame.width / 320).max(1) as i32;
         let frame_width = self.frame.width as i32;
         let frame_height = self.frame.height as i32;
@@ -4191,7 +4142,7 @@ impl FrameSource for MissionSession {
         let mfd_pages_elapsed = mfd_pages_start.elapsed();
         self.pre_panel_scratch = pre_panel_pixels;
 
-        let cockpit_art_start = std::time::Instant::now();
+        let cockpit_art_start = web_time::Instant::now();
         if view.cockpit_panel || closeup_view {
             let cockpit_art = if closeup_view {
                 self.cockpit_close.as_ref()
@@ -4402,6 +4353,14 @@ impl FrameSource for MissionSession {
                 gpu_target_projection.and_then(|projection| projection.project(world_x, world_y, world_z))
             };
             let hover_hold_active = mission_view.hover_hold_assist;
+            let altitude_lock_active = if self.playback_active() {
+                self.sim
+                    .oracle_control_record
+                    .as_ref()
+                    .is_some_and(|record| record.external_altitude_lock())
+            } else {
+                self.altitude_lock_active
+            };
 
             // Hellfire range-to-go bar, oracle 004b0b13..004b0c4a: use the
             // launcher-owned missile back-link rather than scanning for the
@@ -4845,6 +4804,7 @@ impl FrameSource for MissionSession {
                 target_mission_tracked,
                 detail: self.hud_detail,
                 hellfire_range_bar,
+                altitude_lock_active,
                 hover_hold_active,
                 landing_cue: mission_view.landing_cue,
                 selected_weapon: hud_weapon,
@@ -5351,7 +5311,7 @@ impl FrameSource for MissionSession {
                 self.fps_value =
                     (self.fps_frames as u128 * 1_000_000_000 / elapsed.as_nanos().max(1)) as u32;
                 self.fps_frames = 0;
-                self.fps_window_start = std::time::Instant::now();
+                self.fps_window_start = web_time::Instant::now();
             }
             let text = format!("{} FPS", self.fps_value);
             // Per-stage CPU frame-time breakdown beneath the FPS readout,
@@ -5420,7 +5380,7 @@ impl FrameSource for MissionSession {
             }
         }
         let cockpit_hud_elapsed = cockpit_hud_start.elapsed();
-        let output_copy_start = std::time::Instant::now();
+        let output_copy_start = web_time::Instant::now();
         if gpu_fast_world && self.gpu_black_index != 0 {
             for (position, covered) in self.gpu_overlay_coverage.iter().enumerate() {
                 if *covered != 0 && self.frame.pixels[position] == 0 {
@@ -6006,7 +5966,7 @@ pub(crate) fn gamma_scaled_palette(
     }))
 }
 
-pub(crate) fn run_mission_session(
+pub fn run_mission_session(
     assets: &mut dyn AssetSource,
     stem: &str,
     width: usize,
@@ -6115,7 +6075,7 @@ fn wait_start_retrying(
 
 /// Interactive `--connect` path: join, ready up, wait for the lobby START,
 /// then run the windowed mission host with the multiplayer client attached.
-pub(crate) fn run_mission_session_multiplayer(
+pub fn run_mission_session_multiplayer(
     assets: &mut cg_asset::Vfs,
     options: &crate::cli_config::ConnectOptions,
     width: usize,
@@ -6280,7 +6240,7 @@ fn run_thin_client_headless(
     let mut remote_interp_total = 0u64;
     let mut remote_extrap_total = 0u64;
     let mut remote_hold_total = 0u64;
-    let mut previous_quantum_start: Option<std::time::Instant> = None;
+    let mut previous_quantum_start: Option<web_time::Instant> = None;
     let mut presented_time_accumulator = std::time::Duration::ZERO;
     let mut presented_quanta_total = 0u64;
     let mut presented_catchup_quanta_total = 0u64;
@@ -6290,7 +6250,7 @@ fn run_thin_client_headless(
     let render_extra_delay = std::time::Duration::from_millis(crate::cli_config::cli_render_extra_delay_ms());
 
     while frames < max_frames {
-        let quantum_start = std::time::Instant::now();
+        let quantum_start = web_time::Instant::now();
         let elapsed_since_presented = previous_quantum_start
             .replace(quantum_start)
             .map(|previous_start| quantum_start.duration_since(previous_start))
@@ -6402,7 +6362,7 @@ fn run_thin_client_headless(
                 first_fire_frame.get_or_insert(input_frame);
             }
             let before = net_session.predictor.predicted_object().cloned();
-            let publish_started = std::time::Instant::now();
+            let publish_started = web_time::Instant::now();
             match net_session.publish_input(record.bytes) {
                 Ok(Some((seq, continuous, edge))) => {
                     input_publish_started.push(publish_started);
@@ -6955,7 +6915,7 @@ fn run_thin_client_headless(
 /// scripted flight for `--max-frames` client input quanta and emits a JSON
 /// report covering replication, prediction, transport, and peer-visibility
 /// observations the tests assert on.
-pub(crate) fn run_multiplayer_headless(
+pub fn run_multiplayer_headless(
     assets: &mut cg_asset::Vfs,
     options: &crate::cli_config::ConnectOptions,
     script: &str,
@@ -7018,7 +6978,7 @@ static NETPLAY_LOG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
 /// Configure the process-wide opt-in multiplayer diagnostic log. Passing
 /// `None` leaves networked play silent, which is also the default when the
 /// embedding executable never calls this hook.
-pub(crate) fn configure_netplay_log(path: Option<std::path::PathBuf>) {
+pub fn configure_netplay_log(path: Option<std::path::PathBuf>) {
     let _ = NETPLAY_LOG_PATH.set(path);
 }
 
@@ -7047,7 +7007,7 @@ mod tests {
     #[test]
     fn frame_timing_accum_averages_and_resets_one_second_windows() {
         let mut accum = FrameTimingAccum::default();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let timing = |micros: u64| cg_shell::PresentedFrameTiming {
             advance: std::time::Duration::from_micros(micros),
             render: std::time::Duration::from_micros(micros * 2),

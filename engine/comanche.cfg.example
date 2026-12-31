@@ -48,8 +48,9 @@ dir = .
 # Music instrument bank (an SF2 or DLS file) for mission music. No bank is
 # distributed with the game; place any freely licensed SF2 beside the
 # executable as `soundfont.sf2` or name one here. `auto` searches the
-# executable directory and operating system for any usable bank. Sound
-# volume, menu music, and in-game music volume are not in this file - they
+# executable directory and operating system for any usable bank. The Options
+# menu's Sound & Music page can cycle discovered banks or edit this path.
+# Sound volume, menu music, and in-game music volume are not in this file - they
 # live in the save game's preferences, editable on the Options menu's
 # Sound & Music page. Default: auto
 soundfont = auto
@@ -120,6 +121,12 @@ limit_cyclic_range = false
 invert_pitch = false
 invert_roll = false
 invert_yaw = false
+# Gamepad-specific inversion overrides. `follow` tracks the shared rows
+# above, `false` forces normal pad travel, and `true` forces reversed pad
+# travel. Default: follow for all three.
+pad_invert_pitch = follow
+pad_invert_roll = follow
+pad_invert_yaw = follow
 # Reverse the collective (throttle) axis direction. Default: false
 invert_collective = false
 # Deadzone in percent of stick travel ignored around the center. Higher
@@ -148,7 +155,8 @@ collective_rate = 8
 # assignments below belong to, for systems with more than one device.
 # Accepts the probe's numeric id, part of the device name, or the 32-digit
 # device id printed by `comanche gamepad-probe`. `auto` uses the first
-# connected device. Restart after changing. Default: auto
+# connected device. The Options menu applies device changes immediately.
+# Default: auto
 device = auto
 # Physical axis assignments for the flight axes. These are positional
 # axes, not buttons: use gamepad:left_x/left_y/right_x/right_y style stick
@@ -159,15 +167,17 @@ device = auto
 cyclic_pitch_axis = gamepad:left_y
 cyclic_roll_axis = gamepad:left_x
 pedals_axis = gamepad:right_x
-collective_axis = none
+collective_axis = gamepad:right_y
 # Stick whose vertical travel steps menu selections and pans the preflight
 # map. `none` disables stick menu navigation. Default: gamepad:left_y
 menu_axis = gamepad:left_y
 
 # ---- Key bindings -------------------------------------------------------
 # Every game function below is one line accepting the mixed input list
-# described at the top of this file. These are the retail defaults; the
-# Edit Key Bindings screen in the Options menu edits the same lines.
+# described at the top of this file. The keyboard keys are the retail
+# layout; the gamepad: tokens are the shipped controller defaults (an
+# Xbox-style pad flies the helicopter out of the box). The Edit Key
+# Bindings screen in the Options menu edits the same lines.
 
 [cyclic]
 # Cyclic (the main rotor tilt control). Numpad diagonals intentionally
@@ -175,8 +185,8 @@ menu_axis = gamepad:left_y
 # layout.
 cyclic_forward = Up,Numpad8,Numpad9,Numpad7
 cyclic_aft = Down,Numpad2,Numpad3,Numpad1
-cyclic_left = Left,Numpad4,Numpad7,Numpad1
-cyclic_right = Right,Numpad6,Numpad9,Numpad3
+cyclic_left = Left,Numpad4,Numpad7,Numpad1,gamepad:left_x-
+cyclic_right = Right,Numpad6,Numpad9,Numpad3,gamepad:left_x+
 # Hold to temporarily reverse the cyclic limit assist.
 cyclic_limit_override = RightShift
 
@@ -237,14 +247,15 @@ collective_preset_100 = 0,NumpadDivide
 collective_momentary_up = Equal,NumpadAdd
 collective_momentary_down = Minus,NumpadSubtract
 # Slews the lever while held, at the speed set by collective_rate in
-# [controls]. Both ship unbound; they exist for gamepad buttons, throttle
-# detents, or any keyboard keys you prefer.
-collective_up = unbound
-collective_down = unbound
+# [controls]. The shoulder-button defaults overlap the view cycle (see
+# [camera]): every bumper press cycles the camera AND slews the lever
+# while held. Rebind one pair to separate them.
+collective_up = gamepad:right_bumper
+collective_down = gamepad:left_bumper
 
 [flight-system]
-landing_gear = G
-bay_doors = F,Backslash
+landing_gear = G,gamepad:dpad_down
+bay_doors = F,Backslash,gamepad:dpad_up
 rotor_engine = Alt+E
 hover_hold_toggle = J
 altitude_lock_set = K
@@ -254,26 +265,26 @@ altitude_lock_toggle = L
 altitude_lock_entry = Alt+K,Alt+L
 
 [weapons]
-fire = Space,Numpad5
+fire = Space,Numpad5,gamepad:right_trigger
 select_cannon = Z
 select_rockets = X
 select_stingers = C
 select_hellfires = V
 select_artillery = B
 select_wingman = N
-weapon_cycle_previous = BracketLeft
-weapon_cycle_next = BracketRight
+weapon_cycle_previous = BracketLeft,gamepad:back
+weapon_cycle_next = BracketRight,gamepad:west
 # Steps the rocket burst-mode input preset (see rocket_burst_mode in
 # [enhancements]). Ships unbound; bind any key or button you prefer.
 rocket_burst_cycle = unbound
 
 [targeting]
-target_cycle = Enter,CapsLock
-target_break = Backspace
+target_cycle = Enter,CapsLock,gamepad:north
+target_break = Backspace,gamepad:east
 target_hold = Tab
 target_memory_mode = Ctrl+Tab,Alt+Tab
-target_mode_toggle = Q
-waypoint_cycle = W
+target_mode_toggle = Q,gamepad:dpad_left
+waypoint_cycle = W,gamepad:dpad_right
 target_memory_heading = O
 target_memory_priority = P
 object_view_cycle = U
@@ -306,13 +317,16 @@ camera_mode_20 = Alt+F9,Ctrl+F9    # Enemy View
 camera_mode_21 = Alt+F10,Ctrl+F10  # Missile View
 camera_mode_22 = Alt+F11,Ctrl+F11  # Team Mate View
 camera_mode_23 = Alt+F12,Ctrl+F12  # VR Headset Tracking
-# Step through the view_cycle list below. Both ship unbound; shoulder
-# buttons are a natural fit.
-view_cycle_next = unbound
-view_cycle_previous = unbound
+# Step through the view_cycle list below. The shoulder-button defaults
+# overlap the collective slew (see [collective]): every bumper press cycles
+# the camera AND slews the lever while held. Rebind one pair to separate
+# them.
+view_cycle_next = gamepad:right_bumper
+view_cycle_previous = gamepad:left_bumper
 # Comma-separated camera view IDs the cycle steps through, in order. Use
 # the numbers from the camera_mode names above. Views outside the list are
-# skipped; `none` disables the cycle. Default: 0,1,5,17,4
+# skipped; `none` disables the cycle. Options → Video → View Cycle edits
+# the same ordered list. Default: 0,1,5,17,4
 view_cycle = 0,1,5,17,4
 # Show your own helicopter's rotor blades and blur through the canopy in
 # cockpit views that permit it. Default: false
@@ -338,7 +352,8 @@ mfd_zoom_out = Comma
 # view, 100 is the vehicle's maximum zoom (8x on the tanks, less elsewhere;
 # helicopters keep the oracle 1.73x ceiling). Entries sort ascending, so
 # `0,100` toggles straight between fully out and fully in, while `0,50,100`
-# walks through a halfway stop first.
+# walks through a halfway stop first. Options → Video → Zoom Presets edits
+# the list. Default: 0,50,100
 zoom_preset_step = unbound
 zoom_presets = 0,50,100
 
@@ -352,34 +367,34 @@ help_overlay = Slash
 team_mate_orders = M
 
 [menu]
-menu_up = Up
-menu_down = Down
-menu_left = Left
-menu_right = Right
-menu_accept = Enter
-menu_back = Escape
+menu_up = Up,gamepad:dpad_up
+menu_down = Down,gamepad:dpad_down
+menu_left = Left,gamepad:dpad_left
+menu_right = Right,gamepad:dpad_right
+menu_accept = Enter,gamepad:south
+menu_back = Escape,gamepad:east
 # Decrement/increment keys for cyclic values on options menus.
 menu_decrement = Minus,NumpadSubtract
 menu_increment = Equal,NumpadAdd
-# Step the options-menu category tabs. Both ship unbound; shoulder buttons
-# are a natural fit.
-menu_tab_left = unbound
-menu_tab_right = unbound
-mission_exit = Escape
-sim_pause = Pause
+# Step the options-menu category tabs. Shoulder buttons double as the
+# in-flight collective slew, which is harmless while the menu is open.
+menu_tab_left = gamepad:left_bumper
+menu_tab_right = gamepad:right_bumper
+mission_exit = Escape,gamepad:start
+sim_pause = Pause,gamepad:back
 chat_cheat = R
 # End-of-mission input is contextual: mission_end applies only while an
 # objectives-complete/lost banner is armed, and the digit actions apply
 # only in the debrief. They therefore do not reserve the digit row during
 # normal flight, where the same digits remain collective presets.
-mission_end = E
-debrief_restart = 1
-debrief_exit = 2
+mission_end = E,gamepad:south
+debrief_restart = 1,gamepad:south
+debrief_exit = 2,gamepad:east
 debrief_playback = 3
 # Converts active mission playback into live input at the cut point.
 replay_takeover = Alt+T
 # Respawn request in multiplayer matches with manual respawn enabled.
-mp_respawn = T
+mp_respawn = T,gamepad:south
 # Preflight map panning: false recenters the overview map on the selected
 # marker shortly after pan input stops (retail behavior); true holds the
 # panned position until the selection changes. Default: false

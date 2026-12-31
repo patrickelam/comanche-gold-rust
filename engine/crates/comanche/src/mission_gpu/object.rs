@@ -123,7 +123,7 @@ impl ObjectTextureAtlas {
                 .copy_from_slice(&pixels[source..source + row_bytes]);
         }
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
@@ -134,7 +134,7 @@ impl ObjectTextureAtlas {
                 aspect: wgpu::TextureAspect::All,
             },
             &bytes,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row_bytes as u32),
                 rows_per_image: Some(height),

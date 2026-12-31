@@ -8,12 +8,20 @@ import Lobbies from "./views/Lobbies";
 import Editor from "./views/Editor";
 import Settings from "./views/Settings";
 
-type Tab = "lobbies" | "editor" | "settings";
+type Tab = "lobbies" | "editor" | "play" | "settings";
 
 export default function App() {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [tab, setTab] = useState<Tab>("lobbies");
+  // The Play iframe lazy-mounts on first visit: the wasm bundle is tens of
+  // megabytes and must not load until the user actually opens the tab. Once
+  // mounted it stays mounted like every other view, so tabbing away and back
+  // does not reset a running game.
+  const [playMounted, setPlayMounted] = useState(false);
+  useEffect(() => {
+    if (tab === "play") setPlayMounted(true);
+  }, [tab]);
   const [retail, setRetail] = useState<CatalogMission[]>([]);
   const [custom, setCustom] = useState<MissionInfo[]>([]);
   const [units, setUnits] = useState<CatalogUnit[]>([]);
@@ -69,6 +77,7 @@ export default function App() {
             [
               ["lobbies", "Lobbies"],
               ["editor", "Mission Editor"],
+              ["play", "Play"],
               ["settings", "Settings & MCP"],
             ] as const
           ).map(([tabId, tabLabel]) => (
@@ -123,6 +132,11 @@ export default function App() {
             onLobbyLaunched={() => setTab("lobbies")}
             onLibraryChanged={refreshLibrary}
           />
+        </div>
+        <div className={tab === "play" ? "h-full" : "hidden"}>
+          {playMounted && (
+            <iframe src="/play/index.html" title="Play" className="h-full w-full border-0" />
+          )}
         </div>
         <div className={tab === "settings" ? "h-full" : "hidden"}>
           <Settings status={status} onError={onError} />

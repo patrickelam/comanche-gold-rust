@@ -19,6 +19,9 @@ pub struct ServerConfig {
     pub game_bind: SocketAddr,
     /// Optional override for the compiled web bundle directory.
     pub web_dir: Option<PathBuf>,
+    /// Optional override for the browser game-client bundle directory
+    /// (the wasm player served at `/play`).
+    pub play_dir: Option<PathBuf>,
     /// Mark session cookies `Secure` for deployments terminated by HTTPS.
     /// This is deliberately a serve-mode CLI flag: local plaintext development
     /// must keep the default, while production operators opt in explicitly.
@@ -33,6 +36,7 @@ impl Default for ServerConfig {
             admin_bind: "127.0.0.1:8080".parse().unwrap(),
             game_bind: "0.0.0.0:7777".parse().unwrap(),
             web_dir: None,
+            play_dir: None,
             secure_cookies: false,
         }
     }

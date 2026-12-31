@@ -15,59 +15,12 @@
 
 use cg_asset::Vfs;
 
-mod aircraft_preview;
-mod asset_stack;
-mod audio;
-mod bar0;
-mod camera;
-mod cinematic;
-mod cli_config;
-mod cockpit;
-mod config_store;
-mod damage_diagram;
-mod debug_tools;
-mod draw2d;
-mod fontmgr;
-mod frontend_visuals;
-mod helicopters;
-mod hud;
-mod input;
-mod menu_app;
-mod mfd;
-mod midi_music;
-mod mission_audio;
-mod mission_end;
-mod mission_gpu;
-mod mission_objects;
-mod mission_session;
-mod mission_setup;
-mod mission_visuals;
-mod prediction;
-mod replica;
-mod world_view;
-mod music_audio;
-mod music_input;
-mod net_client;
-mod preflight_screens;
-mod replay_options;
-mod replay_runner;
-mod savefiles;
-#[cfg(all(test, feature = "asset-tests"))]
-mod session_tests;
-
-use asset_stack::build_vfs;
-use cli_config::mission_resolution;
-use mission_session::run_mission_session;
-use replay_options::parse_replay_options;
-use replay_runner::run_replay;
-
-// Compatibility re-exports for the cockpit folder move: consumers keep
-// their historical `crate::cockpit_light`-style paths while the modules
-// live under `cockpit/`. New code should use `crate::cockpit::light` etc.
-pub(crate) use cockpit::{
-    canvas as cockpit_canvas, custom as cockpit_custom, light as cockpit_light,
-    plan as cockpit_plan,
-};
+use comanche::asset_stack::{self, build_vfs};
+use comanche::cli_config::{self, mission_resolution};
+use comanche::mission_session::run_mission_session;
+use comanche::replay_options::parse_replay_options;
+use comanche::replay_runner::run_replay;
+use comanche::{config_store, debug_tools, menu_app, mission_session};
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();

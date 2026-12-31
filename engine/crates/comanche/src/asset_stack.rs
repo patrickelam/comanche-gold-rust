@@ -1,4 +1,5 @@
 use cg_asset::Vfs;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Build the oracle-style asset stack: CGOLD first, RESOURCE and KDV as
@@ -15,7 +16,7 @@ use std::path::Path;
 /// `C3.NAM`) is read from and written to - the oracle writes next to the
 /// game executable, and the host's install equivalent is the mounted asset
 /// directory.
-pub(crate) fn asset_dir(primary_path: &str) -> std::path::PathBuf {
+pub fn asset_dir(primary_path: &str) -> std::path::PathBuf {
     let primary = Path::new(primary_path);
     primary
         .parent()
@@ -24,7 +25,7 @@ pub(crate) fn asset_dir(primary_path: &str) -> std::path::PathBuf {
         .to_path_buf()
 }
 
-pub(crate) fn build_vfs(primary_path: &str) -> Vfs {
+pub fn build_vfs(primary_path: &str) -> Vfs {
     let primary = Path::new(primary_path);
     let dir = asset_dir(primary_path);
     let mut vfs = Vfs::new();
@@ -74,6 +75,51 @@ pub(crate) fn build_vfs(primary_path: &str) -> Vfs {
     }
     vfs.mount_loose(dir);
     vfs
+}
+
+/// Browser counterpart of [`build_vfs`]: the install file set arrives as
+/// bytes (uploaded once, then persisted in IndexedDB) rather than as a
+/// filesystem directory. The mount cascade is identical - CGOLD first,
+/// RESOURCE and KDV as fallbacks, everything not packed into those archives
+/// as the final loose fallback. Returns the VFS plus the names of any
+/// recognized archives that were missing, so the boot UI can complain about
+/// an incomplete install before the menu fails cryptically deep in loading.
+pub fn build_vfs_memory(files: Vec<(String, Vec<u8>)>) -> (Vfs, Vec<&'static str>) {
+    let mut archives: HashMap<&str, Vec<u8>> = HashMap::new();
+    let mut loose = Vec::new();
+    for (name, bytes) in files {
+        match name.to_ascii_lowercase().as_str() {
+            "cgold.pff" => {
+                archives.insert("cgold.pff", bytes);
+            }
+            "resource.pff" => {
+                archives.insert("resource.pff", bytes);
+            }
+            "kdv.pff" => {
+                archives.insert("kdv.pff", bytes);
+            }
+            _ => loose.push((name, bytes)),
+        }
+    }
+    let mut vfs = Vfs::new();
+    let mut missing = Vec::new();
+    for (key, label) in [
+        ("cgold.pff", "Cgold.pff"),
+        ("resource.pff", "Resource.pff"),
+        ("kdv.pff", "Kdv.pff"),
+    ] {
+        match archives.remove(key) {
+            Some(bytes) => {
+                if let Err(error) = vfs.mount_pff_memory(bytes) {
+                    eprintln!("warning: could not mount {label}: {error}");
+                    missing.push(label);
+                }
+            }
+            None => missing.push(label),
+        }
+    }
+    vfs.mount_memory_files(loose);
+    (vfs, missing)
 }
 
 trait PathSameExt {

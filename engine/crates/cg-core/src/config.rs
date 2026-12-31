@@ -430,8 +430,8 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     // feeding both axes.
     KeybindSpec { action: CYCLIC_FORWARD, section: "cyclic", default: "Up,Numpad8,Numpad9,Numpad7", oracle: "Up,Numpad8,Numpad9,Numpad7" },
     KeybindSpec { action: CYCLIC_AFT, section: "cyclic", default: "Down,Numpad2,Numpad3,Numpad1", oracle: "Down,Numpad2,Numpad3,Numpad1" },
-    KeybindSpec { action: CYCLIC_LEFT, section: "cyclic", default: "Left,Numpad4,Numpad7,Numpad1", oracle: "Left,Numpad4,Numpad7,Numpad1" },
-    KeybindSpec { action: CYCLIC_RIGHT, section: "cyclic", default: "Right,Numpad6,Numpad9,Numpad3", oracle: "Right,Numpad6,Numpad9,Numpad3" },
+    KeybindSpec { action: CYCLIC_LEFT, section: "cyclic", default: "Left,Numpad4,Numpad7,Numpad1,gamepad:left_x-", oracle: "Left,Numpad4,Numpad7,Numpad1" },
+    KeybindSpec { action: CYCLIC_RIGHT, section: "cyclic", default: "Right,Numpad6,Numpad9,Numpad3,gamepad:left_x+", oracle: "Right,Numpad6,Numpad9,Numpad3" },
     KeybindSpec { action: CYCLIC_LIMIT_OVERRIDE, section: "cyclic", default: "RightShift", oracle: "RightShift" },
 
     // Fantail pedals - positive is S/nose-right in the oracle control byte.
@@ -455,15 +455,15 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "collective_momentary_down", section: "collective", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
     // Momentary rate adjustment of the persistent collective lever. The
     // oracle keyboard scheme has no rate keys (detents and endpoint
-    // overrides only), so both rows ship unbound and oracle-reset clears
-    // them; they exist for gamepad buttons and any user keyboard chord.
-    KeybindSpec { action: "collective_up", section: "collective", default: "unbound", oracle: "" },
-    KeybindSpec { action: "collective_down", section: "collective", default: "unbound", oracle: "" },
+    // overrides only), so the oracle-reset column clears them; the shipped
+    // defaults put them on the gamepad shoulder buttons.
+    KeybindSpec { action: "collective_up", section: "collective", default: "gamepad:right_bumper", oracle: "" },
+    KeybindSpec { action: "collective_down", section: "collective", default: "gamepad:left_bumper", oracle: "" },
 
     // Flight-system and actuator keys. The rotor, gear, and bay actions are
     // edge-triggered actuator pulses; the airframe owns their travel state.
-    KeybindSpec { action: "landing_gear", section: "flight-system", default: "G", oracle: "G" },
-    KeybindSpec { action: "bay_doors", section: "flight-system", default: "F,Backslash", oracle: "F,Backslash" },
+    KeybindSpec { action: "landing_gear", section: "flight-system", default: "G,gamepad:dpad_down", oracle: "G" },
+    KeybindSpec { action: "bay_doors", section: "flight-system", default: "F,Backslash,gamepad:dpad_up", oracle: "F,Backslash" },
     KeybindSpec { action: "rotor_engine", section: "flight-system", default: "Alt+E", oracle: "Alt+E" },
     KeybindSpec { action: "hover_hold_toggle", section: "flight-system", default: "J", oracle: "J" },
     KeybindSpec { action: "altitude_lock_set", section: "flight-system", default: "K", oracle: "K" },
@@ -471,15 +471,15 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: ALTITUDE_LOCK_ENTRY, section: "flight-system", default: "Alt+K,Alt+L", oracle: "Alt+K,Alt+L" },
 
     // Weapons.
-    KeybindSpec { action: FIRE, section: "weapons", default: "Space,Numpad5", oracle: "Space,Numpad5" },
+    KeybindSpec { action: FIRE, section: "weapons", default: "Space,Numpad5,gamepad:right_trigger", oracle: "Space,Numpad5" },
     KeybindSpec { action: "select_cannon", section: "weapons", default: "Z", oracle: "Z" },
     KeybindSpec { action: "select_rockets", section: "weapons", default: "X", oracle: "X" },
     KeybindSpec { action: "select_stingers", section: "weapons", default: "C", oracle: "C" },
     KeybindSpec { action: "select_hellfires", section: "weapons", default: "V", oracle: "V" },
     KeybindSpec { action: "select_artillery", section: "weapons", default: "B", oracle: "B" },
     KeybindSpec { action: "select_wingman", section: "weapons", default: "N", oracle: "N" },
-    KeybindSpec { action: "weapon_cycle_previous", section: "weapons", default: "BracketLeft", oracle: "BracketLeft" },
-    KeybindSpec { action: "weapon_cycle_next", section: "weapons", default: "BracketRight", oracle: "BracketRight" },
+    KeybindSpec { action: "weapon_cycle_previous", section: "weapons", default: "BracketLeft,gamepad:back", oracle: "BracketLeft" },
+    KeybindSpec { action: "weapon_cycle_next", section: "weapons", default: "BracketRight,gamepad:west", oracle: "BracketRight" },
     // Non-oracle convenience: steps the host-side rocket burst-mode input
     // preset (1x/2x/4x/8x/auto). The oracle has no such control, so the row
     // ships unbound and oracle-reset clears it. It is deliberately not a
@@ -488,12 +488,12 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "rocket_burst_cycle", section: "weapons", default: "unbound", oracle: "" },
 
     // Targeting and navigation.
-    KeybindSpec { action: TARGET_CYCLE, section: "targeting", default: "Enter,CapsLock", oracle: "Enter,CapsLock" },
-    KeybindSpec { action: TARGET_BREAK, section: "targeting", default: "Backspace", oracle: "Backspace" },
+    KeybindSpec { action: TARGET_CYCLE, section: "targeting", default: "Enter,CapsLock,gamepad:north", oracle: "Enter,CapsLock" },
+    KeybindSpec { action: TARGET_BREAK, section: "targeting", default: "Backspace,gamepad:east", oracle: "Backspace" },
     KeybindSpec { action: "target_hold", section: "targeting", default: "Tab", oracle: "Tab" },
     KeybindSpec { action: "target_memory_mode", section: "targeting", default: "Ctrl+Tab,Alt+Tab", oracle: "Ctrl+Tab,Alt+Tab" },
-    KeybindSpec { action: "target_mode_toggle", section: "targeting", default: "Q", oracle: "Q" },
-    KeybindSpec { action: "waypoint_cycle", section: "targeting", default: "W", oracle: "W" },
+    KeybindSpec { action: "target_mode_toggle", section: "targeting", default: "Q,gamepad:dpad_left", oracle: "Q" },
+    KeybindSpec { action: "waypoint_cycle", section: "targeting", default: "W,gamepad:dpad_right", oracle: "W" },
     KeybindSpec { action: "target_memory_heading", section: "targeting", default: "O", oracle: "O" },
     KeybindSpec { action: "target_memory_priority", section: "targeting", default: "P", oracle: "P" },
     KeybindSpec { action: "object_view_cycle", section: "targeting", default: "U", oracle: "U" },
@@ -526,9 +526,11 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: "camera_mode_23", section: "camera", default: "Alt+F12,Ctrl+F12", oracle: "Alt+F12,Ctrl+F12" },
     // View-cycle stepping through the configured `[camera] view_cycle` list.
     // Non-oracle convenience actions: the oracle has no cycle command, so
-    // both rows ship unbound and oracle-reset clears them.
-    KeybindSpec { action: "view_cycle_next", section: "camera", default: "unbound", oracle: "" },
-    KeybindSpec { action: "view_cycle_previous", section: "camera", default: "unbound", oracle: "" },
+    // oracle-reset clears them; the shipped defaults use the shoulder
+    // buttons (shared with the collective slew, matching the shipped
+    // [collective] rows).
+    KeybindSpec { action: "view_cycle_next", section: "camera", default: "gamepad:right_bumper", oracle: "" },
+    KeybindSpec { action: "view_cycle_previous", section: "camera", default: "gamepad:left_bumper", oracle: "" },
 
     // Freelook and zoom.
     KeybindSpec { action: "freelook_left", section: "freelook", default: "Home", oracle: "Home" },
@@ -558,38 +560,38 @@ pub const KEYBIND_SPECS: &[KeybindSpec] = &[
     KeybindSpec { action: TEAM_MATE_ORDERS, section: "team-mate", default: "M", oracle: "M" },
 
     // Menu shell and mission exit.
-    KeybindSpec { action: MENU_UP, section: "menu", default: "Up", oracle: "Up" },
-    KeybindSpec { action: MENU_DOWN, section: "menu", default: "Down", oracle: "Down" },
-    KeybindSpec { action: MENU_LEFT, section: "menu", default: "Left", oracle: "Left" },
-    KeybindSpec { action: MENU_RIGHT, section: "menu", default: "Right", oracle: "Right" },
-    KeybindSpec { action: MENU_ACCEPT, section: "menu", default: "Enter", oracle: "Enter" },
-    KeybindSpec { action: MENU_BACK, section: "menu", default: "Escape", oracle: "Escape" },
+    KeybindSpec { action: MENU_UP, section: "menu", default: "Up,gamepad:dpad_up", oracle: "Up" },
+    KeybindSpec { action: MENU_DOWN, section: "menu", default: "Down,gamepad:dpad_down", oracle: "Down" },
+    KeybindSpec { action: MENU_LEFT, section: "menu", default: "Left,gamepad:dpad_left", oracle: "Left" },
+    KeybindSpec { action: MENU_RIGHT, section: "menu", default: "Right,gamepad:dpad_right", oracle: "Right" },
+    KeybindSpec { action: MENU_ACCEPT, section: "menu", default: "Enter,gamepad:south", oracle: "Enter" },
+    KeybindSpec { action: MENU_BACK, section: "menu", default: "Escape,gamepad:east", oracle: "Escape" },
     // BAR0 options rows: oracle decrement/increment keys for cyclic values.
     KeybindSpec { action: MENU_DECREMENT, section: "menu", default: "Minus,NumpadSubtract", oracle: "Minus,NumpadSubtract" },
     KeybindSpec { action: MENU_INCREMENT, section: "menu", default: "Equal,NumpadAdd", oracle: "Equal,NumpadAdd" },
     // BAR0 options-overlay category steps - a non-oracle convenience pair
     // so shoulder buttons (or any input) can step tabs alongside the
-    // left/right navigation pair. Both rows ship unbound.
-    KeybindSpec { action: "menu_tab_left", section: "menu", default: "unbound", oracle: "" },
-    KeybindSpec { action: "menu_tab_right", section: "menu", default: "unbound", oracle: "" },
-    KeybindSpec { action: MISSION_EXIT, section: "menu", default: "Escape", oracle: "Escape" },
+    // left/right navigation pair. Oracle-reset clears them.
+    KeybindSpec { action: "menu_tab_left", section: "menu", default: "gamepad:left_bumper", oracle: "" },
+    KeybindSpec { action: "menu_tab_right", section: "menu", default: "gamepad:right_bumper", oracle: "" },
+    KeybindSpec { action: MISSION_EXIT, section: "menu", default: "Escape,gamepad:start", oracle: "Escape" },
     // Oracle pause key ( Pause / NumLock-adjacent hardware key).
-    KeybindSpec { action: SIM_PAUSE, section: "menu", default: "Pause", oracle: "Pause" },
+    KeybindSpec { action: SIM_PAUSE, section: "menu", default: "Pause,gamepad:back", oracle: "Pause" },
     // Oracle chat/cheat line key.
     KeybindSpec { action: CHAT_CHEAT, section: "menu", default: "R", oracle: "R" },
     // Oracle end-of-mission keys. Unmodified scan 0x12 (E) injects pending
     // command 0x0f only while a win/lose latch is nonzero. In the resulting
     // debrief the digit row is scanned by physical scancode: digit 1 restarts,
     // digit 2 emits exit command 0x0e, and digit 3 enters playback.
-    KeybindSpec { action: MISSION_END, section: "menu", default: "E", oracle: "E" },
-    KeybindSpec { action: DEBRIEF_RESTART, section: "menu", default: "1", oracle: "1" },
-    KeybindSpec { action: DEBRIEF_EXIT, section: "menu", default: "2", oracle: "2" },
+    KeybindSpec { action: MISSION_END, section: "menu", default: "E,gamepad:south", oracle: "E" },
+    KeybindSpec { action: DEBRIEF_RESTART, section: "menu", default: "1,gamepad:south", oracle: "1" },
+    KeybindSpec { action: DEBRIEF_EXIT, section: "menu", default: "2,gamepad:east", oracle: "2" },
     KeybindSpec { action: DEBRIEF_PLAYBACK, section: "menu", default: "3", oracle: "3" },
     // TAKE/Alt+T converts active playback into recording at the cut point.
     KeybindSpec { action: REPLAY_TAKEOVER, section: "menu", default: "Alt+T", oracle: "Alt+T" },
     // Multiplayer-only respawn request under the `manual_respawn` death
     // policy - packed as control command 0x04 on the dead lane's record.
-    KeybindSpec { action: MP_RESPAWN, section: "menu", default: "T", oracle: "T" },
+    KeybindSpec { action: MP_RESPAWN, section: "menu", default: "T,gamepad:south", oracle: "T" },
 
     // Ground-vehicle driving (player-ground-vehicles spec §2.1). These are
     // new arcade actions with no oracle counterpart: the oracle never had

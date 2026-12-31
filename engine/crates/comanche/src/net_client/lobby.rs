@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 pub(super) fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
@@ -513,6 +514,7 @@ impl NetClient {
             // overflows it and the client loses fragments on a perfectly
             // clean link - indistinguishable downstream from real network
             // loss. Four megabytes turns burst absorption into a non-issue.
+            #[cfg(not(target_arch = "wasm32"))]
             let udp_bind = |bind_addr: &str| -> Option<UdpSocket> {
                 let parsed: SocketAddr = bind_addr.parse().ok()?;
                 let domain = if parsed.is_ipv6() {
@@ -528,6 +530,12 @@ impl NetClient {
                 std_sock.set_nonblocking(true).ok();
                 Some(std_sock)
             };
+            // Browsers have no UDP sockets: browser builds never bind, which
+            // the protocol already tolerates as the TCP-fallback session
+            // shape. Multiplayer is compiled out of the browser menu in v1,
+            // so this path is inert there regardless.
+            #[cfg(target_arch = "wasm32")]
+            let udp_bind = |_: &str| -> Option<UdpSocket> { None };
             if let Some(sock) = udp_bind(bind_addr) {
                 let target = SocketAddr::new(socket_addr.ip(), port);
                 let mut payload = Vec::with_capacity(13);

@@ -4,7 +4,8 @@ use super::transport::{encode_frame, ty, write_frame, Frame};
 use super::{NetClient, NetSession};
 use crate::prediction::{PredictionEnvironment, ReconciliationReport};
 use crate::replica::ReplicaApplyOutcome;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 pub(super) struct QueuedFrame {
     pub(super) payload: Vec<u8>,

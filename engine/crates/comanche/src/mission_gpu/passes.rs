@@ -231,6 +231,7 @@ impl GpuWorldRenderer {
             label: Some("comanche_gpu_world_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
+                depth_slice: None,
                 resolve_target,
                 ops: wgpu::Operations {
                     load: if clear_color {
@@ -251,6 +252,7 @@ impl GpuWorldRenderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_viewport(
             viewport.x as f32,

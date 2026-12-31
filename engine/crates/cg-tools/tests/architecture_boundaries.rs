@@ -40,6 +40,19 @@ fn display_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).display().to_string()
 }
 
+fn declares_module(text: &str, module: &str) -> bool {
+    text.lines().any(|line| {
+        let Some(declaration) = line.trim().strip_suffix(';') else {
+            return false;
+        };
+        let parts: Vec<&str> = declaration.split_whitespace().collect();
+        parts.len() >= 2
+            && parts[parts.len() - 2] == "mod"
+            && parts[parts.len() - 1] == module
+            && (parts.len() == 2 || parts[0].starts_with("pub"))
+    })
+}
+
 /// True when the source references the crate as Rust code — a qualified
 /// path (`name::`) or a use/extern-crate declaration — rather than merely
 /// mentioning the bare word in a string literal or comment. The oracle
@@ -78,6 +91,7 @@ fn architecture_boundaries_hold() {
     let mission_build = crates.join("cg-mission-build/src");
     let shell = crates.join("cg-shell/src");
     let comanche_main = crates.join("comanche/src/main.rs");
+    let comanche_lib = crates.join("comanche/src/lib.rs");
     let replay_runner = crates.join("comanche/src/replay_runner.rs");
     let rec_artifact = crates.join("cg-harness/src/rec_artifact.rs");
     let cg_tools_manifest = crates.join("cg-tools/Cargo.toml");
@@ -219,6 +233,16 @@ fn architecture_boundaries_hold() {
         failures.push("engine/crates/comanche/src/main.rs is missing".to_string());
     } else {
         let text = read(&comanche_main);
+        let module_declarations = if comanche_lib.exists() {
+            format!("{text}\n{}", read(&comanche_lib))
+        } else {
+            text.clone()
+        };
+        let declaration_owner = if comanche_lib.exists() {
+            "main.rs or lib.rs"
+        } else {
+            "main.rs"
+        };
         for module in [
             "asset_stack",
             "cli_config",
@@ -234,8 +258,8 @@ fn architecture_boundaries_hold() {
             "replay_runner",
             "session_tests",
         ] {
-            if !text.contains(&format!("mod {module};")) {
-                failures.push(format!("comanche main.rs does not declare extracted host module `{module}`"));
+            if !declares_module(&module_declarations, module) {
+                failures.push(format!("comanche {declaration_owner} does not declare extracted host module `{module}`"));
             }
         }
         if text.contains("impl FrameSource for MissionSession") {

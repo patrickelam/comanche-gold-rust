@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(brdm.model_asset, "BRDM.AI");
         assert_eq!(brdm.dead_model_asset, "DEADBRDM.AI");
         assert_eq!(brdm.move_verb, "WGUN");
-        assert_eq!(brdm.hull_override, Some(30));
+        assert_eq!(brdm.hull_override, Some(60));
         assert_eq!(brdm.chassis, cg_core::GroundChassisKind::Wheeled);
         assert_eq!(brdm.weapons.len(), 1);
         assert_eq!(brdm.weapons[0].slot, cg_core::WeaponSlot::Cannon);
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(bmp2.model_asset, "BMP-2.AI");
         assert_eq!(bmp2.dead_model_asset, "DEADBMP2.AI");
         assert_eq!(bmp2.move_verb, "TNK2");
-        assert_eq!(bmp2.hull_override, Some(50));
+        assert_eq!(bmp2.hull_override, Some(100));
         assert_eq!(bmp2.weapons.len(), 3);
         assert_eq!(bmp2.weapons[0].slot, cg_core::WeaponSlot::Cannon);
         assert_eq!(bmp2.weapons[0].discharge, cg_core::GroundDischargeKind::Gun1);
@@ -241,6 +241,35 @@ mod tests {
             assert_eq!(coax.gun_class, Some(cg_core::GroundCannonClass::Light), "{tank} coax class");
             assert_eq!(coax.damage, cg_core::GroundWeaponDamage::LIGHT, "{tank} weak coax damage");
             assert_eq!(coax.cadence_ticks, 5, "{tank} 720rpm cyclic coax cadence");
+        }
+    }
+
+    #[test]
+    fn hull_and_reverse_speed_baselines_are_pinned() {
+        for (id, hull, reverse_mph) in [
+            ("brdm", 60, 15),
+            ("bmp2", 100, 12),
+            ("t80", 160, 7),
+            ("t90", 180, 6),
+            ("m1a2", 180, 15),
+            ("m3", 100, 12),
+            ("wz551", 100, 14),
+            ("humvee", 30, 18),
+            ("zsu", 100, 10),
+            ("2s6m", 100, 11),
+            ("sa8", 100, 13),
+            ("sa9", 100, 15),
+            ("sa13", 100, 11),
+            ("m109", 100, 9),
+            ("m35a", 30, 12),
+        ] {
+            let profile = resolve_profile(id).unwrap();
+            assert_eq!(profile.hull_override, Some(hull as i32), "{id} player hull");
+            assert_eq!(
+                profile.drive.max_reverse_speed,
+                cg_core::ground_speed_mph(reverse_mph as i64) * 3 / 2,
+                "{id} reverse speed is fifty percent above its {reverse_mph}mph baseline"
+            );
         }
     }
 

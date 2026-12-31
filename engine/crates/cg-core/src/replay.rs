@@ -438,6 +438,7 @@ pub fn pack_oracle_generation_control(
         pedal: crate::helicopter_dynamics::oracle_axis_control_byte(input.flight.yaw),
         collective,
         right_shift_held: input.flight.right_shift,
+        altitude_lock: input.altitude_lock,
     };
     let mapped_frame = crate::helicopter_dynamics::process_controls(raw_input, model, assists, stress);
     let mut bytes = [0u8; 8];
@@ -466,7 +467,6 @@ pub fn pack_oracle_generation_control(
     bytes[6] = mapped_frame.control_flags as u8
         | if input.trigger_held { TRIGGER_HELD_BIT } else { 0 }
         | if input.ctrl_held { CTRL_HELD_BIT } else { 0 }
-        | if input.altitude_lock { ALTITUDE_LOCK_BIT } else { 0 }
         | if input.gear_pulse { GEAR_PULSE_BIT } else { 0 }
         | if input.rotor_pulse { ROTOR_PULSE_BIT } else { 0 }
         | if input.stores_pulse { STORES_PULSE_BIT } else { 0 };

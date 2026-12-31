@@ -35,8 +35,8 @@ impl MissionSession {
         &mut self,
         publish_job: Option<([u8; 8], bool)>,
         environment: &crate::prediction::PredictionEnvironment<'_>,
-        input_predict_start: std::time::Instant,
-        advance_start: std::time::Instant,
+        input_predict_start: web_time::Instant,
+        advance_start: web_time::Instant,
     ) -> bool {
         let outcome = with_mp_session(&mut self.active_mp_session, |net_session| {
             let mut published = false;
@@ -44,7 +44,7 @@ impl MissionSession {
                 match net_session.publish_input(*bytes) {
                     Ok(Some((seq, record, edge))) => {
                         published = true;
-                        let prediction_start = std::time::Instant::now();
+                        let prediction_start = web_time::Instant::now();
                         net_session.predictor.push_input_with_edge(
                             seq,
                             record,
@@ -187,7 +187,7 @@ impl MissionSession {
         let enhanced_rockets = self.mission_config.enhanced_rockets;
         let vehicle = self.mission_config.vehicle;
         let player_theater = self.mission_config.player_theater;
-        let view_start = std::time::Instant::now();
+        let view_start = web_time::Instant::now();
         self.mp_mission_view = with_mp_session(
             &mut self.active_mp_session,
             |net_session| {
@@ -303,7 +303,7 @@ impl MissionSession {
     /// network window: render cost, input-to-framebuffer latency, and cadence.
     pub(super) fn record_presented_frame_complete(&mut self) {
         self.mp_diag_render_micros += self.last_render_timing.total.as_micros();
-        let frame_complete = std::time::Instant::now();
+        let frame_complete = web_time::Instant::now();
         if let Some(input_start) = self.mp_input_visible_start.take() {
             let elapsed = input_start.elapsed().as_micros();
             cg_shell::frame_diag::set_metric("input_to_framebuffer_us", elapsed as i64);

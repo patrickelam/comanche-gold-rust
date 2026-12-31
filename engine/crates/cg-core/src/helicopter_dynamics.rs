@@ -411,6 +411,10 @@ pub struct RawControlInput {
     /// Right Shift scan 0x36 state - the momentary override/toggle key
     /// for the Limit Cyclic Range assist (spec §8.2).
     pub right_shift_held: bool,
+    /// Byte 6 bit 0x10 altitude-lock/external-target state. This is an
+    /// input-mapper level, distinct from the Vertical Stabilizer
+    /// configuration bit 0x20.
+    pub altitude_lock: bool,
 }
 
 /// Input-layer control processing - spec §8/§9.2 byte-exact. This layer
@@ -425,6 +429,7 @@ pub struct RawControlInput {
 /// - bit 0x08 Limit Collective overtorque cap: byte3 capped at 0xcc when
 ///   stress >= 0x190 and byte3 > 0xcb. In Easy mode the cap applies
 ///   unconditionally regardless of the configuration bit.
+/// - byte6 bit 0x10 is the input-owned altitude-lock/external-target level.
 /// - mode byte: Easy forces byte6 bits 0x20/0x40 on and leaves byte7 bit
 ///   0x08 clear (stronger damping); Advanced sets byte7 bit 0x08 and
 ///   takes byte6 bits 0x20/0x40 strictly from the configuration.
@@ -470,7 +475,9 @@ pub fn process_controls(
     let easy_mode = model == crate::config::FlightModel::Easy;
     let vertical_stabilizer = assists.vertical_stabilizer || easy_mode;
     let hover_hold = assists.hover_hold || easy_mode;
-    let control_flags = if vertical_stabilizer { 1 << 5 } else { 0 } | if hover_hold { 1 << 6 } else { 0 };
+    let control_flags = (if raw_input.altitude_lock { 1 << 4 } else { 0 })
+        | (if vertical_stabilizer { 1 << 5 } else { 0 })
+        | (if hover_hold { 1 << 6 } else { 0 });
     let response_flags = if easy_mode { 0 } else { 1 << 3 };
 
     ControlFrame {
@@ -2052,6 +2059,7 @@ mod tests {
             pedal: 100,
             collective: 0x80,
             right_shift_held: false,
+            altitude_lock: false,
         };
         let frame = process_controls(raw_input, FlightModel::Advanced, &assists, 0);
         assert_eq!(frame.pedal, 0x7f, "mixed pedal clamps at +0x7f");
@@ -2074,6 +2082,7 @@ mod tests {
             pedal: 0x40,
             collective: 0x80,
             right_shift_held: false,
+            altitude_lock: false,
         };
         let frame = process_controls(raw_input, FlightModel::Advanced, &assists, 0);
         assert_eq!(frame.roll_cyclic, (0x40 * 3) >> 3);
@@ -2095,6 +2104,7 @@ mod tests {
             pedal: 0,
             collective: 0xff,
             right_shift_held: false,
+            altitude_lock: false,
         };
         // Advanced: byte7 bit 0x08 set, no forced byte6 assists, no cap
         let adv = process_controls(raw_input, FlightModel::Advanced, &off, 0x200);

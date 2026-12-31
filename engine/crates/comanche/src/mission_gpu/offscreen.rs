@@ -79,21 +79,21 @@ pub(crate) fn render_scene_offscreen_viewport(
     if width == 0 || height == 0 {
         return Err("offscreen GPU frame dimensions must be nonzero".to_string());
     }
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+    let instance = wgpu::Instance::default();
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
     }))
-    .or_else(|| {
+    .or_else(|_| {
         block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: true,
         }))
     })
-    .ok_or_else(|| "no wgpu adapter is available for the GPU renderer".to_string())?;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+    .map_err(|_| "no wgpu adapter is available for the GPU renderer".to_string())?;
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .map_err(|error| format!("wgpu device creation failed: {error}"))?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = GpuWorldRenderer::new(&device, format);
@@ -136,15 +136,15 @@ pub(crate) fn render_scene_offscreen_viewport(
         palette,
     )?;
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &target_texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row_bytes as u32),
                 rows_per_image: Some(height),
@@ -162,7 +162,7 @@ pub(crate) fn render_scene_offscreen_viewport(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     receiver
         .recv()
         .map_err(|error| format!("GPU readback callback failed: {error}"))?

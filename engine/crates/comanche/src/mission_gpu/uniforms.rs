@@ -26,14 +26,14 @@ pub(crate) fn write_u32_texture(
         bytes[byte_offset..byte_offset + 4].copy_from_slice(&value.to_ne_bytes());
     }
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         &bytes,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_row_bytes as u32),
             rows_per_image: Some(height),
@@ -65,14 +65,14 @@ pub(crate) fn write_u8_texture(
         );
     }
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture,
             mip_level,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         &bytes,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_row_bytes as u32),
             rows_per_image: Some(height),

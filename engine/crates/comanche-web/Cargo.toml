@@ -1,0 +1,18 @@
+[package]
+name = "comanche-web"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# The browser game client: a wasm32 cdylib loaded by the /play page's JS
+# bootstrap, which owns the upload/persistence UX and hands the install
+# bytes across the boundary once at boot. All browser API surface lives in
+# this crate - `comanche` itself stays platform-clean.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+comanche = { path = "../comanche" }
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+console_error_panic_hook = "=0.1.7"

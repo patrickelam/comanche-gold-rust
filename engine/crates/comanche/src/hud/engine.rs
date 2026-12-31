@@ -245,6 +245,126 @@ fn draw_digit_field(
     cursor_x
 }
 
+/// Oracle `004b0330` altitude-target caret. Its scale is anchored to the
+/// moving tape rail rather than the screen centre: when the external target
+/// equals current radar AGL, the caret's centre row lands on the tape/readout
+/// connector. Byte6 bit 0x10 selects the bright-red active pen and inserts
+/// the caret's centre row; the inactive state is dark red with that row open.
+fn draw_altitude_target_caret(
+    frame: &mut Frame,
+    rail_x: i32,
+    rail_top_y: i32,
+    external_altitude_target: i32,
+    active: bool,
+    active_pen: u8,
+    inactive_pen: u8,
+) {
+    let width = frame.width as i32;
+    let height = frame.height as i32;
+    let target_scale =
+        (((external_altitude_target as i64 * 49_155) >> 32) - 8).clamp(0, 500);
+    let target_y = rail_top_y
+        + ((500 - target_scale) * (500 - target_scale) * height as i64 / 1_000_000) as i32;
+    let horizontal_unit = ((width + 0x40) >> 7) * 2;
+    let small_screen = height < 0x169;
+    let pen = if active { active_pen } else { inactive_pen };
+    let x_left = rail_x + 2 - horizontal_unit;
+    let mut x_right = rail_x + 4 - if small_screen { 9 } else { 11 };
+    let mut row_y = target_y - if small_screen { 2 } else { 3 };
+    let widen = if small_screen { 4 } else { 6 };
+
+    // Top short row, then the widened right-pointing body. Endpoint order is
+    // intentionally the oracle's; the indexed line helper accepts either order.
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame.width,
+        frame.width,
+        frame.height,
+        x_left,
+        x_right,
+        row_y,
+        pen,
+    );
+    x_right += widen;
+
+    row_y += 1;
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame.width,
+        frame.width,
+        frame.height,
+        x_left,
+        x_right,
+        row_y,
+        pen,
+    );
+    row_y += 1;
+    if !small_screen {
+        draw_hline_indexed(
+            &mut frame.pixels,
+            frame.width,
+            frame.width,
+            frame.height,
+            x_left,
+            x_right,
+            row_y,
+            pen,
+        );
+        row_y += 1;
+    }
+    if active {
+        // This is not a duplicate overwrite: the inactive branch leaves one
+        // row open inside the caret body, which is part of the oracle's
+        // bright/active versus dark/inactive shape distinction.
+        draw_hline_indexed(
+            &mut frame.pixels,
+            frame.width,
+            frame.width,
+            frame.height,
+            x_left,
+            x_right,
+            row_y,
+            pen,
+        );
+    }
+    row_y += 1;
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame.width,
+        frame.width,
+        frame.height,
+        x_left,
+        x_right,
+        row_y,
+        pen,
+    );
+    if !small_screen {
+        row_y += 1;
+        draw_hline_indexed(
+            &mut frame.pixels,
+            frame.width,
+            frame.width,
+            frame.height,
+            x_left,
+            x_right,
+            row_y,
+            pen,
+        );
+    }
+    row_y += 1;
+    x_right -= widen;
+    draw_hline_indexed(
+        &mut frame.pixels,
+        frame.width,
+        frame.width,
+        frame.height,
+        x_left,
+        x_right,
+        row_y,
+        pen,
+    );
+}
+
 /// Altitude-tape cluster on the left side, rebuilt from the oracle byte
 /// decode of three cockpit routines.
 ///
@@ -262,6 +382,8 @@ fn draw_digit_field(
 ///     `deflect + height*K>>32` for K in {0x28f0000, 0xa3d0000, 0x170a0000,
 ///     0x28f50000} plus both rail ends.
 ///   * A connector bar from the rail to the box at `cy+cell_height/2`.
+///   * A red external-altitude target caret left of the rail, active bright
+///     red/closed under byte6 bit 0x10 and inactive dark red/open otherwise.
 ///
 /// `004b069f` then adds a '<' marker on the readout box's left edge: vertex
 /// at `(box_left - aedd0, mid)`, arms to the box top/bottom corners, and a
@@ -537,6 +659,15 @@ pub(crate) fn draw_vertical_scale(
             rail_x + 4,
             rail_top_y + rail_span,
             pen,
+        );
+        draw_altitude_target_caret(
+            frame,
+            rail_x,
+            rail_top_y,
+            player.dynamics.external_altitude_target,
+            input.altitude_lock_active,
+            colors.warning,
+            colors.warning_dim,
         );
         // Connector bar from the rail to the readout box's left edge.
         let alt_box_left = column_x - h_spacing - 1;

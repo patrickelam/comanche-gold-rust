@@ -214,14 +214,14 @@ pub(crate) fn cli_net_impairment() -> crate::net_client::NetImpairmentConfig {
 /// `--lobby`/`--name`/`--password` companions. Returns None when `--connect`
 /// is absent.
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectOptions {
+pub struct ConnectOptions {
     pub addr: String,
     pub lobby_id: u32,
     pub name: String,
     pub password: String,
 }
 
-pub(crate) fn cli_connect() -> Option<ConnectOptions> {
+pub fn cli_connect() -> Option<ConnectOptions> {
     let addr = flag_value("--connect")?;
     Some(ConnectOptions {
         addr,
@@ -235,18 +235,18 @@ pub(crate) fn cli_connect() -> Option<ConnectOptions> {
 
 /// `--headless` selects the scripted, windowless client driver used by the
 /// automated two-client integration test.
-pub(crate) fn cli_headless() -> bool {
+pub fn cli_headless() -> bool {
     cli_args().iter().any(|arg| arg == "--headless")
 }
 
 /// `--script <name>`: the headless flight script (`idle`, `hover`,
 /// `sortie`). Defaults to `idle`.
-pub(crate) fn cli_script() -> String {
+pub fn cli_script() -> String {
     flag_value("--script").unwrap_or_else(|| "idle".to_string())
 }
 
 /// `--max-frames <N>`: headless tick budget before a clean EXIT.
-pub(crate) fn cli_max_frames() -> u32 {
+pub fn cli_max_frames() -> u32 {
     flag_value("--max-frames")
         .and_then(|v| v.parse().ok())
         .unwrap_or(600)
@@ -256,7 +256,7 @@ pub(crate) fn cli_max_frames() -> u32 {
 /// indexed framebuffer. This is validation instrumentation: it lets the
 /// automated thin-client measurements include the real presentation cost
 /// without opening a window.
-pub(crate) fn cli_render_headless() -> bool {
+pub fn cli_render_headless() -> bool {
     cli_args().iter().any(|arg| arg == "--render-headless")
 }
 
@@ -285,27 +285,13 @@ pub(crate) fn cli_render_extra_delay_ms() -> u64 {
     numeric_flag_value_from(&args, "--render-extra-delay-ms").unwrap_or(0)
 }
 
-/// Resolve `[assets] dir` when present. The key is install data rather
-/// than a process output path, so relative values are anchored to the
-/// config file that supplied them.
-fn configured_asset_dir_from(
-    config: Option<&cg_core::Config>,
-    config_base_dir: &Path,
-) -> Option<PathBuf> {
-    config
-        .and_then(|config| config.get("assets", "dir"))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| crate::config_store::resolve_config_relative_path(config_base_dir, value))
-}
-
 fn default_pff_path_from(
     config: Option<&cg_core::Config>,
     config_base_dir: &Path,
     paths: &crate::config_store::ProcessPaths,
     exists: impl Fn(&Path) -> bool,
 ) -> PathBuf {
-    if let Some(dir) = configured_asset_dir_from(config, config_base_dir) {
+    if let Some(dir) = crate::config_store::configured_asset_dir(config, config_base_dir) {
         return dir.join("Cgold.pff");
     }
     for dir in [&paths.executable_dir, &paths.working_dir] {
@@ -322,7 +308,7 @@ fn default_pff_path_from(
 /// A positional archive argument is the legacy `.pff` positional form.
 /// Shorthand mission invocation uses the same slot for a mission stem, so
 /// non-archive values must not suppress portable default discovery.
-pub(crate) fn positional_archive_path(args: &[String]) -> Option<String> {
+pub fn positional_archive_path(args: &[String]) -> Option<String> {
     args.get(2)
         .filter(|value| value.to_ascii_lowercase().ends_with(".pff"))
         .cloned()
@@ -332,7 +318,7 @@ pub(crate) fn positional_archive_path(args: &[String]) -> Option<String> {
 /// one the portable install copy beside the executable is preferred, then a
 /// working-directory copy. If neither exists, the executable-side portable
 /// path is returned so the startup error names the expected location.
-pub(crate) fn default_pff_path() -> String {
+pub fn default_pff_path() -> String {
     let loaded = crate::config_store::load_host_config();
     let paths = crate::config_store::process_paths();
     default_pff_path_from(
@@ -346,13 +332,13 @@ pub(crate) fn default_pff_path() -> String {
 }
 
 /// `--report <path>`: headless session report destination (JSON).
-pub(crate) fn cli_report_path() -> Option<String> {
+pub fn cli_report_path() -> Option<String> {
     flag_value("--report")
 }
 
 /// `--netplay-log <path>`: opt-in multiplayer diagnostic log destination.
 /// Network play is silent unless this explicit process argument is present.
-pub(crate) fn cli_netplay_log_path() -> Option<String> {
+pub fn cli_netplay_log_path() -> Option<String> {
     flag_value("--netplay-log")
 }
 
@@ -530,7 +516,7 @@ pub(crate) fn configured_file_resolution() -> Option<(usize, usize)> {
 /// a 4× upscale of the prototype's 320×200 logical raster. Precedence:
 /// command line, then an explicit legacy positional scale multiplier, then
 /// `[video] resolution`/`width`+`height` in comanche.cfg, then the default.
-pub(crate) fn mission_resolution(legacy_mult: Option<usize>) -> (usize, usize) {
+pub fn mission_resolution(legacy_mult: Option<usize>) -> (usize, usize) {
     let mut dimensions = legacy_mult
         .map(|mult| (320 * mult, 200 * mult))
         .unwrap_or((1280, 800));

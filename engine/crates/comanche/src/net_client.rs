@@ -10,7 +10,7 @@ use crate::prediction::{OwnshipPredictor, ReconciliationReport};
 use crate::replica::Replica;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::time::Instant;
+use web_time::Instant;
 
 mod lobby;
 mod epoch;

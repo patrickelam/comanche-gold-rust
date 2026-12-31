@@ -29,6 +29,7 @@ fn test_state_with_secure_cookies(tag: &str, secure_cookies: bool) -> Arc<AppSta
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        play_dir: None,
         secure_cookies,
     });
     let lobbies = test_lobby_manager();
@@ -358,6 +359,7 @@ async fn legacy_persisted_admin_hash_is_ignored() {
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        play_dir: None,
         secure_cookies: false,
     });
     let host = spawn_http(state).await;
@@ -1641,6 +1643,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        play_dir: None,
         secure_cookies: false,
     });
     let (_host, mut http) = admin_http(state.clone()).await;
@@ -1716,6 +1719,7 @@ async fn lobby_defaults_persist_last_used_gameplay_settings() {
         admin_bind: "127.0.0.1:0".parse().unwrap(),
         game_bind: "127.0.0.1:0".parse().unwrap(),
         web_dir: None,
+        play_dir: None,
         secure_cookies: false,
     });
     let defaults = reloaded.lobby_defaults();
@@ -2368,6 +2372,98 @@ async fn retail_mission_swap_resyncs_connected_client() {
     let start = bot.wait_for(2000, |frame| frame.ty == ty::START).await.expect("START");
     let start_json: Value = start.parse_json().unwrap();
     assert_eq!(start_json["mission_sha256"], json!(bot.mission_sha256));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloned_mission_stem_drives_export_download_names() {
+    let state = test_state("clonestem");
+    let (_host, mut http) = admin_http(state.clone()).await;
+
+    let mut retail_doc = cg_mission_edit::MissionDocument {
+        stem: "RT01".into(),
+        title: "Retail Test".into(),
+        ..Default::default()
+    };
+    retail_doc.ai_types.push("PLAYER".into());
+    let resource = cg_mission_edit::export_pff(&retail_doc).unwrap();
+    let empty = cg_mission_edit::pff_write::build_pff(&[("DUMMY.TXT", b"")]).unwrap();
+    for (name, bytes) in [("cgold", empty), ("resource", resource)] {
+        let response = http.request(
+            "POST",
+            &format!("/api/setup/assets/{name}"),
+            Some(("application/octet-stream".into(), bytes)),
+            None,
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    let response = http.post_json(
+        "/api/missions",
+        &json!({"stem": "COPY1", "title": "Copied Test", "clone": "RT01"}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let mission_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let doc: Value = serde_json::from_str(&http.get(&format!("/api/missions/{mission_id}")).body).unwrap();
+    assert_eq!(doc["stem"], "COPY1");
+    assert_eq!(doc["title"], "Copied Test");
+
+    let zip = http.get(&format!("/api/missions/{mission_id}/export.zip"));
+    assert_eq!(zip.status, 200, "{}", zip.body);
+    assert!(
+        zip.head
+            .contains("content-disposition: attachment; filename=\"COPY1 - Copied Test.zip\""),
+        "{}",
+        zip.head
+    );
+    let pff = http.get(&format!("/api/missions/{mission_id}/export.pff"));
+    assert_eq!(pff.status, 200, "{}", pff.body);
+    assert!(
+        pff.head
+            .contains("content-disposition: attachment; filename=\"COPY1 - Copied Test.pff\""),
+        "{}",
+        pff.head
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_download_filename_sanitizes_and_dedupes_title() {
+    let state = test_state("dlfname");
+    let (_host, mut http) = admin_http(state.clone()).await;
+
+    let response = http.post_json(
+        "/api/missions",
+        &json!({"stem": "SAN01", "title": "bad\"/\\:*?\"<>|\u{1}\u{2}name  here.."}),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let mission_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let zip = http.get(&format!("/api/missions/{mission_id}/export.zip"));
+    assert_eq!(zip.status, 200, "{}", zip.body);
+    assert!(
+        zip.head
+            .contains("content-disposition: attachment; filename=\"SAN01 - bad name here.zip\""),
+        "{}",
+        zip.head
+    );
+
+    // A title that just repeats the stem collapses back to the bare stem.
+    let response = http.post_json("/api/missions", &json!({"stem": "SAN02", "title": "san02"}));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let mission_id = serde_json::from_str::<Value>(&response.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let zip = http.get(&format!("/api/missions/{mission_id}/export.zip"));
+    assert!(
+        zip.head.contains("content-disposition: attachment; filename=\"SAN02.zip\""),
+        "{}",
+        zip.head
+    );
 }
 
 // ---- per-player aircraft selection ----------------------------------------

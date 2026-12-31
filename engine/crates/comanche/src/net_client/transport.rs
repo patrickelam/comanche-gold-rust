@@ -3,7 +3,8 @@
 use super::{NetClient, NetEvent};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 pub const PROTO_VERSION: u8 = cg_netproto::PROTO_VERSION;
 pub(super) const MAX_FRAME: usize = 1 << 20;

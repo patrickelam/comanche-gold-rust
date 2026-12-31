@@ -1011,7 +1011,7 @@ fn print_elevation_transform_probe(assets: &mut dyn AssetSource, elevation_map: 
 /// intentionally headless and deterministic: no wall-clock audio, camera,
 /// presentation timing, keyboard input, or frame rendering participates in
 /// simulation state.
-pub(crate) fn run_replay(options: &ReplayOptions) -> Result<(), String> {
+pub fn run_replay(options: &ReplayOptions) -> Result<(), String> {
     let artifact = rec_artifact::read_recording_artifact(Path::new(&options.recording))?;
     let rec = cg_core::OracleRec::parse(&artifact.data).map_err(|error| error.to_string())?;
     let stem = rec.mission_stem();

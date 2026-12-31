@@ -18,613 +18,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use web_time::Instant;
 
 pub use winit::keyboard::KeyCode as Key;
 
-/// Gamepad button bit assignments in `GamepadState::buttons`. The layout
-/// follows the standard XInput-style controller face: South is the bottom
-/// face button (Xbox A), East right (Xbox B), West left (Xbox X), North top
-/// (Xbox Y). Bits 0..=13 are these logical elements; raw physical buttons
-/// of the selected device occupy bits `RAW_BASE + index`, where the index
-/// is the probe's `bN` element index, so joystick and HOTAS buttons can be
-/// bound directly without an SDL mapping. Bits 14-15 are reserved.
-pub mod gamepad_button {
-    pub const SOUTH: u64 = 1 << 0;
-    pub const EAST: u64 = 1 << 1;
-    pub const WEST: u64 = 1 << 2;
-    pub const NORTH: u64 = 1 << 3;
-    pub const LEFT_BUMPER: u64 = 1 << 4;
-    pub const RIGHT_BUMPER: u64 = 1 << 5;
-    pub const BACK: u64 = 1 << 6;
-    pub const START: u64 = 1 << 7;
-    pub const DPAD_UP: u64 = 1 << 8;
-    pub const DPAD_DOWN: u64 = 1 << 9;
-    pub const DPAD_LEFT: u64 = 1 << 10;
-    pub const DPAD_RIGHT: u64 = 1 << 11;
-    pub const LEFT_TRIGGER: u64 = 1 << 12;
-    pub const RIGHT_TRIGGER: u64 = 1 << 13;
-    /// First bit position of the raw physical button range. Raw button
-    /// `bN` of the probe's element table sits at bit `RAW_BASE + N`;
-    /// indexes at or beyond `RAW_BUTTON_COUNT` are dropped.
-    pub const RAW_BASE: u32 = 16;
-    /// Number of raw physical buttons carried in the bitmask.
-    pub const RAW_BUTTON_COUNT: u32 = 64 - RAW_BASE;
+mod gamepad;
 
-    /// Bit for raw physical button `index` (`bN` in the probe's table),
-    /// or zero when the index does not fit the bitmask.
-    pub fn raw(index: usize) -> u64 {
-        if (index as u32) < RAW_BUTTON_COUNT {
-            1u64 << (RAW_BASE + index as u32)
-        } else {
-            0
-        }
-    }
-}
-
-/// Number of raw physical axes carried in `GamepadState::raw_axes`,
-/// indexed by the probe's `aN` element indexes.
-pub const RAW_AXIS_COUNT: usize = 32;
-
-/// Gamepad state sampled once per frame, mirroring the keyboard split
-/// between continuous held state (`buttons`) and per-frame press edges
-/// (`button_events`). Stick and trigger axes are normalized floats:
-/// sticks −1..1 (stick up/right positive), triggers 0..1. `raw_axes`
-/// carries the selected device's physical axes normalized to −1..1 across
-/// their declared min/max range, indexed by the probe's `aN` order; entries
-/// beyond the device's axis count stay zero. `buttons` combines the
-/// logical element bits 0..=13 with the raw physical button bits starting
-/// at `gamepad_button::RAW_BASE` so a single edge/held test covers both.
-#[derive(Default, Clone, Copy)]
-pub struct GamepadState {
-    pub connected: bool,
-    pub left_stick: [f32; 2],
-    pub right_stick: [f32; 2],
-    pub left_trigger: f32,
-    pub right_trigger: f32,
-    pub buttons: u64,
-    pub button_events: u64,
-    pub raw_axes: [f32; RAW_AXIS_COUNT],
-    /// Logical stick/trigger axes quantized as digital directions: bit
-    /// pairs per axis, even bit positive deflection, odd bit negative.
-    /// Order: left X bits 0/1, left Y 2/3, right X 4/5, right Y 6/7,
-    /// left trigger 8, right trigger 10 (triggers are 0..1, positive
-    /// only). Derived at [`AXIS_DIGITAL_THRESHOLD`] deflection so
-    /// `gamepad:<axis>+`/`-` binding tokens edge and hold exactly like
-    /// buttons.
-    pub axis_digital: u64,
-    /// Press edges of `axis_digital`, derived against the previous sample
-    /// like `button_events`.
-    pub axis_digital_events: u64,
-    /// Raw physical axes quantized the same way: axis `aN` occupies bits
-    /// `2N` (positive) and `2N+1` (negative), covering all 32 raw axes.
-    pub raw_axis_digital: u64,
-    /// Press edges of `raw_axis_digital`.
-    pub raw_axis_digital_events: u64,
-}
-
-/// Deflection magnitude at which a stick or trigger axis activates its
-/// digital direction bit. Half travel matches the menu-navigation throw:
-/// firm enough that resting drift never trips a digital binding.
-pub const AXIS_DIGITAL_THRESHOLD: f32 = 0.5;
-
-/// Quantize one axis value into its positive/negative direction bits.
-fn axis_digital_pair(value: f32) -> u64 {
-    if value >= AXIS_DIGITAL_THRESHOLD {
-        1
-    } else if value <= -AXIS_DIGITAL_THRESHOLD {
-        2
-    } else {
-        0
-    }
-}
-
-/// Logical-axis digital levels for one sample: stick pairs plus the
-/// positive-only trigger bits.
-pub fn logical_axis_digital(state: &GamepadState) -> u64 {
-    let mut bits = 0u64;
-    bits |= axis_digital_pair(state.left_stick[0]);
-    bits |= axis_digital_pair(state.left_stick[1]) << 2;
-    bits |= axis_digital_pair(state.right_stick[0]) << 4;
-    bits |= axis_digital_pair(state.right_stick[1]) << 6;
-    if state.left_trigger >= AXIS_DIGITAL_THRESHOLD {
-        bits |= 1 << 8;
-    }
-    if state.right_trigger >= AXIS_DIGITAL_THRESHOLD {
-        bits |= 1 << 10;
-    }
-    bits
-}
-
-/// Raw-axis digital levels for one sample: axis `aN` at bits `2N`/`2N+1`.
-pub fn raw_axis_digital_levels(raw_axes: &[f32; RAW_AXIS_COUNT]) -> u64 {
-    let mut bits = 0u64;
-    for (index, value) in raw_axes.iter().enumerate() {
-        bits |= axis_digital_pair(*value) << (2 * index);
-    }
-    bits
-}
-
-impl GamepadState {
-    pub fn down(&self, button: u64) -> bool {
-        self.buttons & button != 0
-    }
-
-    pub fn pressed_edge(&self, button: u64) -> bool {
-        self.button_events & button != 0
-    }
-}
-
-/// Host-side gamepad device configuration consumed once when the shell
-/// creates its input backend. `device` selects one connected device by
-/// probe id, name substring, or UUID; absent selects the first connected
-/// device.
-#[derive(Debug, Clone, Default)]
-pub struct GamepadHostConfig {
-    pub device: Option<String>,
-}
-
-fn gilrs_button_bit(gamepad: &gilrs::Gamepad, button: gilrs::Button, bit: u64) -> u64 {
-    if gamepad.is_pressed(button) {
-        bit
-    } else {
-        0
-    }
-}
-
-fn create_gilrs(_config: &GamepadHostConfig) -> Option<gilrs::Gilrs> {
-    gilrs::GilrsBuilder::new().build().ok()
-}
-
-fn uuid_hex(uuid: [u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for byte in uuid {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-fn gamepad_selector_matches(
-    id: gilrs::GamepadId,
-    gamepad: &gilrs::Gamepad,
-    selector: &str,
-) -> bool {
-    let selector = selector.trim();
-    if selector.is_empty()
-        || matches!(
-            selector.to_ascii_lowercase().as_str(),
-            "none" | "unbound" | "off" | "first"
-        )
-    {
-        return true;
-    }
-    if let Ok(index) = selector.parse::<usize>() {
-        return usize::from(id) == index;
-    }
-    let uuid_selector = selector.replace('-', "").to_ascii_lowercase();
-    if uuid_hex(gamepad.uuid()) == uuid_selector {
-        return true;
-    }
-    let needle = selector.to_ascii_lowercase();
-    [Some(gamepad.name()), Some(gamepad.os_name()), gamepad.map_name()]
-        .into_iter()
-        .flatten()
-        .any(|name| name.to_ascii_lowercase().contains(&needle))
-}
-
-/// Raw physical element state for one connected device, indexed by the
-/// probe's `aN`/`bN` element order. The gilrs-core element tables are the
-/// same ordered tables the `gamepad-probe` subcommand prints, so a config
-/// binding written against probe output resolves against these indexes.
-struct RawDeviceState {
-    /// EvCode u32 per probe axis index, parallel to `axis_ranges` and
-    /// `axis_values`.
-    axis_codes: Vec<u32>,
-    /// Declared min/max per axis, for normalization to −1..1.
-    axis_ranges: Vec<(i32, i32)>,
-    /// EvCode u32 per probe button index.
-    button_codes: Vec<u32>,
-    /// Normalized axis values in probe index order.
-    axis_values: Vec<f32>,
-    /// Pressed state per probe button index, bit N = button bN.
-    button_bits: u64,
-}
-
-impl RawDeviceState {
-    fn from_gamepad(gamepad: &gilrs_core::Gamepad) -> Self {
-        let axis_codes: Vec<u32> = gamepad.axes().iter().map(|code| code.into_u32()).collect();
-        let axis_ranges: Vec<(i32, i32)> = gamepad
-            .axes()
-            .iter()
-            .map(|code| {
-                gamepad
-                    .axis_info(*code)
-                    .map(|info| (info.min, info.max))
-                    .unwrap_or((i16::MIN as i32, i16::MAX as i32))
-            })
-            .collect();
-        let button_codes: Vec<u32> = gamepad
-            .buttons()
-            .iter()
-            .map(|code| code.into_u32())
-            .collect();
-        RawDeviceState {
-            axis_values: vec![0.0; axis_codes.len()],
-            axis_codes,
-            axis_ranges,
-            button_codes,
-            button_bits: 0,
-        }
-    }
-
-    fn set_axis(&mut self, code: u32, value: i32) {
-        let Some(index) = self.axis_codes.iter().position(|c| *c == code) else {
-            return;
-        };
-        let (min, max) = self.axis_ranges[index];
-        let span = (max - min).max(1) as f64;
-        let normalized = ((value - min) as f64 / span) * 2.0 - 1.0;
-        self.axis_values[index] = normalized.clamp(-1.0, 1.0) as f32;
-    }
-
-    fn set_button(&mut self, code: u32, pressed: bool) {
-        let Some(index) = self.button_codes.iter().position(|c| *c == code) else {
-            return;
-        };
-        if index < 64 {
-            if pressed {
-                self.button_bits |= 1u64 << index;
-            } else {
-                self.button_bits &= !(1u64 << index);
-            }
-        }
-    }
-}
-
-/// Raw physical input channel running a gilrs-core backend beside the
-/// logical gilrs one. Raw state is what `sdl:` config bindings resolve
-/// against: physical element indexes straight from the probe, with no SDL
-/// mapping translation in between. Devices are matched to the logical
-/// selection by UUID, so `[gamepad] device` selects both channels at once.
-struct RawGamepadInput {
-    core: gilrs_core::Gilrs,
-    devices: HashMap<usize, RawDeviceState>,
-}
-
-impl RawGamepadInput {
-    fn new() -> Option<Self> {
-        gilrs_core::Gilrs::new()
-            .ok()
-            .map(|core| RawGamepadInput {
-                core,
-                devices: HashMap::new(),
-            })
-    }
-
-    /// Pump pending events and refresh the per-device element tables.
-    /// Devices already connected at startup produce no Connected event, so
-    /// the scan also adopts any table-less connected device.
-    fn pump(&mut self) {
-        for id in 0..self.core.last_gamepad_hint() {
-            let missing = !self.devices.contains_key(&id);
-            if missing {
-                if let Some(gamepad) = self.core.gamepad(id) {
-                    if gamepad.is_connected() {
-                        self.devices.insert(id, RawDeviceState::from_gamepad(gamepad));
-                    }
-                }
-            }
-        }
-        while let Some(event) = self.core.next_event() {
-            match event.event {
-                gilrs_core::EventType::Connected => {
-                    if let Some(gamepad) = self.core.gamepad(event.id) {
-                        self.devices
-                            .insert(event.id, RawDeviceState::from_gamepad(gamepad));
-                    }
-                }
-                gilrs_core::EventType::Disconnected => {
-                    self.devices.remove(&event.id);
-                }
-                gilrs_core::EventType::AxisValueChanged(value, code) => {
-                    if let Some(device) = self.devices.get_mut(&event.id) {
-                        device.set_axis(code.into_u32(), value);
-                    }
-                }
-                gilrs_core::EventType::ButtonPressed(code) => {
-                    if let Some(device) = self.devices.get_mut(&event.id) {
-                        device.set_button(code.into_u32(), true);
-                    }
-                }
-                gilrs_core::EventType::ButtonReleased(code) => {
-                    if let Some(device) = self.devices.get_mut(&event.id) {
-                        device.set_button(code.into_u32(), false);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Raw state of the device with the given UUID, if connected. Applies
-    /// the raw element state onto `state`: axes into `raw_axes` in probe
-    /// order, buttons into the raw bit range of the shared bitmask.
-    fn apply(&self, uuid: [u8; 16], state: &mut GamepadState) {
-        let mut found = None;
-        for id in 0..self.core.last_gamepad_hint() {
-            if let Some(gamepad) = self.core.gamepad(id) {
-                if gamepad.is_connected() && gamepad.uuid() == uuid {
-                    found = self.devices.get(&id);
-                    break;
-                }
-            }
-        }
-        let Some(device) = found else {
-            return;
-        };
-        for (index, value) in device.axis_values.iter().enumerate() {
-            if index < RAW_AXIS_COUNT {
-                state.raw_axes[index] = *value;
-            }
-        }
-        for index in 0..64usize {
-            if device.button_bits & (1u64 << index) != 0 {
-                state.buttons |= gamepad_button::raw(index);
-            }
-        }
-    }
-}
-
-/// Sample the selected connected gamepad through gilrs. `previous_buttons` is
-/// the bitmask reported by the previous sample, so press edges can be
-/// derived as `current & !previous` regardless of event timing. Returns the
-/// state plus the selected device's UUID so the raw channel can match it.
-fn sample_gamepad(
-    gilrs: &mut gilrs::Gilrs,
-    previous_buttons: u64,
-    device: Option<&str>,
-) -> (GamepadState, Option<[u8; 16]>) {
-    // gilrs requires its event pump to stay hot for the state cache to
-    // track hardware; the events themselves are not needed because the
-    // continuous state plus edge derivation covers both uses.
-    while gilrs.next_event().is_some() {}
-    let mut selected = None;
-    for (id, gamepad) in gilrs.gamepads() {
-        if !gamepad.is_connected() {
-            continue;
-        }
-        if device.is_none_or(|selector| {
-            gamepad_selector_matches(id, &gamepad, selector)
-        }) {
-            selected = Some((id, gamepad));
-            break;
-        }
-    }
-    let Some((_id, gamepad)) = selected else {
-        return (GamepadState::default(), None);
-    };
-    let uuid = gamepad.uuid();
-    let axis = |a: gilrs::Axis| gamepad.axis_data(a).map(|d| d.value()).unwrap_or(0.0);
-    // SDL trigger mappings normally point at Button::LeftTrigger2 /
-    // RightTrigger2. gilrs stores the normalized analog value on that button
-    // state, so use it as the trigger-axis fallback when no LeftZ/RightZ
-    // axis mapping exists.
-    let trigger = |a: gilrs::Axis, button: gilrs::Button| {
-        gamepad
-            .axis_data(a)
-            .map(|data| data.value())
-            .or_else(|| gamepad.button_data(button).map(|data| data.value()))
-            .unwrap_or(0.0)
-            .max(0.0)
-    };
-    let mut buttons = 0u64;
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::South, gamepad_button::SOUTH);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::East, gamepad_button::EAST);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::West, gamepad_button::WEST);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::North, gamepad_button::NORTH);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::LeftTrigger, gamepad_button::LEFT_BUMPER);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::RightTrigger, gamepad_button::RIGHT_BUMPER);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::Select, gamepad_button::BACK);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::Start, gamepad_button::START);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::DPadUp, gamepad_button::DPAD_UP);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::DPadDown, gamepad_button::DPAD_DOWN);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::DPadLeft, gamepad_button::DPAD_LEFT);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::DPadRight, gamepad_button::DPAD_RIGHT);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::LeftTrigger2, gamepad_button::LEFT_TRIGGER);
-    buttons |= gilrs_button_bit(&gamepad, gilrs::Button::RightTrigger2, gamepad_button::RIGHT_TRIGGER);
-    let mut state = GamepadState {
-        connected: gamepad.is_connected(),
-        left_stick: [axis(gilrs::Axis::LeftStickX), axis(gilrs::Axis::LeftStickY)],
-        right_stick: [axis(gilrs::Axis::RightStickX), axis(gilrs::Axis::RightStickY)],
-        left_trigger: trigger(gilrs::Axis::LeftZ, gilrs::Button::LeftTrigger2),
-        right_trigger: trigger(gilrs::Axis::RightZ, gilrs::Button::RightTrigger2),
-        buttons,
-        button_events: 0,
-        raw_axes: [0.0; RAW_AXIS_COUNT],
-        axis_digital: 0,
-        axis_digital_events: 0,
-        raw_axis_digital: 0,
-        raw_axis_digital_events: 0,
-    };
-    state.button_events = state.buttons & !previous_buttons;
-    (state, Some(uuid))
-}
-
-#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd"))]
-fn sdl_platform_name() -> &'static str {
-    "Linux"
-}
-#[cfg(target_os = "macos")]
-fn sdl_platform_name() -> &'static str {
-    "Mac OS X"
-}
-#[cfg(target_os = "windows")]
-fn sdl_platform_name() -> &'static str {
-    "Windows"
-}
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "macos",
-    target_os = "windows"
-)))]
-fn sdl_platform_name() -> &'static str {
-    "Unknown"
-}
-
-struct ProbeDeviceMaps {
-    axes: HashMap<gilrs_core::EvCode, usize>,
-    buttons: HashMap<gilrs_core::EvCode, usize>,
-}
-
-fn probe_device_maps(gamepad: &gilrs_core::Gamepad) -> ProbeDeviceMaps {
-    ProbeDeviceMaps {
-        axes: gamepad
-            .axes()
-            .iter()
-            .enumerate()
-            .map(|(index, code)| (*code, index))
-            .collect(),
-        buttons: gamepad
-            .buttons()
-            .iter()
-            .enumerate()
-            .map(|(index, code)| (*code, index))
-            .collect(),
-    }
-}
-
-fn print_probe_device(
-    gilrs: &gilrs_core::Gilrs,
-    id: usize,
-    maps: &mut HashMap<usize, ProbeDeviceMaps>,
-) {
-    let Some(gamepad) = gilrs.gamepad(id) else {
-        return;
-    };
-    if !gamepad.is_connected() {
-        return;
-    }
-    let uuid = uuid_hex(gamepad.uuid());
-    println!("device {id}: {}", gamepad.name());
-    println!("  name: {}", gamepad.name());
-    println!("  uuid: {uuid}");
-    if let (Some(vendor), Some(product)) = (gamepad.vendor_id(), gamepad.product_id()) {
-        println!("  usb: {vendor:04x}:{product:04x}");
-    }
-    let mapping_name = gamepad
-        .name()
-        .replace(',', " ")
-        .trim()
-        .to_string();
-    let mapping_name = if mapping_name.is_empty() {
-        "controller".to_string()
-    } else {
-        mapping_name
-    };
-    println!(
-        "  sdl mapping start: {},{}",
-        uuid, mapping_name
-    );
-    println!("  sdl platform token: platform:{}", sdl_platform_name());
-    let axes = gamepad.axes();
-    println!("  axes ({}):", axes.len());
-    for (index, code) in axes.iter().enumerate() {
-        let info = gamepad
-            .axis_info(*code)
-            .map(|info| {
-                format!(
-                    " range {}..{} deadzone {:?}",
-                    info.min, info.max, info.deadzone
-                )
-            })
-            .unwrap_or_default();
-        println!("    a{index} = code {}{info}", code.into_u32());
-    }
-    let buttons = gamepad.buttons();
-    println!("  buttons ({}):", buttons.len());
-    for (index, code) in buttons.iter().enumerate() {
-        println!("    b{index} = code {}", code.into_u32());
-    }
-    maps.insert(id, probe_device_maps(gamepad));
-}
-
-fn print_connected_probe_devices(
-    gilrs: &gilrs_core::Gilrs,
-    maps: &mut HashMap<usize, ProbeDeviceMaps>,
-) {
-    for id in 0..gilrs.last_gamepad_hint() {
-        print_probe_device(gilrs, id, maps);
-    }
-}
-
-/// Interactive physical gamepad/HOTAS probe. The printed `aN`/`bN` indexes are
-/// the exact indexes an SDL mapping string expects for that device, because
-/// they come from the same ordered element tables the mapping parser uses.
-/// `duration == None` runs until the process is interrupted.
-pub fn probe_gamepads(duration: Option<Duration>) {
-    let mut gilrs = match gilrs_core::Gilrs::new() {
-        Ok(gilrs) => gilrs,
-        Err(error) => {
-            eprintln!("gamepad probe: could not initialize input backend: {error}");
-            return;
-        }
-    };
-    let mut maps = HashMap::new();
-    println!("Comanche gamepad probe");
-    println!("Move one axis or press one button at a time.");
-    println!("Use Ctrl+C to stop. The aN/bN indexes are SDL mapping indexes.");
-    print_connected_probe_devices(&gilrs, &mut maps);
-    if maps.is_empty() {
-        println!("No gamepad is connected yet; waiting for one...");
-    }
-    let deadline = duration.map(|duration| Instant::now() + duration);
-    loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break;
-        }
-        let Some(event) = gilrs.next_event_blocking(Some(Duration::from_millis(100))) else {
-            continue;
-        };
-        match event.event {
-            gilrs_core::EventType::Connected => {
-                println!("\nconnected:");
-                print_probe_device(&gilrs, event.id, &mut maps);
-            }
-            gilrs_core::EventType::Disconnected => {
-                println!("\ndisconnected: device {}", event.id);
-                maps.remove(&event.id);
-            }
-            gilrs_core::EventType::AxisValueChanged(value, code) => {
-                let label = maps
-                    .get(&event.id)
-                    .and_then(|device| device.axes.get(&code))
-                    .map(|index| format!("a{index}"))
-                    .unwrap_or_else(|| format!("code {}", code.into_u32()));
-                println!("device {} axis {label} = {value}", event.id);
-            }
-            gilrs_core::EventType::ButtonPressed(code) => {
-                let label = maps
-                    .get(&event.id)
-                    .and_then(|device| device.buttons.get(&code))
-                    .map(|index| format!("b{index}"))
-                    .unwrap_or_else(|| format!("code {}", code.into_u32()));
-                println!("device {} button {label} pressed", event.id);
-            }
-            gilrs_core::EventType::ButtonReleased(code) => {
-                let label = maps
-                    .get(&event.id)
-                    .and_then(|device| device.buttons.get(&code))
-                    .map(|index| format!("b{index}"))
-                    .unwrap_or_else(|| format!("code {}", code.into_u32()));
-                println!("device {} button {label} released", event.id);
-            }
-            _ => {}
-        }
-    }
-}
+pub use gamepad::{
+    connected_gamepad_devices, gamepad_button, logical_axis_digital, probe_gamepads,
+    raw_axis_digital_levels, GamepadDeviceInfo, GamepadHostConfig, GamepadState,
+    AXIS_DIGITAL_THRESHOLD, RAW_AXIS_COUNT,
+};
 
 /// Mouse button bit assignments in `MouseState::buttons` and the edge
 /// fields. The bit order is the DOS-era pointing-device convention the
@@ -822,8 +226,8 @@ pub trait FrameSource {
     }
 
     /// Host-supplied gamepad device selection and SDL mapping lines. The
-    /// shell consumes this once when it creates the input backend; the
-    /// default connects the first unconfigured gamepad.
+    /// shell polls device selection once per presented frame; the default
+    /// connects the first unconfigured gamepad.
     fn gamepad_host_config(&self) -> GamepadHostConfig {
         GamepadHostConfig::default()
     }
@@ -935,6 +339,8 @@ struct App<S: FrameSource> {
     window: Option<std::sync::Arc<Window>>,
     pixels: Option<Pixels<'static>>,
     renderer: Option<FitRenderer>,
+    #[cfg(target_arch = "wasm32")]
+    pending_gpu: Option<GpuPending>,
     input: InputState,
     mouse_position: Option<(i32, i32)>,
     mouse_buttons: u8,
@@ -944,8 +350,7 @@ struct App<S: FrameSource> {
     /// emit sub-line deltas that must carry between frames rather than
     /// truncate per event. Whole lines are delivered in `MouseState::wheel`.
     mouse_pending_wheel: (f32, f32),
-    gilrs: Option<gilrs::Gilrs>,
-    raw_gamepads: Option<RawGamepadInput>,
+    gamepad_input: Option<gamepad::GamepadInput>,
     gamepad_device_selector: Option<String>,
     gamepad_prev_buttons: u64,
     gamepad_pending_events: u64,
@@ -954,12 +359,12 @@ struct App<S: FrameSource> {
     gamepad_pending_axis_digital_events: u64,
     gamepad_pending_raw_axis_digital_events: u64,
     indexed: Vec<u8>,
-    last_frame: std::time::Instant,
+    last_frame: Instant,
     accumulator: std::time::Duration,
-    redraw_deadline: std::time::Instant,
+    redraw_deadline: Instant,
     timing: ShellTiming,
     frame_diag_id: u64,
-    last_presented_redraw: Option<std::time::Instant>,
+    last_presented_redraw: Option<Instant>,
 }
 
 /// Presentation-loop timing breakdown, permanently disabled: the counters
@@ -969,7 +374,7 @@ struct App<S: FrameSource> {
 /// frame pacer doing its job rather than workload.
 struct ShellTiming {
     enabled: bool,
-    window_start: std::time::Instant,
+    window_start: Instant,
     frames: u32,
     quanta: u32,
     advance: std::time::Duration,
@@ -983,7 +388,7 @@ impl ShellTiming {
     fn new() -> Self {
         Self {
             enabled: false,
-            window_start: std::time::Instant::now(),
+            window_start: Instant::now(),
             frames: 0,
             quanta: 0,
             advance: std::time::Duration::ZERO,
@@ -1029,7 +434,7 @@ impl ShellTiming {
             frames / wall,
             self.quanta as f64 / frames,
         );
-        self.window_start = std::time::Instant::now();
+        self.window_start = Instant::now();
         self.frames = 0;
         self.quanta = 0;
         self.advance = std::time::Duration::ZERO;
@@ -1274,6 +679,20 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 @group(0) @binding(0) var r_tex_indices: texture_2d<f32>;
 @group(0) @binding(1) var r_tex_palette: texture_2d<f32>;
 
+// sRGB surfaces re-encode linear shader output in hardware, which is the
+// second half of the palette texture's sRGB decode round trip. WebGPU
+// canvases only expose non-sRGB formats, so there the encode must happen
+// in the shader instead. The pipeline override bakes the branch away on
+// creation, keeping one shader source for both cases.
+override encode_output: f32 = 0.0;
+
+fn linear_to_srgb_channel(value: f32) -> f32 {
+    if value <= 0.0031308 {
+        return value * 12.92;
+    }
+    return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
+
 fn rect_contains(rect: vec4<f32>, x: f32, y: f32) -> bool {
     return rect.z > 0.0
         && rect.w > 0.0
@@ -1305,7 +724,15 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
             alpha = 0.0;
         }
     }
-    return vec4<f32>(color.rgb, alpha);
+    var rgb = color.rgb;
+    if encode_output > 0.5 {
+        rgb = vec3<f32>(
+            linear_to_srgb_channel(rgb.r),
+            linear_to_srgb_channel(rgb.g),
+            linear_to_srgb_channel(rgb.b)
+        );
+    }
+    return vec4<f32>(rgb, alpha);
 }
 "#;
 
@@ -1394,15 +821,25 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cg_shell_fit_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
+        let encode_output = if render_texture_format.is_srgb() {
+            0.0
+        } else {
+            1.0
+        };
+        let compilation_options = wgpu::PipelineCompilationOptions {
+            constants: &[("encode_output", encode_output)],
+            ..wgpu::PipelineCompilationOptions::default()
+        };
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cg_shell_fit_render_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState::default(),
@@ -1410,14 +847,16 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
+                compilation_options,
                 targets: &[Some(wgpu::ColorTargetState {
                     format: render_texture_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
 
         Self {
@@ -1531,14 +970,14 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
             palette_rgba[offset + 3] = u8::MAX;
         }
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.palette_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             &palette_rgba,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(1024),
                 rows_per_image: Some(1),
@@ -1581,6 +1020,7 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
             label: Some("cg_shell_fit_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: render_target,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load,
@@ -1590,6 +1030,7 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.render_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
@@ -1609,6 +1050,7 @@ fn fs_main(@location(0) tex_coord: vec2<f32>) -> @location(0) vec4<f32> {
 /// the portable WebGPU baseline guarantees only 1x/4x sample counts. The
 /// caller retries without the feature so an adapter/backend that cannot
 /// grant it still starts with conservative capabilities.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_pixels(
     window: &std::sync::Arc<Window>,
     width: u32,
@@ -1628,6 +1070,76 @@ fn build_pixels(
             .build()
     } else {
         builder.build()
+    }
+}
+
+/// Browser counterpart of [`build_pixels`]: wgpu device creation is
+/// promise-based on the web, so pixels exposes only the async builder there.
+/// The future is `'static`-safe because the surface texture owns its window
+/// handle through the same `Arc` as the desktop path.
+#[cfg(target_arch = "wasm32")]
+async fn build_pixels_async(
+    window: std::sync::Arc<Window>,
+    width: u32,
+    height: u32,
+    surface_width: u32,
+    surface_height: u32,
+    adapter_specific_format_features: bool,
+) -> Result<Pixels<'static>, pixels::Error> {
+    // The surface dimensions come from the Resized event that triggered
+    // this build: winit's web backend reports zero from `inner_size()`
+    // until its resize observer fires, so querying the window here would
+    // panic the swapchain dimension assertion.
+    //
+    // pixels' default surface-format selection is broken on the web: it
+    // prefers the first srgb capability and falls back to Bgra8UnormSrgb,
+    // but WebGPU canvases only ever expose the non-srgb formats, so the
+    // fallback always hits an unsupported-format panic inside wgpu's
+    // canvas configuration. The correct format has to be chosen before
+    // pixels configures anything, which means a throwaway
+    // instance/surface/adapter purely to read the capabilities. The
+    // browser makes adapter requests cheap, and the temporary surface is
+    // dropped before pixels creates its own on the same canvas.
+    let surface_format = {
+        let probe_instance = wgpu::Instance::default();
+        let probe_surface = probe_instance
+            .create_surface(window.clone())
+            .map_err(pixels::Error::CreateSurface)?;
+        let probe_adapter = probe_instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&probe_surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .map_err(|_| pixels::Error::AdapterNotFound)?;
+        let capabilities = probe_surface.get_capabilities(&probe_adapter);
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| capabilities.formats.first().copied());
+        drop(probe_surface);
+        match format {
+            Some(format) => format,
+            None => return Err(pixels::Error::AdapterNotFound),
+        }
+    };
+    let surface = SurfaceTexture::new(surface_width, surface_height, window);
+    let builder = PixelsBuilder::new(width, height, surface)
+        .texture_format(wgpu::TextureFormat::R8Unorm)
+        .surface_texture_format(surface_format);
+    if adapter_specific_format_features {
+        builder
+            .device_descriptor(wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                ..wgpu::DeviceDescriptor::default()
+            })
+            .build_async()
+            .await
+    } else {
+        builder.build_async().await
     }
 }
 
@@ -1678,36 +1190,91 @@ pub fn consume_quanta(
     (steps, remainder)
 }
 
-impl<S: FrameSource> ApplicationHandler for App<S> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+/// Slot for the in-flight browser GPU build: the spawned async device
+/// request parks its outcome here, and the redraw path completes
+/// initialization once the promise resolves.
+#[cfg(target_arch = "wasm32")]
+type GpuPending = std::rc::Rc<
+    std::cell::RefCell<Option<Result<(Pixels<'static>, bool), String>>>,
+>;
+
+/// End the game loop. On native targets exiting the loop ends the process;
+/// inside a browser page there is no process, so the page reloads instead -
+/// that returns to the launcher screen and destroys the whole wasm realm
+/// (GPU device, memory, animation-frame loop), which keeps an idle game
+/// from burning battery. The reload is delayed briefly so persistence
+/// writebacks already in flight (roster/config flushes are fire-and-forget
+/// into IndexedDB) land before the realm is torn down.
+fn exit_game_loop(event_loop: &ActiveEventLoop) {
+    event_loop.exit();
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(window) = web_sys::window() {
+            let reload = wasm_bindgen::closure::Closure::once(move || {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.location().reload();
+                }
+            });
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                reload.as_ref().unchecked_ref(),
+                400,
+            );
+            reload.forget();
+        }
+    }
+}
+
+impl<S: FrameSource> App<S> {
+    /// Begin the browser's deferred GPU initialization once the surface has
+    /// a real size. The spawned device request parks its outcome in
+    /// `pending_gpu`; the redraw path completes initialization when the
+    /// promise resolves. Frames are skipped until then - boot takes a
+    /// fraction of a second and the game has not started accepting
+    /// meaningful input yet.
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_gpu_init(&mut self, surface_width: u32, surface_height: u32) {
+        if self.pixels.is_some() || self.pending_gpu.is_some() {
             return;
         }
-        let (initial_width, initial_height) = self
-            .initial_window_size
-            .unwrap_or((self.width * self.scale, self.height * self.scale));
-        let attrs = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(initial_width as f64, initial_height as f64));
-        let window = std::sync::Arc::new(event_loop.create_window(attrs).expect("window"));
-        let size = window.inner_size();
-        // Arc<Window> gives the surface texture an owned handle, so no
-        // lifetime entanglement between window and pixels. The backing texture
-        // is one byte per source pixel: the shell uploads indexed frames
-        // directly and leaves palette expansion to the fit shader.
-        let (pixels, adapter_specific_format_features) = match build_pixels(
-            &window,
-            self.width as u32,
-            self.height as u32,
-            true,
-        ) {
-            Ok(pixels) => (pixels, true),
-            Err(_) => (
-                build_pixels(&window, self.width as u32, self.height as u32, false)
-                    .expect("pixels"),
-                false,
-            ),
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
         };
+        let slot: GpuPending = std::rc::Rc::new(std::cell::RefCell::new(None));
+        self.pending_gpu = Some(slot.clone());
+        let width = self.width as u32;
+        let height = self.height as u32;
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = match build_pixels_async(
+                window.clone(),
+                width,
+                height,
+                surface_width,
+                surface_height,
+                true,
+            )
+            .await
+            {
+                Ok(pixels) => Ok((pixels, true)),
+                Err(_) => build_pixels_async(window, width, height, surface_width, surface_height, false)
+                    .await
+                    .map(|pixels| (pixels, false))
+                    .map_err(|err| err.to_string()),
+            };
+            *slot.borrow_mut() = Some(result);
+        });
+    }
+
+    /// Complete GPU initialization once a device exists: build the fit
+    /// renderer for the current surface and report conservative MSAA
+    /// capabilities to the frame source. Shared by the synchronous desktop
+    /// path and the deferred browser path.
+    fn finish_gpu_init(&mut self, pixels: Pixels<'static>, adapter_specific_format_features: bool) {
+        let size = self
+            .window
+            .as_ref()
+            .expect("window before gpu init")
+            .inner_size();
         let extent = pixels.context().texture_extent;
         let renderer = FitRenderer::new(
             pixels.device(),
@@ -1739,9 +1306,81 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
             });
         self.renderer = Some(renderer);
         self.pixels = Some(pixels);
-        window.request_redraw(); // kick the draw cycle - nothing else will
-        self.window = Some(window);
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw(); // kick the draw cycle - nothing else will
+        }
     }
+}
+
+impl<S: FrameSource> ApplicationHandler for App<S> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (initial_width, initial_height) = self
+            .initial_window_size
+            .unwrap_or((self.width * self.scale, self.height * self.scale));
+        let attrs = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(initial_width as f64, initial_height as f64));
+        // Browser window setup binds the page's own canvas. Winit's web
+        // backend, left to improvise one, reports a zero surface size until
+        // the first resize event - which panics the pixels swapchain build -
+        // and drops key events the game needs into default browser behavior.
+        // The canvas backing store is fixed to the requested initial size;
+        // presentation aspect-fitting inside it is the fit renderer's job.
+        #[cfg(target_arch = "wasm32")]
+        let attrs = {
+            use wasm_bindgen::JsCast;
+            use winit::platform::web::WindowAttributesExtWebSys;
+            let mut attrs = attrs.with_prevent_default(true);
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                if let Some(element) = document.get_element_by_id("game-canvas") {
+                    if let Ok(canvas) = element.dyn_into::<web_sys::HtmlCanvasElement>() {
+                        canvas.set_width(initial_width as u32);
+                        canvas.set_height(initial_height as u32);
+                        attrs = attrs.with_canvas(Some(canvas));
+                    }
+                }
+            }
+            attrs
+        };
+        let window = std::sync::Arc::new(event_loop.create_window(attrs).expect("window"));
+        // Arc<Window> gives the surface texture an owned handle, so no
+        // lifetime entanglement between window and pixels. The backing texture
+        // is one byte per source pixel: the shell uploads indexed frames
+        // directly and leaves palette expansion to the fit shader.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (pixels, adapter_specific_format_features) = match build_pixels(
+                &window,
+                self.width as u32,
+                self.height as u32,
+                true,
+            ) {
+                Ok(pixels) => (pixels, true),
+                Err(_) => (
+                    build_pixels(&window, self.width as u32, self.height as u32, false)
+                        .expect("pixels"),
+                    false,
+                ),
+            };
+            self.window = Some(window);
+            self.finish_gpu_init(pixels, adapter_specific_format_features);
+        }
+        // On the browser, GPU initialization is doubly deferred: device
+        // creation is a JavaScript promise, and winit's web backend only
+        // learns the surface size when its resize observer first fires -
+        // `inner_size()` is zero until then, so the pixels swapchain cannot
+        // even be dimensioned yet. Initialization therefore starts at the
+        // first Resized event rather than here; see the Resized handler.
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.window = Some(window);
+        }
+    }
+
+
 
     fn window_event(
         &mut self,
@@ -1813,6 +1452,13 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 self.mouse_pending_wheel.1 += dy;
             }
             WindowEvent::Resized(size) => {
+                // The first nonzero browser resize is the moment the surface
+                // becomes dimensionable at all; deferred GPU init starts
+                // here. Later resizes fall through to the ordinary path.
+                #[cfg(target_arch = "wasm32")]
+                if self.pixels.is_none() && size.width != 0 && size.height != 0 {
+                    self.spawn_gpu_init(size.width, size.height);
+                }
                 if size.width != 0 && size.height != 0 {
                     if let Some(pixels) = self.pixels.as_mut() {
                         if pixels.resize_surface(size.width, size.height).is_ok() {
@@ -1824,13 +1470,38 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // Browser GPU init completes asynchronously: until the
+                // spawned device request resolves there is nothing to present
+                // with, and the game must not advance blind. Poll the slot,
+                // finish initialization when it lands, and keep the redraw
+                // cycle turning in the meantime.
+                #[cfg(target_arch = "wasm32")]
+                if self.pixels.is_none() {
+                    let outcome = self
+                        .pending_gpu
+                        .as_ref()
+                        .and_then(|slot| slot.borrow_mut().take());
+                    match outcome {
+                        Some(Ok((pixels, adapter_features))) => {
+                            self.pending_gpu = None;
+                            self.finish_gpu_init(pixels, adapter_features);
+                        }
+                        Some(Err(err)) => panic!("gpu device init failed: {err}"),
+                        None => {
+                            if let Some(window) = self.window.as_ref() {
+                                window.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+                }
                 // Fixed-timestep decoupling: wall-clock elapsed time feeds an
                 // accumulator, and whole 60 Hz quanta are consumed as
                 // simulation advances. Rendering happens at most once per
                 // presented frame no matter how many quanta were consumed,
                 // so a slow software rasterizer can never slow down
                 // simulation time - it only coarsens visual update rate.
-                let now = std::time::Instant::now();
+                let now = Instant::now();
                 let elapsed = now
                     .duration_since(self.last_frame)
                     .min(std::time::Duration::from_millis(250));
@@ -1838,7 +1509,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 self.accumulator += elapsed;
 
                 if self.input.quit {
-                    event_loop.exit();
+                    exit_game_loop(event_loop);
                     return;
                 }
 
@@ -1848,20 +1519,22 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                 // Edges accumulate in `gamepad_pending_events` until a
                 // simulation quantum consumes them, so a press arriving on a
                 // frame that consumes no quanta is not lost.
-                if let Some(gilrs) = self.gilrs.as_mut() {
-                    let (mut sample, uuid) = sample_gamepad(
-                        gilrs,
-                        self.gamepad_prev_buttons,
-                        self.gamepad_device_selector.as_deref(),
-                    );
-                    // Raw physical elements merge into the same bitmask and
-                    // axis frame before edge derivation, so `sdl:` bindings
-                    // edge exactly like logical ones.
-                    if let (Some(raw), Some(uuid)) = (self.raw_gamepads.as_mut(), uuid) {
-                        raw.pump();
-                        raw.apply(uuid, &mut sample);
-                    }
-                    sample.button_events = sample.buttons & !self.gamepad_prev_buttons;
+                let selected_device = self.source.gamepad_host_config().device;
+                let device_selection_changed = selected_device != self.gamepad_device_selector;
+                if device_selection_changed {
+                    self.gamepad_device_selector = selected_device;
+                }
+                if let Some(gamepad_input) = self.gamepad_input.as_mut() {
+                    // Backends report continuous levels only — logical and
+                    // raw physical elements already merged — and edges are
+                    // derived here against the previous sample, so `sdl:`
+                    // bindings edge exactly like logical ones.
+                    let mut sample = gamepad_input.sample(self.gamepad_device_selector.as_deref());
+                    sample.button_events = if device_selection_changed {
+                        0
+                    } else {
+                        sample.buttons & !self.gamepad_prev_buttons
+                    };
                     self.gamepad_prev_buttons = sample.buttons;
                     self.gamepad_pending_events |= sample.button_events;
                     // Axis-direction digitals quantize and edge exactly like
@@ -1871,10 +1544,16 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     // them.
                     sample.axis_digital = logical_axis_digital(&sample);
                     sample.raw_axis_digital = raw_axis_digital_levels(&sample.raw_axes);
-                    sample.axis_digital_events =
-                        sample.axis_digital & !self.gamepad_prev_axis_digital;
-                    sample.raw_axis_digital_events =
-                        sample.raw_axis_digital & !self.gamepad_prev_raw_axis_digital;
+                    sample.axis_digital_events = if device_selection_changed {
+                        0
+                    } else {
+                        sample.axis_digital & !self.gamepad_prev_axis_digital
+                    };
+                    sample.raw_axis_digital_events = if device_selection_changed {
+                        0
+                    } else {
+                        sample.raw_axis_digital & !self.gamepad_prev_raw_axis_digital
+                    };
                     self.gamepad_prev_axis_digital = sample.axis_digital;
                     self.gamepad_prev_raw_axis_digital = sample.raw_axis_digital;
                     self.gamepad_pending_axis_digital_events |= sample.axis_digital_events;
@@ -1926,7 +1605,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                     release_edges: self.mouse_pending_release,
                     wheel: delivered_wheel,
                 };
-                let advance_start = std::time::Instant::now();
+                let advance_start = Instant::now();
                 for step in 0..steps {
                     if step != 0 {
                         step_input.events.clear();
@@ -1939,7 +1618,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                         step_mouse.wheel = (0, 0);
                     }
                     if !self.source.advance_pointer(&step_input, &step_mouse) {
-                        event_loop.exit();
+                        exit_game_loop(event_loop);
                         return;
                     }
                 }
@@ -1988,7 +1667,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                         }
                     }
                 }
-                let render_start = std::time::Instant::now();
+                let render_start = Instant::now();
                 self.source.render(&mut self.indexed);
                 let gpu_world_requested = self.source.gpu_world_requested();
                 let render_elapsed = render_start.elapsed();
@@ -2005,7 +1684,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                         .unwrap_or_else(|| *self.palette);
                     let world_source_viewport = self.source.gpu_world_source_viewport();
                     let inset_source_viewport = self.source.gpu_inset_source_viewport();
-                    let convert_start = std::time::Instant::now();
+                    let convert_start = Instant::now();
                     // Copy the indexed frame as one byte per pixel. The
                     // backing-texture upload, palette expansion, and
                     // zero-index aperture transparency are GPU work rather
@@ -2019,7 +1698,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                         gpu_world_requested,
                     );
                     convert_elapsed = convert_start.elapsed();
-                    let present_start = std::time::Instant::now();
+                    let present_start = Instant::now();
                     if pixels
                         .render_with(|encoder, render_target, _context| {
                             let mut gpu_world_drawn = false;
@@ -2029,7 +1708,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
                                 {
                                     let inset_viewport =
                                         gpu_world_viewport(renderer, inset_source_viewport);
-                                    let gpu_world_start = std::time::Instant::now();
+                                    let gpu_world_start = Instant::now();
                                     gpu_world_drawn = self.source.render_gpu_world(
                                         pixels.device(),
                                         pixels.queue(),
@@ -2103,7 +1782,7 @@ impl<S: FrameSource> ApplicationHandler for App<S> {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        if std::time::Instant::now() >= self.redraw_deadline {
+        if Instant::now() >= self.redraw_deadline {
             // A slow render has already crossed the next quantum boundary:
             // present as soon as the event loop turns, exactly as the old
             // polling loop did. The Poll mode is revised to a timed wait by
@@ -2154,10 +1833,8 @@ pub fn run_windowed_with_initial_size(
     if let Some(path) = frame_diag::initialize_from_process_args() {
         eprintln!("frame diagnostics: {}", path.display());
     }
-    let start_time = std::time::Instant::now();
-    let gamepad_host_config = source.gamepad_host_config();
-    let gilrs = create_gilrs(&gamepad_host_config);
-    let gamepad_device_selector = gamepad_host_config.device;
+    let start_time = Instant::now();
+    let gamepad_device_selector = source.gamepad_host_config().device;
     let mut app = App {
         width,
         height,
@@ -2169,14 +1846,15 @@ pub fn run_windowed_with_initial_size(
         window: None,
         pixels: None,
         renderer: None,
+        #[cfg(target_arch = "wasm32")]
+        pending_gpu: None,
         input: InputState::default(),
         mouse_position: None,
         mouse_buttons: 0,
         mouse_pending_press: 0,
         mouse_pending_release: 0,
         mouse_pending_wheel: (0.0, 0.0),
-        gilrs,
-        raw_gamepads: RawGamepadInput::new(),
+        gamepad_input: gamepad::GamepadInput::new(),
         gamepad_device_selector,
         gamepad_prev_buttons: 0,
         gamepad_pending_events: 0,

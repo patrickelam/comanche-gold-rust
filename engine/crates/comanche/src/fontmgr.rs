@@ -455,6 +455,7 @@ pub fn inject_options_row(tables: &mut MnuTables) {
     record.lines.insert(at, line);
 }
 
+
 /// Decode the retail plaintext script without lossy UTF-8 replacement. The
 /// file is byte-oriented rather than Unicode: ASCII occupies the low range,
 /// while byte 0x80/0x81 and 0x1c/0x1d are FONTMGR checkbox/radio glyph pairs.

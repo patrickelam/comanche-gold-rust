@@ -495,8 +495,8 @@ use super::*;
         app.update_mp_list(&mut join, &key_tap(Key::Enter));
         assert!(join.join_job.is_some());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while join.client.is_none() && std::time::Instant::now() < deadline {
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(2);
+        while join.client.is_none() && web_time::Instant::now() < deadline {
             app.poll_mp_network_jobs(&mut join);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1303,6 +1303,9 @@ use super::*;
         let mut app = test_app();
         app.keybinds = input::stock_unified_keybinds();
         app.gamepad_settings = input::GamepadSettings::default();
+        // Start from an explicit unbinding so the capture below observes a
+        // real transition rather than restating the compiled default.
+        app.gamepad_settings.collective_axis = input::PadAxisBinding::unbound();
         app.screen = MenuScreen::HostKeybinds;
         let row = cg_core::config::KEYBIND_SPECS.len()
             + input::AXIS_ROW_SPECS
@@ -1315,7 +1318,10 @@ use super::*;
         // and the binding is untouched.
         app.advance(&key_tap(Key::KeyX));
         assert_eq!(app.keybind_capture, Some(row));
-        assert!(app.gamepad_settings.collective_axis.is_unbound());
+        assert!(
+            app.gamepad_settings.collective_axis.is_unbound(),
+            "a rejected keyboard capture leaves the binding untouched"
+        );
         assert_eq!(
             app.notice.as_deref(),
             Some("ANALOG AXIS ONLY - MOVE A STICK OR THROTTLE")
@@ -1355,8 +1361,8 @@ use super::*;
 
     /// Options → Controls is the unified control-tuning page: the analog
     /// rows flip the pad tuning state through the shared `[gamepad]`
-    /// persist write, there is no enable row, and no per-device inversion
-    /// keys are pinned into the file.
+    /// persist write, there is no enable row, and pad inversion rows keep
+    /// their explicit shared-following tri-state.
     #[test]
     fn controls_page_adjusts_pad_rows_and_persists_without_enable() {
         let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1369,9 +1375,8 @@ use super::*;
         app.enter_options(Some(MenuScreen::Main));
         app.options_page = OptionsPage::Controls;
 
-        // Reverse Collective is the first analog row, after the three
-        // shared inversion rows.
-        app.options_selected = 3;
+        // Reverse Collective follows the shared and pad inversion rows.
+        app.options_selected = 6;
         app.advance(&key_tap(Key::Enter));
         assert!(app.gamepad_settings.invert_collective);
         let text = std::fs::read_to_string(&cfg).expect("inversion must persist");
@@ -1382,13 +1387,15 @@ use super::*;
             "no enable key may be written: {text}"
         );
         assert!(
-            !text.contains("invert_pitch"),
-            "per-device inversions must not be pinned: {text}"
+            text.contains("pad_invert_pitch = follow")
+                && text.contains("pad_invert_roll = follow")
+                && text.contains("pad_invert_yaw = follow"),
+            "pad inversions keep the shared-following state: {text}"
         );
 
         // Deadzone steps in quarter percents: one RIGHT from the 6.25
         // stock lands exactly on 6.5 percent.
-        app.options_selected = 4;
+        app.options_selected = 7;
         app.advance(&key_tap(Key::ArrowRight));
         assert!(
             (app.gamepad_settings.deadzone - 0.065).abs() < 1e-6,
@@ -1409,7 +1416,7 @@ use super::*;
         );
 
         // Collective Rate steps one 10-bit unit per tick per adjust.
-        app.options_selected = 10;
+        app.options_selected = 13;
         let stock_rate = app.gamepad_settings.collective_rate;
         app.advance(&key_tap(Key::ArrowRight));
         assert_eq!(app.gamepad_settings.collective_rate, stock_rate + 1);
@@ -1448,7 +1455,7 @@ use super::*;
 
         // Deadzone ceiling is 90 percent, matching the config-load clamp.
         app.gamepad_settings.deadzone = 0.898;
-        app.options_selected = 4;
+        app.options_selected = 7;
         app.advance(&key_tap(Key::ArrowRight));
         assert!(
             (app.gamepad_settings.deadzone - 0.9).abs() < 1e-6,
@@ -1463,7 +1470,7 @@ use super::*;
 
         // Endpoint margin clamps at 45 percent so the endpoints never meet.
         app.gamepad_settings.collective_endpoint_margin = 0.4488;
-        app.options_selected = 9;
+        app.options_selected = 12;
         app.advance(&key_tap(Key::ArrowRight));
         assert!(
             (app.gamepad_settings.collective_endpoint_margin - 0.45).abs() < 1e-6,
@@ -1473,12 +1480,61 @@ use super::*;
 
         // Collective rate clamps at the 64-unit ceiling.
         app.gamepad_settings.collective_rate = 64;
-        app.options_selected = 10;
+        app.options_selected = 13;
         app.advance(&key_tap(Key::ArrowRight));
         assert_eq!(app.gamepad_settings.collective_rate, 64);
         app.advance(&key_tap(Key::ArrowLeft));
         assert_eq!(app.gamepad_settings.collective_rate, 63);
         let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn controls_page_pad_inversion_rows_cycle_tri_state_and_persist() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.options_page = OptionsPage::Controls;
+        app.options_selected = 3;
+        assert!(app.options_record_lines().iter().any(|(row, _)| {
+            row.contains("Pad Reverse Pitch") && row.contains("FOLLOW SHARED")
+        }));
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.gamepad_settings.invert_pitch,
+            crate::input::PadInversionMode::Normal
+        );
+        let text = std::fs::read_to_string(&cfg).expect("pad inversion must write comanche.cfg");
+        assert!(text.contains("pad_invert_pitch = false"), "{text}");
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.gamepad_settings.invert_pitch,
+            crate::input::PadInversionMode::Inverted
+        );
+        let text = std::fs::read_to_string(&cfg).expect("pad inversion must rewrite comanche.cfg");
+        assert!(text.contains("pad_invert_pitch = true"), "{text}");
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.gamepad_settings.invert_pitch,
+            crate::input::PadInversionMode::FollowShared
+        );
+        let text = std::fs::read_to_string(&cfg).expect("pad inversion must restore follow");
+        assert!(text.contains("pad_invert_pitch = follow"), "{text}");
+
+        app.advance(&key_tap(Key::ArrowLeft));
+        assert_eq!(
+            app.gamepad_settings.invert_pitch,
+            crate::input::PadInversionMode::Inverted,
+            "reverse cycling reaches the opposite end of the tri-state"
+        );
     }
 
     /// The injected `OPTS` row on the retail MAIN record enters the Options
@@ -1573,6 +1629,290 @@ use super::*;
         // ESC walks hub → out.
         app.advance(&key_tap(Key::Escape));
         assert_eq!(app.screen, MenuScreen::Main);
+    }
+
+    #[test]
+    fn options_miscellaneous_scalar_preferences_persist_and_reload() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        assert!(!app.menu_map_free_pan);
+        assert!(app.ground_invert_reverse_steering);
+        assert_eq!(app.gameplay_tuning.enemy_count_percent, 100);
+
+        app.options_page = OptionsPage::Controls;
+        app.options_selected = 14;
+        app.advance(&key_tap(Key::Enter));
+        assert!(app.menu_map_free_pan);
+        let text = std::fs::read_to_string(&cfg).expect("map pan toggle must write comanche.cfg");
+        assert!(text.contains("map_free_pan = true"), "{text}");
+
+        app.options_selected = 15;
+        app.advance(&key_tap(Key::Enter));
+        assert!(!app.ground_invert_reverse_steering);
+        let text = std::fs::read_to_string(&cfg).expect("steering toggle must write comanche.cfg");
+        assert!(text.contains("invert_reverse_steering = false"), "{text}");
+
+        app.options_page = OptionsPage::Tuning;
+        app.options_selected = 0;
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(app.gameplay_tuning.enemy_count_percent, 125);
+        let text = std::fs::read_to_string(&cfg).expect("enemy count must write comanche.cfg");
+        assert!(text.contains("enemy_count = 125"), "{text}");
+
+        app.enter_options(Some(MenuScreen::Main));
+        assert!(app.menu_map_free_pan);
+        assert!(!app.ground_invert_reverse_steering);
+        assert_eq!(app.gameplay_tuning.enemy_count_percent, 125);
+
+        app.options_page = OptionsPage::Controls;
+        let rows = app.options_record_lines();
+        let map_row = rows
+            .iter()
+            .find(|(label, _)| label.contains("Map Free Pan"))
+            .expect("map free-pan row");
+        assert!(map_row.0.contains("ON"), "row shows ON: {}", map_row.0);
+        let steering_row = rows
+            .iter()
+            .find(|(label, _)| label.contains("Invert Reverse Steer"))
+            .expect("reverse-steering row");
+        assert!(
+            steering_row.0.contains("OFF"),
+            "row shows OFF: {}",
+            steering_row.0
+        );
+
+        app.options_page = OptionsPage::Tuning;
+        let rows = app.options_record_lines();
+        let enemy_count = rows
+            .iter()
+            .find(|(label, _)| label.contains("Enemy Count"))
+            .expect("enemy-count row");
+        assert!(
+            enemy_count.0.contains("125%"),
+            "row shows 125%: {}",
+            enemy_count.0
+        );
+    }
+
+    #[test]
+    fn options_input_device_persists_uuid_and_cycles_back_to_auto() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.gamepad_devices = vec![
+            cg_shell::GamepadDeviceInfo {
+                id: 0,
+                uuid: "00112233445566778899aabbccddeeff".to_string(),
+                name: "Alpha Pad".to_string(),
+                os_name: "Alpha Pad".to_string(),
+                map_name: None,
+            },
+            cg_shell::GamepadDeviceInfo {
+                id: 1,
+                uuid: "ffeeddccbbaa99887766554433221100".to_string(),
+                name: "Beta Stick".to_string(),
+                os_name: "Beta Stick".to_string(),
+                map_name: None,
+            },
+        ];
+        app.options_page = OptionsPage::Controls;
+        app.options_selected = 16;
+        assert!(app.options_record_lines().iter().any(|(row, _)| {
+            row.contains("Input Device") && row.contains("AUTO")
+        }));
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.gamepad_host_config.device.as_deref(),
+            Some("00112233445566778899aabbccddeeff")
+        );
+        let text = std::fs::read_to_string(&cfg).expect("device choice must write comanche.cfg");
+        assert!(
+            text.contains("device = 00112233445566778899aabbccddeeff"),
+            "{text}"
+        );
+        assert!(app.options_record_lines().iter().any(|(row, _)| {
+            row.contains("Input Device") && row.contains("#0 ALPHA PAD")
+        }));
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(
+            app.gamepad_host_config.device.as_deref(),
+            Some("ffeeddccbbaa99887766554433221100")
+        );
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(app.gamepad_host_config.device, None);
+        let text = std::fs::read_to_string(&cfg).expect("automatic choice must write comanche.cfg");
+        assert!(text.contains("device = auto"), "{text}");
+    }
+
+    #[test]
+    fn options_soundbank_editor_persists_paths_and_cancel_preserves_selection() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.options_page = OptionsPage::SoundMusic;
+        app.options_selected = 3;
+        assert!(app.options_record_lines().iter().any(|(row, _)| {
+            row.contains("Sound Bank") && row.contains("AUTO")
+        }));
+
+        app.advance(&key_tap(Key::Enter));
+        assert!(app.options_text_edit.is_some());
+        let typed = InputState {
+            events: vec![
+                Key::KeyC,
+                Key::KeyU,
+                Key::KeyS,
+                Key::KeyT,
+                Key::KeyO,
+                Key::KeyM,
+                Key::Period,
+                Key::KeyS,
+                Key::KeyF,
+                Key::Digit2,
+                Key::Enter,
+            ],
+            ..Default::default()
+        };
+        app.advance(&typed);
+        assert!(app.options_text_edit.is_none());
+        assert_eq!(app.soundbank_selection.as_deref(), Some("custom.sf2"));
+        let text = std::fs::read_to_string(&cfg).expect("sound bank must write comanche.cfg");
+        assert!(text.contains("soundfont = custom.sf2"), "{text}");
+
+        app.advance(&key_tap(Key::Enter));
+        app.advance(&InputState {
+            events: vec![Key::KeyX, Key::Escape],
+            ..Default::default()
+        });
+        assert_eq!(app.soundbank_selection.as_deref(), Some("custom.sf2"));
+
+        let base = cfg.parent().expect("config path parent").to_path_buf();
+        app.soundbank_selection = None;
+        app.soundbank_candidates = vec![
+            SoundbankMenuCandidate {
+                path: base.join("bank-a.sf2"),
+                value: "bank-a.sf2".to_string(),
+                label: "BANK-A.SF2".to_string(),
+            },
+            SoundbankMenuCandidate {
+                path: base.join("bank-b.sf2"),
+                value: "bank-b.sf2".to_string(),
+                label: "BANK-B.SF2".to_string(),
+            },
+        ];
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.soundbank_selection.as_deref(), Some("bank-a.sf2"));
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.soundbank_selection.as_deref(), Some("bank-b.sf2"));
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.soundbank_selection, None);
+        let text = std::fs::read_to_string(&cfg).expect("automatic sound bank must write comanche.cfg");
+        assert!(text.contains("soundfont = auto"), "{text}");
+    }
+
+    #[test]
+    fn options_view_cycle_editor_reorders_removes_and_adds_modes() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        assert_eq!(app.view_cycle, vec![0, 1, 5, 17, 4]);
+        app.options_page = OptionsPage::ViewCycle;
+        app.options_selected = 0;
+        assert!(app.options_record_lines().iter().any(|(row, _)| {
+            row.contains("Forward Cockpit #00") && row.contains("01")
+        }));
+
+        app.advance(&key_tap(Key::ArrowRight));
+        assert_eq!(app.view_cycle, vec![1, 0, 5, 17, 4]);
+        assert_eq!(app.options_selected, 1);
+        let text = std::fs::read_to_string(&cfg).expect("view cycle must write comanche.cfg");
+        assert!(text.contains("view_cycle = 1,0,5,17,4"), "{text}");
+
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(app.view_cycle, vec![1, 5, 17, 4]);
+        app.options_selected = 4;
+        app.advance(&key_tap(Key::Enter));
+        assert_eq!(app.view_cycle, vec![1, 5, 17, 4, 0]);
+        let text = std::fs::read_to_string(&cfg).expect("view cycle add must write comanche.cfg");
+        assert!(text.contains("view_cycle = 1,5,17,4,0"), "{text}");
+    }
+
+    #[test]
+    fn options_zoom_preset_editor_normalizes_and_rejects_invalid_lists() {
+        let _config_guard = MENU_CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config_store::config_location().path;
+        assert!(
+            !cfg.exists(),
+            "test requires no pre-existing resolved comanche.cfg"
+        );
+        let _cleanup = ConfigFileCleanup(cfg.clone());
+        let mut app = test_app();
+        app.enter_options(Some(MenuScreen::Main));
+        app.options_page = OptionsPage::Video;
+        app.options_selected = 9;
+        app.advance(&key_tap(Key::Enter));
+        assert!(app.options_text_edit.is_some());
+        app.advance(&InputState {
+            events: vec![
+                Key::Home,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Delete,
+                Key::Digit7,
+                Key::Digit5,
+                Key::Comma,
+                Key::Digit2,
+                Key::Digit5,
+                Key::Enter,
+            ],
+            ..Default::default()
+        });
+        assert!(app.options_text_edit.is_none());
+        assert_eq!(app.zoom_presets, vec![25, 75]);
+        let text = std::fs::read_to_string(&cfg).expect("zoom presets must write comanche.cfg");
+        assert!(text.contains("zoom_presets = 25,75"), "{text}");
+
+        app.advance(&key_tap(Key::Enter));
+        app.advance(&InputState {
+            events: vec![Key::Comma, Key::KeyA, Key::Enter],
+            ..Default::default()
+        });
+        assert!(app.options_text_edit.is_some(), "invalid input keeps the editor open");
+        assert_eq!(app.zoom_presets, vec![25, 75]);
+        let text = std::fs::read_to_string(&cfg).expect("config remains readable");
+        assert!(text.contains("zoom_presets = 25,75"), "{text}");
     }
 
     /// The enhancement toggles persist through the shared `[enhancements]`

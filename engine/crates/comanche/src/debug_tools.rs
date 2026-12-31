@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Headless flight-path diagnostic: run the real mission spawn and report
 /// rotor, collective, lift, altitude, and ground-contact state once per second.
-pub(crate) fn debug_flight(assets: &mut dyn AssetSource, stem: &str) {
+pub fn debug_flight(assets: &mut dyn AssetSource, stem: &str) {
     let (mut session, _) = build_mission_session(assets, stem, 1);
     let Some(player_id) = session.sim.player else {
         println!("debug-flight: no player object");
@@ -62,7 +62,7 @@ pub(crate) fn debug_flight(assets: &mut dyn AssetSource, stem: &str) {
 
 /// Headless asset diagnostic: report the mission-selected atmosphere files,
 /// their archive bytes, and whether the image decoders accept them.
-pub(crate) fn debug_assets(assets: &mut dyn AssetSource, stem: &str) {
+pub fn debug_assets(assets: &mut dyn AssetSource, stem: &str) {
     let mission = load_mission(assets, stem);
     let (cloud_name, sky_name) = atmosphere_names(mission.as_ref());
     println!("mission {stem}: cloud={cloud_name} sky={sky_name}");
@@ -140,7 +140,7 @@ pub(crate) fn debug_assets(assets: &mut dyn AssetSource, stem: &str) {
 /// Render the GPU world for one real mission scene without a window. This
 /// validation command intentionally excludes the CPU cockpit overlay so
 /// terrain/object color and occlusion can be inspected directly.
-pub(crate) fn debug_gpu_frame(
+pub fn debug_gpu_frame(
     assets: &mut dyn AssetSource,
     stem: &str,
     width: usize,
@@ -359,7 +359,7 @@ pub(crate) fn debug_gpu_frame(
 /// Render exactly one interactive-session frame headlessly. Unlike `render`,
 /// this uses the same camera, direct-roll projection, object pass, and HUD
 /// path as the windowed mission, so it reproduces interactive rendering bugs.
-pub(crate) fn debug_frame(
+pub fn debug_frame(
     assets: &mut dyn AssetSource,
     stem: &str,
     mult: usize,
@@ -645,7 +645,7 @@ pub(crate) fn debug_frame(
 /// sweeping the camera yaw from the mission start position, written as
 /// `frameNNN.ppm` under `out_dir`. Unlike `debug_frame` this predates the
 /// interactive session path and uses its own camera/projection setup.
-pub(crate) fn render_frames(assets: &mut dyn AssetSource, stem: &str, out_dir: &str) {
+pub fn render_frames(assets: &mut dyn AssetSource, stem: &str, out_dir: &str) {
     let (terrain, palette, mission) =
         load_mission_and_terrain(assets, stem).expect("terrain must load from asset stack");
     let scale = elev_scale(terrain.scale_bits() as i32);
@@ -804,7 +804,7 @@ pub(crate) fn render_frames(assets: &mut dyn AssetSource, stem: &str, out_dir: &
 /// Dump the pre-tick-1 (tick-0) active object table for a mission in the exact
 /// slot-by-slot schema produced by the maintainer oracle capture tooling (`tick0_active.json`),
 /// enabling instant offline spawn-count and placement parity diffs across all 2,048 slots.
-pub(crate) fn dump_tick0(assets: &mut dyn AssetSource, stem: &str, out_path: &str) {
+pub fn dump_tick0(assets: &mut dyn AssetSource, stem: &str, out_path: &str) {
     let (session, _palette) = build_mission_session(assets, stem, 1);
     let mut rows = Vec::new();
     for (slot, object) in session.sim.objects.iter_indexed() {
@@ -843,7 +843,7 @@ pub(crate) fn dump_tick0(assets: &mut dyn AssetSource, stem: &str, out_path: &st
 
 /// Emit canonical software-mixer configuration facts for `--lane audio`
 /// validation against the stock 22050 Hz stereo s16le oracle capture.
-pub(crate) fn dump_audio_probe(out_path: &str) {
+pub fn dump_audio_probe(out_path: &str) {
     let quality_shift = crate::audio::ORACLE_MIXER_QUALITY_SHIFT;
     let base_rate = crate::audio::ORACLE_MIXER_OUTPUT_RATE;
     let output_rate_hz = base_rate.checked_shr(quality_shift).unwrap_or(22050);

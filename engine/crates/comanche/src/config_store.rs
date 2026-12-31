@@ -72,6 +72,20 @@ pub(crate) fn resolve_config_relative_path(base_dir: &Path, value: &str) -> Path
     }
 }
 
+/// Resolve `[assets] dir` when present. The key is install data rather
+/// than a process output path, so relative values are anchored to the
+/// config file that supplied them.
+pub(crate) fn configured_asset_dir(
+    config: Option<&cg_core::Config>,
+    config_base_dir: &Path,
+) -> Option<PathBuf> {
+    config
+        .and_then(|config| config.get("assets", "dir"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| resolve_config_relative_path(config_base_dir, value))
+}
+
 fn config_override_arg(args: &[String]) -> Option<&str> {
     for (index, arg) in args.iter().enumerate() {
         if let Some(value) = arg.strip_prefix("--config=") {
@@ -87,7 +101,7 @@ fn config_override_arg(args: &[String]) -> Option<&str> {
 /// Remove the global config-file selector before positional subcommand
 /// parsing. Both `--config PATH` and `--config=PATH` may appear anywhere in
 /// the invocation without shifting the legacy positional arguments.
-pub(crate) fn args_without_config_override(args: &[String]) -> Vec<String> {
+pub fn args_without_config_override(args: &[String]) -> Vec<String> {
     let mut stripped = Vec::with_capacity(args.len());
     let mut skip_value = false;
     for arg in args {
@@ -149,11 +163,11 @@ fn resolve_config_location_from(
 /// the executable directory is the base for config-relative defaults.
 pub(crate) fn config_location() -> ConfigLocation {
     let args: Vec<String> = std::env::args().collect();
-    resolve_config_location_from(&args, &process_paths(), |path| path.is_file())
+    resolve_config_location_from(&args, &process_paths(), crate::storage::path_is_file)
 }
 
 fn load_config_file(path: &Path) -> Option<Config> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::storage::read_file_to_string(path).ok()?;
     Some(Config::parse(&text))
 }
 
@@ -179,9 +193,9 @@ pub(crate) fn load_config() -> Option<Config> {
 }
 
 fn write_config_edits_to(path: &Path, edits: &[(&str, &str, &str)]) -> io::Result<()> {
-    let original = std::fs::read_to_string(path).unwrap_or_default();
+    let original = crate::storage::read_file_to_string(path).unwrap_or_default();
     let updated = config::update_text(&original, edits);
-    std::fs::write(path, updated)
+    crate::storage::write_file(path, updated.as_bytes())
 }
 
 pub(crate) fn write_config_edits(edits: &[(&str, &str, &str)]) -> io::Result<()> {
@@ -886,11 +900,18 @@ pub(crate) fn gamepad_edits(settings: &crate::input::GamepadSettings) -> Vec<(St
     push("pitch_sensitivity_percent", percent_text(settings.pitch_sensitivity));
     push("roll_sensitivity_percent", percent_text(settings.roll_sensitivity));
     push("yaw_sensitivity_percent", percent_text(settings.yaw_sensitivity));
-    // pad_invert_pitch/roll/yaw are deliberately not written: absent keys
-    // fall back to the shared inversion flags at load, and pinning them here
-    // would freeze the pad away from the unified inversion rows the menu
-    // edits. Hand-written overrides survive untouched because the transform
-    // only rewrites the keys in this list.
+    push(
+        "pad_invert_pitch",
+        settings.invert_pitch.config_value().to_string(),
+    );
+    push(
+        "pad_invert_roll",
+        settings.invert_roll.config_value().to_string(),
+    );
+    push(
+        "pad_invert_yaw",
+        settings.invert_yaw.config_value().to_string(),
+    );
     push("invert_collective", bool_text(settings.invert_collective));
     push("cyclic_pitch_axis", axis_text(settings.pitch_axis));
     push("cyclic_roll_axis", axis_text(settings.roll_axis));
@@ -914,6 +935,48 @@ pub(crate) fn persist_gamepad_settings(settings: &crate::input::GamepadSettings)
         .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
         .collect();
     write_config_edits(&edits)
+}
+
+pub(crate) fn persist_gamepad_device(device: Option<&str>) -> io::Result<()> {
+    write_config_edits(&[("controls", "device", device.unwrap_or("auto"))])
+}
+
+pub(crate) fn persist_soundbank(path: Option<&str>) -> io::Result<()> {
+    write_config_edits(&[("sound-music", "soundfont", path.unwrap_or("auto"))])
+}
+
+pub(crate) fn persist_view_cycle(cycle: &[u8]) -> io::Result<()> {
+    let value = if cycle.is_empty() {
+        "none".to_string()
+    } else {
+        cycle
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    write_config_edits(&[("camera", "view_cycle", &value)])
+}
+
+pub(crate) fn persist_zoom_presets(presets: &[u32]) -> io::Result<()> {
+    let value = presets
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    write_config_edits(&[("zoom", "zoom_presets", &value)])
+}
+
+pub(crate) fn persist_map_free_pan(enabled: bool) -> io::Result<()> {
+    write_config_edits(&[("menu", "map_free_pan", bool_text(enabled).as_str())])
+}
+
+pub(crate) fn persist_invert_reverse_steering(enabled: bool) -> io::Result<()> {
+    write_config_edits(&[(
+        "vehicle",
+        "invert_reverse_steering",
+        bool_text(enabled).as_str(),
+    )])
 }
 
 // ---- [net] multiplayer defaults -----------------------------------------
@@ -1551,7 +1614,13 @@ mod tests {
         assert!(updated.contains("sensitivity_percent = 200"));
         assert!((reloaded.deadzone - 0.0625).abs() < f32::EPSILON);
         // Unbound axes serialize as `none` rather than an empty value.
-        let stock = gamepad_edits(&GamepadSettings::default());
+        let mut unbound_stock = GamepadSettings::default();
+        unbound_stock.pitch_axis = PadAxisBinding::unbound();
+        unbound_stock.roll_axis = PadAxisBinding::unbound();
+        unbound_stock.yaw_axis = PadAxisBinding::unbound();
+        unbound_stock.collective_axis = PadAxisBinding::unbound();
+        unbound_stock.menu_axis = PadAxisBinding::unbound();
+        let stock = gamepad_edits(&unbound_stock);
         let axis_values: Vec<&str> = stock
             .iter()
             .filter(|(_, key, _)| key.ends_with("_axis"))
@@ -1559,6 +1628,20 @@ mod tests {
             .collect();
         assert_eq!(axis_values.len(), 5);
         assert!(axis_values.iter().all(|value| *value == "none"));
+        // The compiled defaults serialize the standard pad layout.
+        let defaults = gamepad_edits(&GamepadSettings::default());
+        let default_axis = |key: &str| {
+            defaults
+                .iter()
+                .find(|(_, candidate, _)| candidate == key)
+                .map(|(_, _, value)| value.as_str())
+                .expect("axis edit present")
+        };
+        assert_eq!(default_axis("cyclic_pitch_axis"), "gamepad:left_y");
+        assert_eq!(default_axis("cyclic_roll_axis"), "gamepad:left_x");
+        assert_eq!(default_axis("pedals_axis"), "gamepad:right_x");
+        assert_eq!(default_axis("collective_axis"), "gamepad:right_y");
+        assert_eq!(default_axis("menu_axis"), "gamepad:left_y");
     }
 
     #[test]

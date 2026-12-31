@@ -128,8 +128,9 @@ impl HudColorMode {
 /// Palette-indexed HUD pen colours. `primary`/`secondary` are the cyclic
 /// H-mode pair - byte-proven default mode 0 is white `ff ff ff` primary with
 /// light-gray `a1 a1 a1` secondary, NOT the green mode-1 pair. `warning` is
-/// the salmon/red emphasis colour used by flash paths, and `inset` is the
-/// dark gray `54 54 54` of the TD-box one-pixel inner pass.
+/// the salmon/red emphasis colour used by flash paths, `warning_dim` the dark
+/// red inactive emphasis colour, and `inset` the dark gray `54 54 54` of the
+/// TD-box one-pixel inner pass.
 #[derive(Debug, Clone, Copy)]
 pub struct HudColors {
     /// Cyclic primary line/text colour (default mode: white).
@@ -138,6 +139,8 @@ pub struct HudColors {
     pub secondary: u8,
     /// Emphasis flash: standard RGB 0xff6767.
     pub warning: u8,
+    /// Inactive emphasis: standard RGB 0x923131.
+    pub warning_dim: u8,
     /// TD-box inner pass: standard RGB 0x545454.
     pub inset: u8,
 }
@@ -494,6 +497,10 @@ pub struct HudInput<'a> {
     /// 2*half_initial_launch_range)` when launcher/missile ownership gates
     /// pass.
     pub hellfire_range_bar: Option<(i64, i64)>,
+    /// Oracle byte6 bit 0x10 altitude-lock/external-target state. The altitude
+    /// tape draws its target caret in bright red while this level is active and
+    /// dark red while inactive.
+    pub altitude_lock_active: bool,
     /// Oracle byte6 bit 0x40 hover-hold assist state after input-layer
     /// processing. Landing symbology is suppressed when this feature is off.
     pub hover_hold_active: bool,

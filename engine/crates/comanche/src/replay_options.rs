@@ -1,7 +1,7 @@
 use crate::cli_config::{parse_frame_dump_ticks, parse_resolution};
 
 #[derive(Debug, Clone)]
-pub(crate) struct ReplayOptions {
+pub struct ReplayOptions {
     pub(crate) recording: String,
     pub(crate) pff: String,
     pub(crate) trace: Option<String>,
@@ -121,7 +121,7 @@ fn parse_gameplay_tuning_spec(spec: &str) -> Result<cg_core::sim::GameplayTuning
 /// Parse the explicit replay CLI. The first positional argument is always
 /// the recording artifact; unlike the legacy positional subcommands, the PFF
 /// path is named so a `.REC` path is never mistaken for an archive.
-pub(crate) fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, String> {
+pub fn parse_replay_options(args: &[String]) -> Result<ReplayOptions, String> {
     let recording = args
         .get(2)
         .cloned()

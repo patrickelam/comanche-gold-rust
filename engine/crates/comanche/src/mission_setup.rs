@@ -1892,6 +1892,7 @@ fn build_mission_session_inner(
         primary: nearest_palette_index(primary_rgb, &palette),
         secondary: nearest_palette_index(secondary_rgb, &palette),
         warning: nearest_palette_index([255, 103, 103], &palette),
+        warning_dim: nearest_palette_index([146, 49, 49], &palette),
         inset: nearest_palette_index([84, 84, 84], &palette),
     };
     let hud_color = hud_colors.primary;
@@ -2310,7 +2311,7 @@ fn build_mission_session_inner(
             || config
                 .as_ref()
                 .is_some_and(|config| config.bool_or("video", config_store::SHOW_FPS_KEY, false)),
-        fps_window_start: std::time::Instant::now(),
+        fps_window_start: web_time::Instant::now(),
         fps_frames: 0,
         fps_value: 0,
         frame_timing: crate::mission_session::FrameTimingAccum::default(),

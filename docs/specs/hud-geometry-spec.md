@@ -1273,10 +1273,20 @@ rows `[anchor-1, anchor+cell]`, `anchor = height>>1` = 240:
    rail ends.
 5. A connector bar at `cy+cell/2` = 246 from the rail to the readout box's
    left edge (x98 to x113).
-6. For small-screen view slots a second parabolic marker - a stack of ~five
-   one-pixel-offset hlines pointing right, forming a `>` caret - is drawn in
-   a distinct palette index driven by a second object table `aa690[slot]`.
-   It is not yet implemented; the driving field is unresolved.
+6. For object-table slots below 10, an external-altitude target caret is
+   drawn left of the rail. The driving field is `aa690[slot]` (the dynamics
+   external altitude target), converted with the same
+   `clamp((target*0xc003>>32)-8, 0, 500)` scale; its centre row is
+   `deflect + (500-v)^2*height/1000000`. Every row starts at
+   `rail_x+2-a7d84`. When `height < 0x169` the caret is five rows tall:
+   short rows at centre±2 end at `rail_x-5`, and widened rows at centre±1
+   end at `rail_x-1`. At taller heights it is seven rows tall: short rows at
+   centre±3 end at `rail_x-7`, and widened rows occupy the other body rows.
+   Byte6 bit `0x10` of the slot control record selects the active pen
+   `DAT_004181b6` and inserts the widened centre row; with the bit clear the
+   pen is `DAT_004181b7` and the centre row is left open. This bit is the
+   K/L altitude-lock state, distinct from the Vertical Stabilizer
+   configuration bit `0x20`.
 
 `004b069f` (immediately after the tape) adds a `<` marker riding the
 readout box's left edge at `aedd4 = 113`: a vertical segment

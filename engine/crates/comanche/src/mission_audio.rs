@@ -45,8 +45,12 @@ pub(super) struct MissionAudio {
 
 impl MissionAudio {
     pub(super) fn new() -> Option<Self> {
-        let (stream, handle) = rodio::OutputStream::try_default().ok()?;
-        let trigger_sink = rodio::Sink::try_new(&handle).ok()?;
+        let (stream, handle) = rodio::OutputStream::try_default()
+            .map_err(|error| eprintln!("mission audio output stream unavailable: {error}"))
+            .ok()?;
+        let trigger_sink = rodio::Sink::try_new(&handle)
+            .map_err(|error| eprintln!("mission audio sink unavailable: {error}"))
+            .ok()?;
         let mixer = std::sync::Arc::new(audio::SharedSfxMixer::default());
         // Oracle trigger voice parameter 0xc000: centred control/pan byte 0,
         // volume byte 0xc0. The audible sink scalar is the oracle mixer's

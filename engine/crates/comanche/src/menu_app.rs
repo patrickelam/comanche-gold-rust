@@ -41,7 +41,7 @@ mod script_menu;
 mod services;
 mod user_missions;
 
-pub(crate) use capture::{capture_menu_frame, dump_frontend_corpus, menu};
+pub use capture::{capture_menu_frame, dump_frontend_corpus, menu};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuScreen {
@@ -76,6 +76,7 @@ enum OptionsPage {
     Hub,
     SoundMusic,
     Video,
+    ViewCycle,
     Flight,
     Controls,
     Enhancements,
@@ -92,6 +93,8 @@ enum OptionsEntry {
     Adjust(usize),
     /// Opens another Options page.
     Page(OptionsPage),
+    /// One camera mode row in the ordered view-cycle editor.
+    ViewCycleMode(usize),
     /// Opens the keybind editor with Options as its return screen.
     KeyBinds,
     /// Sub-page: back to the hub. Hub: leave Options entirely.
@@ -151,6 +154,82 @@ impl MenuTextEditor {
     /// untouched, matching the oracle modal's ESC-restore behavior.
     fn commit(self, career: &mut CareerImage) -> bool {
         commit_pilot_line_editor(career, self.slot, &self.editor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoundbankMenuCandidate {
+    path: PathBuf,
+    value: String,
+    label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionsTextEditKind {
+    Soundbank,
+    ZoomPresets,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OptionsTextEdit {
+    kind: OptionsTextEditKind,
+    text: String,
+    cursor: usize,
+}
+
+impl OptionsTextEdit {
+    fn new(kind: OptionsTextEditKind, text: String) -> Self {
+        let cursor = text.len();
+        Self { kind, text, cursor }
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.text[..self.cursor]
+            .chars()
+            .last()
+            .map(|ch| self.cursor - ch.len_utf8())
+            .unwrap_or(0);
+    }
+
+    fn move_right(&mut self) {
+        if let Some(ch) = self.text[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn insert(&mut self, ch: char) {
+        if ch.is_ascii() && !ch.is_ascii_control() && self.text.len() < 240 {
+            self.text.insert(self.cursor, ch);
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.text[..self.cursor]
+            .chars()
+            .last()
+            .map(|ch| self.cursor - ch.len_utf8())
+            .unwrap_or(0);
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    fn delete(&mut self) {
+        if let Some(ch) = self.text[self.cursor..].chars().next() {
+            self.text.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+        }
+    }
+
+    fn display(&self, width: usize) -> String {
+        let mut chars: Vec<char> = self.text.chars().collect();
+        let cursor = self.text[..self.cursor].chars().count();
+        chars.insert(cursor, '_');
+        let start = cursor.saturating_sub(width.saturating_sub(1));
+        let end = (start + width).min(chars.len());
+        chars[start..end].iter().collect()
     }
 }
 
@@ -844,6 +923,11 @@ struct GameApp {
     /// Shell-side device/SDL mapping configuration for joysticks and HOTAS
     /// devices that need physical-element translation before sampling.
     gamepad_host_config: cg_shell::GamepadHostConfig,
+    gamepad_devices: Vec<cg_shell::GamepadDeviceInfo>,
+    soundbank_selection: Option<String>,
+    soundbank_candidates: Vec<SoundbankMenuCandidate>,
+    zoom_presets: Vec<u32>,
+    view_cycle: Vec<u8>,
     /// Hold-to-scroll state for gamepad menu navigation: per-direction
     /// hold counters driving the delay-then-repeat step cadence.
     menu_pad_nav: input::MenuPadNav,
@@ -1037,6 +1121,7 @@ struct GameApp {
     /// Screen the Options page returns to on ESC - the script record it was
     /// launched from, or the prototype Main screen.
     options_return: Option<MenuScreen>,
+    options_text_edit: Option<OptionsTextEdit>,
     /// Immediate parent of the keybind editor - the Options screen -
     /// restored on ESC exactly like the other host screens' back edges.
     keybinds_return: MenuScreen,
@@ -1580,6 +1665,11 @@ impl GameApp {
             keybinds,
             gamepad_settings,
             gamepad_host_config,
+            gamepad_devices: Vec::new(),
+            soundbank_selection: None,
+            soundbank_candidates: Vec::new(),
+            zoom_presets: crate::camera::DEFAULT_ZOOM_PRESETS.to_vec(),
+            view_cycle: crate::camera::DEFAULT_VIEW_CYCLE.to_vec(),
             menu_pad_nav: input::MenuPadNav::default(),
             menu_map_free_pan: config
                 .as_ref()
@@ -1638,6 +1728,7 @@ impl GameApp {
             options_selected: 0,
             options_page: OptionsPage::Hub,
             options_return: None,
+            options_text_edit: None,
             keybinds_return: MenuScreen::Options,
             enhancements,
             gpu_capabilities: cg_shell::GpuDisplayCapabilities::default(),

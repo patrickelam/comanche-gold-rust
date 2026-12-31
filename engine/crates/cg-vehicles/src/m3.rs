@@ -81,10 +81,10 @@ pub fn profile() -> GroundVehicleProfile {
         dead_model_asset: "DEADM3.AI",
         move_verb: "TNK2",
         chassis: GroundChassisKind::Tracked,
-        hull_override: Some(50),
+        hull_override: Some(100),
         drive: GroundDriveProfile {
             max_forward_speed,
-            max_reverse_speed: ground_speed_mph(12),
+            max_reverse_speed: ground_speed_mph(12) * 3 / 2,
             acceleration: (max_forward_speed / 600).max(1),
             brake_deceleration: (max_forward_speed * 27 / 64).max(1),
             coast_deceleration: (max_forward_speed / 30).max(1),

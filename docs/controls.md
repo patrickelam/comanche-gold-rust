@@ -55,7 +55,12 @@ Retail axis directions are preserved internally. Inversion only changes player i
 invert_pitch = false
 invert_roll = false
 invert_yaw = false
+pad_invert_pitch = follow
+pad_invert_roll = follow
+pad_invert_yaw = follow
 ```
+
+The first three rows are shared by every input device. The `pad_invert_*` rows are gamepad-specific tri-state overrides: `follow` tracks the shared row dynamically, `false` forces normal pad travel, and `true` forces reversed pad travel. Options → Controls exposes both sets of rows.
 
 ### Cyclic
 
@@ -106,7 +111,7 @@ Player-driven ground vehicles use arcade driving actions rather than helicopter 
 | `vehicle_steer_right` | `Right,Numpad6` | steer right |
 | `vehicle_brake` | `LeftShift` | brake while held |
 
-`[vehicle] invert_reverse_steering` defaults to `true`, flipping the steering demand while backing up so reverse driving keeps car-like controls. Set it to `false` for raw transmission-style steering that always turns the same way.
+`[vehicle] invert_reverse_steering` defaults to `true`, flipping the steering demand while backing up so reverse driving keeps car-like controls. Set it to `false` for raw transmission-style steering that always turns the same way. The Options → Controls page edits it as Invert Reverse Steer.
 
 ## Ground turrets
 
@@ -137,6 +142,8 @@ These defaults overlap helicopter flight-system keys that have no meaning on a g
 Unmodified `E` is not the rotor control. It belongs to the mission-end path.
 
 For numeric altitude entry, type up to four digits, use Backspace to edit or Escape to cancel, and press Enter to accept.
+
+The ALT tape shows the external altitude target as a red caret. It is dark red with an open center row while altitude lock is inactive, and bright red with the center row filled while the K/L altitude-lock bit is active. The caret does not indicate the Vertical Stabilizer menu option.
 
 ## Weapons
 
@@ -216,7 +223,7 @@ Every camera row is independently bindable as `camera_mode_0` through `camera_mo
 
 ### View cycling
 
-`view_cycle_next` and `view_cycle_previous` step through the `[camera] view_cycle` list instead of selecting one fixed mode. Both ship unbound on the keyboard. The list is comma-separated mode bytes in decimal or `0x` hex and defaults to `0,1,5,17,4` (Forward Cockpit, Full Screen Cockpit, External Chase, External Front, Fly-by CAM). Stepping forward from a mode outside the list enters at the head of the list; stepping backward enters at the tail. `none` disables the cycle.
+`view_cycle_next` and `view_cycle_previous` step through the `[camera] view_cycle` list instead of selecting one fixed mode. Both ship unbound on the keyboard. The list is comma-separated mode bytes in decimal or `0x` hex and defaults to `0,1,5,17,4` (Forward Cockpit, Full Screen Cockpit, External Chase, External Front, Fly-by CAM). Stepping forward from a mode outside the list enters at the head of the list; stepping backward enters at the tail. `none` disables the cycle. Options → Video → View Cycle edits the same list: Enter includes or excludes a mode, and Left/Right moves an included mode earlier or later in the cycle.
 
 When the Team Mate View or External Team Mate mode (bytes 10/11) is in the list, it expands into one stop per team-mate: stepping forward through it walks the wingman first and then each remote player in a multiplayer session before moving on to the next listed mode, and stepping backward walks the same roster in reverse.
 
@@ -241,7 +248,7 @@ When the Team Mate View or External Team Mate mode (bytes 10/11) is in the list,
 | `help_overlay` | `Slash` | help overlay |
 | `team_mate_orders` | `M` | open/cancel wingman orders |
 
-`[zoom] zoom_presets` is a comma-separated list of magnification percentages of the selected platform's gunsight cap: `0` is unzoomed and `100` is that platform's maximum. Entries sort ascending, so `0,100` toggles directly between the endpoints and `0,50,100` adds a halfway stop.
+`[zoom] zoom_presets` is a comma-separated list of magnification percentages of the selected platform's gunsight cap: `0` is unzoomed and `100` is that platform's maximum. Entries sort ascending, so `0,100` toggles directly between the endpoints and `0,50,100` adds a halfway stop. Options → Video → Zoom Presets edits the list as text and applies the same sorting and clamping.
 
 While the wingman-order modal is open, digits 1 through 8 select orders instead of collective detents: Follow and Engage, Engage Air, Engage Ground, Follow and Evade, Scout Ahead, Cover Me, Stay Here, and Patrol Base.
 
@@ -307,7 +314,7 @@ With alternatives, the first source deflected past the deadzone wins each tick, 
 
 A configured `collective_axis` is authoritative: its position sets the persistent collective lever every tick, overriding the keyboard detents. Only the momentary endpoint inputs (the `=`/`-` keys, or whatever is bound to `collective_momentary_up`/`collective_momentary_down`) override it. Leave it unbound to fly collective from the keyboard — or bind `collective_up`/`collective_down` for rate-style lever control from digital inputs.
 
-When more than one device is connected, `[controls] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; `auto` selects the first connected device. Restart after changing it.
+When more than one device is connected, `[controls] device` selects the input device by numeric probe id, case-insensitive name substring, or 32-digit UUID without hyphens; `auto` selects the first connected device. Options → Controls → Input Device lists the connected devices by name, persists the stable UUID, and applies the selection immediately.
 
 ### Discovering joystick and HOTAS elements
 
@@ -344,9 +351,13 @@ These reshape input before physics. They are not separate physics models.
 
 ## In-game configuration
 
-The main menu's Options screen edits `comanche.cfg` directly, organized into categorized pages: Sound & Music, Video (resolution, gamma, render distances, GPU renderer), Flight Assists (flight model, hover hold, v-stab, overtorque, fantail mixing, cyclic limit), Controls (axis inversion), Enhancements, and Gameplay Tuning — all rendered in the retail menu fonts. The Edit Key Bindings hub row opens the binding table: one row per game function.
+The main menu's Options screen edits `comanche.cfg` directly, organized into categorized pages: Sound & Music, Video, Flight Assists, Controls, Enhancements, and Gameplay Tuning — all rendered in the retail menu fonts. The Edit Key Bindings hub row opens the binding table: one row per game function.
 
-The Controls page is the unified control-tuning surface: the shared axis inversion rows cover every input device, followed by the `[controls]` analog tuning rows — reverse collective, deadzone, global and per-axis sensitivity, collective endpoint margin, and collective rate. There is no enable toggle: a written binding is the enablement, and an unbound device does nothing. Percent rows step on fixed grids — quarter percents for deadzone and endpoint margin, five percents for sensitivities, one unit per adjust for collective rate — clamped at the same ranges the config loader applies. The `[controls] pad_invert_pitch`/`pad_invert_roll`/`pad_invert_yaw` keys remain as config-only device overrides for exotic hardware; absent, the pad follows the shared inversion flags, and menu writes never pin them.
+Sound & Music edits the save-game volume rows and `[sound-music] soundfont`. Left/Right cycles Auto and the SF2/DLS banks discovered beside the executable, in the working directory, in the asset install, and in the operating-system locations; Enter opens a small path editor for a config-relative or absolute path, with an empty value meaning Auto. Video edits resolution, presentation, renderer, and detail rows. Its Zoom Presets row edits `[zoom] zoom_presets` as a comma-separated list, and its View Cycle page edits the ordered `[camera] view_cycle` mode list.
+
+The Controls page is the unified control-tuning surface: the shared axis inversion rows cover every input device; the Pad Reverse rows cycle each gamepad axis through Follow Shared, Normal, and Reversed; and the analog rows edit reverse collective, deadzone, global and per-axis sensitivity, collective endpoint margin, and collective rate. The page also edits the preflight Map Free Pan behavior, ground vehicles' Invert Reverse Steer preference, and the Input Device selection. There is no enable toggle: a written binding is the enablement, and an unbound device does nothing. Percent rows step on fixed grids — quarter percents for deadzone and endpoint margin, five percents for sensitivities, one unit per adjust for collective rate — clamped at the same ranges the config loader applies.
+
+Gameplay Tuning edits `[gameplay-tuning] enemy_count` together with the per-side health, range, ammo, and weapon-category rows.
 
 In the binding table, Enter arms capture: the next input of any type — keyboard key or chord, mouse button, gamepad button, joystick button, or a firm stick/throttle deflection — is appended to the row in unified token form. Axis capture digitizes at half travel, so the small sideways wobble a stick picks up never registers; among deflected axes the greatest wins, which keeps diagonal pushes on the intended axis. Backspace/Delete clears the row entirely, and R restores the retail default. Changes are written immediately.
 

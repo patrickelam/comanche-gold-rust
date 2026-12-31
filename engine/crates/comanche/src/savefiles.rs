@@ -20,7 +20,7 @@ pub(crate) struct SaveFiles {
 }
 
 fn read_file(path: &Path) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+    crate::storage::read_file(path).ok()
 }
 
 /// Startup load: each file falls back independently to its clean-slate
@@ -43,10 +43,14 @@ pub(crate) fn load(game_dir: &Path) -> SaveFiles {
 /// to log.
 pub(crate) fn write(game_dir: &Path, files: &SaveFiles) -> Result<(), Vec<PathBuf>> {
     let mut failures = Vec::new();
-    if std::fs::write(game_dir.join(PREFERENCE_FILE_NAME), files.prefs.serialize()).is_err() {
+    if crate::storage::write_file(&game_dir.join(PREFERENCE_FILE_NAME), &files.prefs.serialize())
+        .is_err()
+    {
         failures.push(game_dir.join(PREFERENCE_FILE_NAME));
     }
-    if std::fs::write(game_dir.join(CAREER_FILE_NAME), files.career.serialize()).is_err() {
+    if crate::storage::write_file(&game_dir.join(CAREER_FILE_NAME), &files.career.serialize())
+        .is_err()
+    {
         failures.push(game_dir.join(CAREER_FILE_NAME));
     }
     if failures.is_empty() {

@@ -64,10 +64,10 @@ pub fn profile() -> GroundVehicleProfile {
         dead_model_asset: "DEADT80.AI",
         move_verb: "TANK",
         chassis: GroundChassisKind::Tracked,
-        hull_override: Some(80),
+        hull_override: Some(160),
         drive: GroundDriveProfile {
             max_forward_speed,
-            max_reverse_speed: ground_speed_mph(7),
+            max_reverse_speed: ground_speed_mph(7) * 3 / 2,
             acceleration: (max_forward_speed / 650).max(1),
             brake_deceleration: (max_forward_speed * 27 / 80).max(1),
             coast_deceleration: (max_forward_speed / 30).max(1),

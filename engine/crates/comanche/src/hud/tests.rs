@@ -209,6 +209,7 @@ fn targets_remaining_draws_at_oracle_cell_top_in_primary_pen() {
         primary: 42,
         secondary: 43,
         warning: 44,
+        warning_dim: 46,
         inset: 45,
     };
     draw_targets_remaining_status(
@@ -246,6 +247,7 @@ fn rocket_burst_status_draws_in_the_vacant_malfunction_row() {
         primary: 42,
         secondary: 43,
         warning: 44,
+        warning_dim: 46,
         inset: 45,
     };
     draw_rocket_burst_status(&mut frame, &font, colors, "ROCKETS: 2X");
@@ -272,6 +274,7 @@ fn melee_score_replaces_targets_with_kills_and_deaths_rows() {
         primary: 42,
         secondary: 43,
         warning: 44,
+        warning_dim: 46,
         inset: 45,
     };
     draw_targets_remaining_status(
@@ -558,6 +561,7 @@ fn hellfire_engagement_draw_gate_is_strict_oracle_threshold() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let mut frame = Frame::new(640, 480);
@@ -596,6 +600,7 @@ fn beam_snap_aperture_is_a_dotted_octagon() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let mut frame = Frame::new(320, 200);
@@ -615,6 +620,7 @@ fn beam_pipper_leaves_open_apex_until_assist_is_active() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     assert_eq!(beam_pipper_metrics(320), (5, 6));
@@ -744,6 +750,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let project = |_: i64, _: i64, _: i64| Some((160, 120));
@@ -774,6 +781,7 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
@@ -803,6 +811,100 @@ fn hud_vector_pass_renders_without_fonts_or_panicking() {
 }
 
 #[test]
+fn altitude_target_caret_uses_lock_state_color_and_center_row() {
+    let mut player = test_player();
+    player.dynamics.agl = 100 * 87_381;
+    player.dynamics.external_altitude_target = player.dynamics.agl;
+    let font = target_line_test_font();
+    let colors = HudColors {
+        primary: 11,
+        secondary: 12,
+        warning: 13,
+        warning_dim: 15,
+        inset: 14,
+    };
+    let project = |_: i64, _: i64, _: i64| None;
+    let make_input = |altitude_lock_active| HudInput {
+        player: &player,
+        tick: 0,
+        next_waypoint: None,
+        next_next_waypoint: None,
+        target: None,
+        enhanced_rocket_solution_point: None,
+        waypoint_name: None,
+        target_label: None,
+        memory_targets: [None; 6],
+        target_persistence_elapsed: false,
+        target_visible: false,
+        target_in_envelope: false,
+        target_high_priority_enemy: false,
+        target_mission_tracked: false,
+        detail: 3,
+        hellfire_range_bar: None,
+        altitude_lock_active,
+        hover_hold_active: false,
+        landing_cue: None,
+        selected_weapon: cg_core::WeaponSlot::Cannon,
+        cannon_reticle_mounts: [true, false],
+        ground_turret_servos: None,
+        ground_gun_sight: None,
+        ground_platform: false,
+        optical_zoom_scalar: 0x4000_0000,
+        camera_position: (player.x, player.z, player.alt),
+        project_world: &project,
+        target_project_world: None,
+        project_rotated: None,
+        alt_rate_marker: 0,
+        radar: None,
+        overspeed_threshold: 166,
+    };
+    let render = |active, width, height| {
+        let mut frame = Frame::new(width, height);
+        super::engine::draw_vertical_scale(&mut frame, Some(&font), colors, &make_input(active));
+        frame
+    };
+    let pixel = |frame: &Frame, x: i32, y: i32| {
+        frame.pixels[y as usize * frame.width + x as usize]
+    };
+
+    let active = render(true, 320, 200);
+    for x in 46..=49 {
+        assert_eq!(pixel(&active, x, 103), 13, "active centre row x{x}");
+    }
+    assert_eq!(pixel(&active, 45, 101), 13);
+    assert_eq!(pixel(&active, 46, 101), 13);
+    assert_eq!(pixel(&active, 45, 105), 13);
+    assert_eq!(pixel(&active, 46, 105), 13);
+
+    let inactive = render(false, 320, 200);
+    for x in 46..=49 {
+        assert_eq!(pixel(&inactive, x, 102), 15, "inactive upper body x{x}");
+        assert_eq!(pixel(&inactive, x, 103), 0, "inactive centre row stays open x{x}");
+    }
+    assert_eq!(pixel(&inactive, 45, 101), 15);
+    assert_eq!(pixel(&inactive, 46, 101), 15);
+    assert_eq!(pixel(&inactive, 45, 105), 15);
+    assert_eq!(pixel(&inactive, 46, 105), 15);
+
+    let active_large = render(true, 640, 480);
+    for x in 82..=89 {
+        assert_eq!(pixel(&active_large, x, 243), 13, "large active centre row x{x}");
+    }
+    for (x, y) in [(82, 240), (83, 240), (82, 246), (83, 246)] {
+        assert_eq!(pixel(&active_large, x, y), 13, "large active short row ({x},{y})");
+    }
+
+    let inactive_large = render(false, 640, 480);
+    for x in 82..=89 {
+        assert_eq!(pixel(&inactive_large, x, 242), 15, "large inactive upper body x{x}");
+        assert_eq!(pixel(&inactive_large, x, 243), 0, "large inactive centre row stays open x{x}");
+    }
+    for (x, y) in [(82, 240), (83, 240), (82, 246), (83, 246)] {
+        assert_eq!(pixel(&inactive_large, x, y), 15, "large inactive short row ({x},{y})");
+    }
+}
+
+#[test]
 fn target_projection_override_is_scoped_to_target_symbology() {
     use std::cell::RefCell;
 
@@ -811,6 +913,7 @@ fn target_projection_override_is_scoped_to_target_symbology() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let base_seen = RefCell::new(Vec::new());
@@ -859,6 +962,7 @@ fn target_projection_override_is_scoped_to_target_symbology() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
@@ -894,6 +998,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let project = |_: i64, _: i64, _: i64| Some((160, 100));
@@ -914,6 +1019,7 @@ fn landing_cue_frame(distance: u32, hover: bool) -> Frame {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: hover,
         landing_cue: Some(cg_core::sim::LandingCue {
             horizontal_distance: distance,
@@ -1074,6 +1180,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let seen = RefCell::new(Vec::new());
@@ -1100,6 +1207,7 @@ fn cannon_and_rocket_sights_use_their_distinct_servos() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Cannon,
@@ -1153,6 +1261,7 @@ fn enhanced_rocket_solution_point_overrides_fixed_direction_cue() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let seen = RefCell::new(Vec::new());
@@ -1177,6 +1286,7 @@ fn enhanced_rocket_solution_point_overrides_fixed_direction_cue() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
@@ -1212,6 +1322,7 @@ fn twin_cannon_reticles_project_independently() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let seen = RefCell::new(Vec::new());
@@ -1236,6 +1347,7 @@ fn twin_cannon_reticles_project_independently() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Cannon,
@@ -1337,6 +1449,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let fonts = HudFonts {
@@ -1369,6 +1482,7 @@ fn rocket_render_has_fixed_reference_plus_dropping_ibeam_without_lock() {
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Rockets,
@@ -1448,6 +1562,7 @@ fn cannon_sight_draws_box_and_outward_ticks() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     draw_cannon_sight(&mut frame, colors, 160, 100);
@@ -1502,6 +1617,7 @@ fn ground_ballistic_test_frame_with_roll(
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let camera_alt = player.alt;
@@ -1531,6 +1647,7 @@ fn ground_ballistic_test_frame_with_roll(
         target_mission_tracked: false,
         detail: 3,
         hellfire_range_bar: None,
+        altitude_lock_active: false,
         hover_hold_active: false,
         landing_cue: None,
         selected_weapon: cg_core::WeaponSlot::Cannon,
@@ -1766,6 +1883,7 @@ fn fixed_boresight_reference_matches_oracle_arm_geometry() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     draw_boresight_reference_shape(&mut frame, colors, 160, 100);
@@ -1792,6 +1910,7 @@ fn rocket_ibeam_has_no_vertical_edge_lines() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     draw_rocket_ibeam(&mut frame, colors, 160, 100);
@@ -2010,6 +2129,7 @@ fn radar_threat_line_is_reverse_target_link_and_terrain_mask_hides_it() {
         primary: 11,
         secondary: 12,
         warning: 13,
+        warning_dim: 15,
         inset: 14,
     };
     let distance = (RADAR_WORLD_SPAN / 4) as i32;

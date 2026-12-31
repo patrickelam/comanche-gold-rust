@@ -17,6 +17,11 @@
 
 use crate::midi_music::{oracle_stream_cue_timings, parse_smf_timing, OracleCueTiming};
 use cg_core::Config;
+// fluidsynth is the system-DLS fallback backend and exists only where a
+// system DLS can: it binds the native fluidsynth C library, which neither
+// compiles nor means anything in a browser. Browser builds render music
+// exclusively through rustysynth SF2 banks.
+#[cfg(not(target_arch = "wasm32"))]
 use fluidsynth_rs::{
     Interpolation as FluidInterpolation, Settings as FluidSettings, Synth as FluidSynth,
 };
@@ -43,6 +48,7 @@ fn windows98_synthesizer_settings() -> SynthesizerSettings {
     settings
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn windows98_fluidsynth_settings() -> FluidSettings {
     FluidSettings {
         sample_rate: MUSIC_SAMPLE_RATE as f32,
@@ -133,6 +139,37 @@ fn soundbank_candidates() -> Vec<SoundBankCandidate> {
     soundbank_candidates_from(&crate::config_store::process_paths().executable_dir)
 }
 
+pub(crate) fn existing_soundbank_paths() -> Vec<PathBuf> {
+    soundbank_candidates()
+        .into_iter()
+        .filter(|candidate| candidate.path.is_file())
+        .map(|candidate| candidate.path)
+        .collect()
+}
+
+pub(crate) fn soundbanks_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("sf2") || extension.eq_ignore_ascii_case("dls")
+                    })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+pub(crate) fn soundbank_kind_label_for_path(path: &Path) -> &'static str {
+    soundbank_kind_for_path(path).label()
+}
+
 fn soundbank_kind_for_path(path: &Path) -> SoundBankKind {
     if path
         .extension()
@@ -160,6 +197,20 @@ fn soundbank_kind_for_path(path: &Path) -> SoundBankKind {
     }
 }
 
+pub(crate) fn soundbank_config_value(config: Option<&Config>) -> Option<String> {
+    config
+        .and_then(|c| {
+            c.get("sound-music", "soundfont")
+                .or_else(|| c.get("audio", "soundfont"))
+                .or_else(|| c.get("audio", "soundbank"))
+        })
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && !matches!(value.to_ascii_lowercase().as_str(), "auto" | "none")
+        })
+        .map(str::to_string)
+}
+
 /// User-facing music output settings from `[audio]` in comanche.cfg.
 #[derive(Debug, Clone)]
 pub struct MusicAudioConfig {
@@ -175,21 +226,11 @@ impl MusicAudioConfig {
         // pre-reorganization `[audio]` section and its `soundbank` spelling
         // remain read-only migration sources. Either may name an SF2 or DLS
         // file. Relative paths belong to the config file's directory.
-        let soundbank = config
-            .and_then(|c| {
-                c.get("sound-music", "soundfont")
-                    .or_else(|| c.get("audio", "soundfont"))
-                    .or_else(|| c.get("audio", "soundbank"))
-            })
-            // Empty, `auto`, and `none` all mean automatic discovery, so a
-            // fully materialized config can show the key explicitly without
-            // pinning a bank path.
-            .filter(|value| {
-                let trimmed = value.trim();
-                !trimmed.is_empty()
-                    && !matches!(trimmed.to_ascii_lowercase().as_str(), "auto" | "none")
-            })
-            .map(|value| crate::config_store::resolve_config_relative_path(config_base_dir, value));
+        // Empty, `auto`, and `none` all mean automatic discovery, so a
+        // fully materialized config can show the key explicitly without
+        // pinning a bank path.
+        let soundbank = soundbank_config_value(config)
+            .map(|value| crate::config_store::resolve_config_relative_path(config_base_dir, &value));
         // Music volume is a save-file preference edited on the Options
         // Sound & Music page, not a config key; this initial gain is the
         // fallback for sessions that never received a preference block.
@@ -202,6 +243,7 @@ impl MusicAudioConfig {
 
 enum MidiClipData {
     RustySynth(Arc<MidiFile>),
+    #[cfg(not(target_arch = "wasm32"))]
     FluidSynth(Arc<[u8]>),
 }
 
@@ -219,6 +261,7 @@ struct MidiClip {
 
 enum MusicSynthBackend {
     RustySynth(MidiFileSequencer),
+    #[cfg(not(target_arch = "wasm32"))]
     FluidSynth(FluidSynth),
 }
 
@@ -226,6 +269,7 @@ impl MusicSynthBackend {
     fn kind(&self) -> SoundBankKind {
         match self {
             MusicSynthBackend::RustySynth(_) => SoundBankKind::SoundFont,
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(_) => SoundBankKind::Dls,
         }
     }
@@ -237,6 +281,7 @@ impl MusicSynthBackend {
                 let midi = MidiFile::new(&mut cursor).map_err(|error| error.to_string())?;
                 Ok(MidiClipData::RustySynth(Arc::new(midi)))
             }
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(synth) => {
                 synth.restart();
                 let loaded = synth.load_midi(bytes);
@@ -254,6 +299,7 @@ impl MusicSynthBackend {
                     sequencer.play(midi, false);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(synth) => {
                 if let MidiClipData::FluidSynth(bytes) = &clip.midi {
                     synth.restart();
@@ -268,18 +314,23 @@ impl MusicSynthBackend {
     fn stop(&mut self) {
         match self {
             MusicSynthBackend::RustySynth(sequencer) => sequencer.stop(),
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(synth) => synth.restart(),
         }
     }
 
-    fn render(&mut self, left: &mut [f32], right: &mut [f32], interleaved: &mut [f32]) {
+    // The interleaved scratch buffer exists for the fluidsynth backend's
+    // native output layout; rustysynth renders planar, so on wasm (where
+    // fluidsynth is compiled out) the parameter is intentionally unused.
+    fn render(&mut self, left: &mut [f32], right: &mut [f32], _interleaved: &mut [f32]) {
         match self {
             MusicSynthBackend::RustySynth(sequencer) => sequencer.render(left, right),
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(synth) => {
-                synth.render(interleaved);
+                synth.render(_interleaved);
                 for frame in 0..left.len() {
-                    left[frame] = interleaved[frame * 2];
-                    right[frame] = interleaved[frame * 2 + 1];
+                    left[frame] = _interleaved[frame * 2];
+                    right[frame] = _interleaved[frame * 2 + 1];
                 }
             }
         }
@@ -288,6 +339,7 @@ impl MusicSynthBackend {
     fn position(&self) -> f64 {
         match self {
             MusicSynthBackend::RustySynth(sequencer) => sequencer.get_position(),
+            #[cfg(not(target_arch = "wasm32"))]
             MusicSynthBackend::FluidSynth(synth) => {
                 synth.sample_clock() as f64 / f64::from(MUSIC_SAMPLE_RATE)
             }
@@ -310,6 +362,7 @@ fn load_soundbank(path: &Path, kind: SoundBankKind) -> Result<MusicSynthBackend,
                 synthesizer,
             )))
         }
+        #[cfg(not(target_arch = "wasm32"))]
         SoundBankKind::Dls => {
             let bytes = std::fs::read(path)
                 .map_err(|error| format!("DLS sound bank {}: {error}", path.display()))?;
@@ -319,6 +372,14 @@ fn load_soundbank(path: &Path, kind: SoundBankKind) -> Result<MusicSynthBackend,
                 .map_err(|error| format!("DLS sound bank {}: {error}", path.display()))?;
             Ok(MusicSynthBackend::FluidSynth(synth))
         }
+        // Browsers have no system DLS and no fluidsynth: a DLS bank is a
+        // configuration error there, surfaced explicitly rather than as a
+        // missing-file mystery.
+        #[cfg(target_arch = "wasm32")]
+        SoundBankKind::Dls => Err(format!(
+            "DLS sound bank {}: DLS banks are unsupported in the browser build; configure an SF2 soundfont",
+            path.display()
+        )),
     }
 }
 

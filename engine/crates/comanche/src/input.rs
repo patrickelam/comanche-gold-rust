@@ -932,7 +932,13 @@ pub fn unified_keybinds(config: Option<&cg_core::Config>) -> Keybinds {
         let Some(value) = config.get("gamepad", legacy_key) else {
             continue;
         };
+        // A present legacy key owns the pad portion of its action: pad
+        // tokens coming from the compiled defaults are replaced by the
+        // migrated legacy tokens, so `button_x = none` still means no pad
+        // binding exactly as it did when nothing compiled in. Keyboard and
+        // mouse bindings are never legacy-controllable and pass through.
         let mut keys: Vec<String> = keybinds.keys(action).to_vec();
+        keys.retain(|key| !key.starts_with("gamepad:") && !key.starts_with("sdl:"));
         for token in value.split(',') {
             let Some(canonical) = canonical_pad_token(token) else {
                 continue;
@@ -1411,7 +1417,6 @@ impl PadAxisBinding {
         }
     }
 
-    #[cfg(test)]
     pub fn single(axis: PadAxis) -> Self {
         PadAxisBinding {
             alternatives: [axis, PadAxis::None, PadAxis::None, PadAxis::None],
@@ -1654,6 +1659,61 @@ pub fn pad_button_hint(mask: u64) -> String {
     }
 }
 
+/// Gamepad inversion selection for one flight axis. `FollowShared` preserves
+/// the config-file tri-state: the pad tracks the shared inversion row until
+/// the user explicitly chooses a pad-specific direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadInversionMode {
+    FollowShared,
+    Normal,
+    Inverted,
+}
+
+impl PadInversionMode {
+    pub fn resolve(self, shared_inverted: bool) -> bool {
+        match self {
+            Self::FollowShared => shared_inverted,
+            Self::Normal => false,
+            Self::Inverted => true,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::FollowShared => "follow",
+            Self::Normal => "false",
+            Self::Inverted => "true",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::FollowShared => "FOLLOW SHARED",
+            Self::Normal => "NORMAL",
+            Self::Inverted => "REVERSED",
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::FollowShared, true) | (Self::Inverted, false) => Self::Normal,
+            (Self::Normal, true) | (Self::FollowShared, false) => Self::Inverted,
+            (Self::Inverted, true) | (Self::Normal, false) => Self::FollowShared,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" | "inverted" | "reverse" | "reversed" => {
+                Some(Self::Inverted)
+            }
+            "false" | "no" | "0" | "off" | "normal" => Some(Self::Normal),
+            "follow" | "shared" | "auto" | "inherit" => Some(Self::FollowShared),
+            _ => None,
+        }
+    }
+}
+
 /// Host-independent gamepad settings, loadable from `[controls]` in
 /// comanche.cfg. Every axis assignment, button binding, per-axis
 /// sensitivity, and per-axis inversion is data. Sensitivity multiplies
@@ -1670,12 +1730,12 @@ pub struct GamepadSettings {
     pub pitch_sensitivity: f32,
     pub roll_sensitivity: f32,
     pub yaw_sensitivity: f32,
-    /// Gamepad-specific axis inversion. Defaults follow the shared `[axes]`
-    /// inversion flags so a single inversion config covers keyboard and pad
-    /// unless the user overrides the pad separately.
-    pub invert_pitch: bool,
-    pub invert_roll: bool,
-    pub invert_yaw: bool,
+    /// Gamepad-specific axis inversion. `FollowShared` tracks the shared
+    /// inversion flags so one inversion setup covers keyboard and pad unless
+    /// the user overrides the pad separately.
+    pub invert_pitch: PadInversionMode,
+    pub invert_roll: PadInversionMode,
+    pub invert_yaw: PadInversionMode,
     /// Physical axis assignments for the semantic flight axes. Each is an
     /// ordered alternative list: `gamepad:` elements and raw `sdl:aN`
     /// device axes can both appear, and the first deflected source wins.
@@ -1699,11 +1759,13 @@ pub struct GamepadSettings {
 }
 
 impl Default for GamepadSettings {
-    /// Everything bindable compiles unbound: a `[controls]` key absent from
-    /// comanche.cfg maps nothing, so no physical button or axis ever acts
-    /// through a compiled default. Only the tuning parameters (deadzone,
-    /// sensitivity, inversion) carry oracle-derived defaults. There is no
-    /// enable flag: a written binding is the enablement.
+    /// The shipped pad layout is the standard Xbox-style controller face:
+    /// left stick flies the cyclic, right stick works pedals (horizontal)
+    /// and collective (vertical), and the left stick also steps menu
+    /// selections. A `[controls]` key written into comanche.cfg overrides
+    /// the matching row wholesale, so HOTAS users reassign axes exactly as
+    /// before. Tuning parameters (deadzone, sensitivity, inversion) carry
+    /// oracle-derived defaults.
     fn default() -> Self {
         GamepadSettings {
             deadzone: 0.0625,
@@ -1711,17 +1773,17 @@ impl Default for GamepadSettings {
             pitch_sensitivity: ORACLE_JOYSTICK_RESPONSE_MULTIPLIER,
             roll_sensitivity: ORACLE_JOYSTICK_RESPONSE_MULTIPLIER,
             yaw_sensitivity: ORACLE_JOYSTICK_RESPONSE_MULTIPLIER,
-            invert_pitch: false,
-            invert_roll: false,
-            invert_yaw: false,
-            pitch_axis: PadAxisBinding::unbound(),
-            roll_axis: PadAxisBinding::unbound(),
-            yaw_axis: PadAxisBinding::unbound(),
-            collective_axis: PadAxisBinding::unbound(),
-            collective_endpoint_margin: 0.0,
+            invert_pitch: PadInversionMode::FollowShared,
+            invert_roll: PadInversionMode::FollowShared,
+            invert_yaw: PadInversionMode::FollowShared,
+            pitch_axis: PadAxisBinding::single(PadAxis::LeftY),
+            roll_axis: PadAxisBinding::single(PadAxis::LeftX),
+            yaw_axis: PadAxisBinding::single(PadAxis::RightX),
+            collective_axis: PadAxisBinding::single(PadAxis::RightY),
+            collective_endpoint_margin: 0.05,
             invert_collective: false,
             collective_rate: 8,
-            menu_axis: PadAxisBinding::unbound(),
+            menu_axis: PadAxisBinding::single(PadAxis::LeftY),
         }
     }
 }
@@ -1729,7 +1791,20 @@ impl Default for GamepadSettings {
 impl GamepadSettings {
     fn axis_or(config: &cg_core::Config, key: &str, default: PadAxisBinding) -> PadAxisBinding {
         match controls_value(config, key) {
-            Some(text) => parse_pad_axis_binding(text),
+            Some(text) => {
+                let parsed = parse_pad_axis_binding(text);
+                if !parsed.is_unbound() {
+                    return parsed;
+                }
+                // Only an explicit none/unbound/off token disables the axis.
+                // Text with no recognizable token at all is garbage - a typo
+                // must not silently disable the control, so the compiled
+                // default survives instead.
+                let explicit_disable = text
+                    .split(',')
+                    .any(|token| parse_pad_axis(token) == Some(PadAxis::None));
+                if explicit_disable { parsed } else { default }
+            }
             None => default,
         }
     }
@@ -1753,43 +1828,22 @@ impl GamepadSettings {
                 per_axis("pitch_sensitivity_percent", settings.sensitivity);
             settings.roll_sensitivity = per_axis("roll_sensitivity_percent", settings.sensitivity);
             settings.yaw_sensitivity = per_axis("yaw_sensitivity_percent", settings.sensitivity);
-            // Gamepad inversion defaults to the shared inversion flags so a
-            // single inversion setup covers both keyboard and pad unless a
-            // gamepad-specific key overrides it. The shared flags read
-            // canonical `[controls] invert_*` with legacy `[axes]` fallback;
-            // the pad overrides are `pad_invert_*` in `[controls]`, with
-            // legacy `[gamepad] invert_*` as their migration source.
-            let shared_inversion = |key: &str, default: bool| -> bool {
-                if let Some(value) = c.get("controls", key) {
-                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
-                } else {
-                    c.bool_or("axes", key, default)
-                }
-            };
-            let pad_override = |pad_key: &str, legacy_key: &str, fallback: bool| -> bool {
-                // Canonical `pad_invert_*` in `[controls]` wins; the legacy
-                // `[gamepad] invert_*` spelling is the migration source.
+            // Gamepad inversion is tri-state. Canonical `pad_invert_*` in
+            // `[controls]` wins; legacy `[gamepad] invert_*` is the migration
+            // source. Missing keys and the explicit `follow` value both track
+            // the shared inversion rows dynamically when the axes are read.
+            let pad_override = |pad_key: &str, legacy_key: &str| -> PadInversionMode {
                 if let Some(value) = c.get("controls", pad_key) {
-                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
+                    PadInversionMode::parse(value).unwrap_or(PadInversionMode::FollowShared)
+                } else if let Some(value) = c.get("gamepad", legacy_key) {
+                    PadInversionMode::parse(value).unwrap_or(PadInversionMode::FollowShared)
                 } else {
-                    c.bool_or("gamepad", legacy_key, fallback)
+                    PadInversionMode::FollowShared
                 }
             };
-            settings.invert_pitch = pad_override(
-                "pad_invert_pitch",
-                "invert_pitch",
-                shared_inversion("invert_pitch", settings.invert_pitch),
-            );
-            settings.invert_roll = pad_override(
-                "pad_invert_roll",
-                "invert_roll",
-                shared_inversion("invert_roll", settings.invert_roll),
-            );
-            settings.invert_yaw = pad_override(
-                "pad_invert_yaw",
-                "invert_yaw",
-                shared_inversion("invert_yaw", settings.invert_yaw),
-            );
+            settings.invert_pitch = pad_override("pad_invert_pitch", "invert_pitch");
+            settings.invert_roll = pad_override("pad_invert_roll", "invert_roll");
+            settings.invert_yaw = pad_override("pad_invert_yaw", "invert_yaw");
             settings.invert_collective = controls_value(c, "invert_collective")
                 .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
                 .unwrap_or(settings.invert_collective);
@@ -1923,7 +1977,11 @@ pub struct GamepadAxes {
     pub yaw: i32,
 }
 
-pub fn gamepad_axes(state: &cg_shell::GamepadState, settings: &GamepadSettings) -> GamepadAxes {
+pub fn gamepad_axes(
+    state: &cg_shell::GamepadState,
+    settings: &GamepadSettings,
+    keybinds: &Keybinds,
+) -> GamepadAxes {
     if !state.connected {
         return GamepadAxes::default();
     }
@@ -1942,13 +2000,13 @@ pub fn gamepad_axes(state: &cg_shell::GamepadState, settings: &GamepadSettings) 
         roll: scale(settings.roll_axis, settings.roll_sensitivity),
         yaw: scale(settings.yaw_axis, settings.yaw_sensitivity),
     };
-    if settings.invert_pitch {
+    if settings.invert_pitch.resolve(keybinds.invert_pitch) {
         axes.pitch = -axes.pitch;
     }
-    if settings.invert_roll {
+    if settings.invert_roll.resolve(keybinds.invert_roll) {
         axes.roll = -axes.roll;
     }
-    if settings.invert_yaw {
+    if settings.invert_yaw.resolve(keybinds.invert_yaw) {
         axes.yaw = -axes.yaw;
     }
     axes
@@ -2468,7 +2526,7 @@ pub fn ground_control_input(
         turret_pitch = collective_pitch;
     }
     if input.gamepad.connected {
-        let axes = gamepad_axes(&input.gamepad, gamepad_settings);
+        let axes = gamepad_axes(&input.gamepad, gamepad_settings, keybinds);
         // gilrs stick-up is positive pitch travel (see gamepad_axes) and
         // positive throttle is forward motion, so the lanes share sign.
         throttle = merge_axis(throttle, axes.pitch);
@@ -2498,9 +2556,9 @@ pub fn ground_control_input(
     }
 }
 
-/// The standard-gamepad tuning layout the example config documents:
-/// stick axes on the left stick and right-stick X. Bindings compile
-/// unbound, so behavioral tests wire the layout explicitly.
+/// The standard-gamepad tuning layout: stick axes on the left stick and
+/// right-stick X. Behavioral tests wire the layout explicitly so they do
+/// not implicitly depend on the compiled defaults.
 #[cfg(test)]
 pub(crate) fn stock_gamepad_settings() -> GamepadSettings {
     GamepadSettings {
@@ -2512,10 +2570,11 @@ pub(crate) fn stock_gamepad_settings() -> GamepadSettings {
     }
 }
 
-/// The standard-gamepad button layout as unified action bindings - the
-/// same assignments the example config documents, expressed as `gamepad:`
-/// tokens appended to the oracle keyboard defaults. Behavioral tests use
-/// this wherever the pre-unification suite wired `button_*` masks.
+/// A standard-gamepad button layout as unified action bindings, expressed
+/// as `gamepad:` tokens appended to the oracle keyboard defaults.
+/// Behavioral tests wire the layout explicitly - independent of the
+/// compiled default layout - wherever the pre-unification suite wired
+/// `button_*` masks.
 #[cfg(test)]
 pub(crate) fn stock_unified_keybinds() -> Keybinds {
     let mut keybinds = Keybinds::defaults();
@@ -2909,6 +2968,7 @@ mod tests {
                 pedal: oracle_axis_control_byte(axes.yaw),
                 collective: 0x80,
                 right_shift_held: false,
+                altitude_lock: false,
             };
             let ctrl = process_controls(raw, FlightModel::Easy, &assists, st.stress);
             if tick >= 60 && ctrl.roll_cyclic == 0 && first_zero_tick.is_none() {
@@ -3562,7 +3622,8 @@ mod tests {
             right_stick: [0.5, 0.0],
             ..Default::default()
         };
-        let axes = gamepad_axes(&state, &settings);
+        let keybinds = Keybinds::defaults();
+        let axes = gamepad_axes(&state, &settings, &keybinds);
         assert_eq!(
             axes.roll, ORACLE_INTERNAL_LIMIT,
             "left stick right = roll right"
@@ -3572,13 +3633,20 @@ mod tests {
             "left stick down = aft cyclic"
         );
         assert!(axes.yaw > 0 && axes.yaw < ORACLE_INTERNAL_LIMIT);
+        let mut shared_inverted = keybinds.clone();
+        shared_inverted.invert_pitch = true;
+        let axes = gamepad_axes(&state, &settings, &shared_inverted);
+        assert_eq!(
+            axes.pitch, ORACLE_INTERNAL_LIMIT,
+            "follow-shared pad inversion tracks the shared pitch row"
+        );
         let inverted = GamepadSettings {
-            invert_pitch: true,
-            invert_roll: true,
-            invert_yaw: true,
+            invert_pitch: PadInversionMode::Inverted,
+            invert_roll: PadInversionMode::Inverted,
+            invert_yaw: PadInversionMode::Inverted,
             ..stock_gamepad_settings()
         };
-        let axes = gamepad_axes(&state, &inverted);
+        let axes = gamepad_axes(&state, &inverted, &keybinds);
         assert_eq!(axes.roll, -ORACLE_INTERNAL_LIMIT);
         assert_eq!(axes.pitch, ORACLE_INTERNAL_LIMIT);
         assert!(axes.yaw < 0);
@@ -3593,7 +3661,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            gamepad_axes(&state, &GamepadSettings::default()),
+            gamepad_axes(
+                &state,
+                &GamepadSettings::default(),
+                &Keybinds::defaults(),
+            ),
             GamepadAxes::default()
         );
     }
@@ -3639,8 +3711,12 @@ mod tests {
             PadAxisBinding::single(PadAxis::LeftTrigger)
         );
         assert!(settings.invert_collective);
-        assert!(settings.invert_pitch);
-        assert!(!settings.invert_roll, "absent keys keep defaults");
+        assert_eq!(settings.invert_pitch, PadInversionMode::Inverted);
+        assert_eq!(
+            settings.invert_roll,
+            PadInversionMode::FollowShared,
+            "absent keys follow the shared inversion rows"
+        );
         assert!((settings.pitch_sensitivity - 2.0).abs() < f32::EPSILON);
         assert!(
             (settings.roll_sensitivity - ORACLE_JOYSTICK_RESPONSE_MULTIPLIER).abs() < f32::EPSILON
@@ -3683,9 +3759,19 @@ mod tests {
         );
         // The migrated tokens are live pad bindings in the unified queries.
         assert_eq!(action_pad_mask(&keybinds, "fire"), gpb::WEST | gpb::NORTH);
-        // Without legacy keys the actions stay at their compiled defaults.
+        // A present legacy key owns the pad portion of its action: the
+        // compiled default pad token is replaced, not merged.
+        assert!(!fire.iter().any(|key| key == "gamepad:right_trigger"));
+        // Without legacy keys the actions stay at their compiled defaults,
+        // which bind the standard pad layout out of the box.
         let plain = unified_keybinds(None);
-        assert!(!plain.keys("fire").iter().any(|key| key.starts_with("gamepad:")));
+        assert!(plain.keys("fire").iter().any(|key| key == "gamepad:right_trigger"));
+        // An explicit `none` strips the pad portion entirely, preserving the
+        // pre-default meaning of a written unbinding.
+        let stripped = unified_keybinds(Some(&cg_core::Config::parse(
+            "[gamepad]\nbutton_fire = none\n",
+        )));
+        assert!(!stripped.keys("fire").iter().any(|key| key.starts_with("gamepad:")));
     }
 
     #[test]
@@ -3752,18 +3838,26 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_inversion_defaults_follow_shared_axes_section() {
+    fn gamepad_inversion_defaults_follow_shared_rows_dynamically() {
         let config = cg_core::Config::parse("[axes]\ninvert_pitch = true\ninvert_yaw = true\n");
         let settings = GamepadSettings::from_config(Some(&config));
-        assert!(settings.invert_pitch);
-        assert!(!settings.invert_roll);
-        assert!(settings.invert_yaw);
-        // An explicit gamepad key wins over the shared axes fallback.
+        assert_eq!(settings.invert_pitch, PadInversionMode::FollowShared);
+        assert_eq!(settings.invert_roll, PadInversionMode::FollowShared);
+        assert!(settings.invert_pitch.resolve(true));
+        assert!(!settings.invert_roll.resolve(false));
+        assert!(settings.invert_yaw.resolve(true));
+        // An explicit gamepad key wins over the shared inversion state.
         let config = cg_core::Config::parse(
             "[axes]\ninvert_pitch = true\n[gamepad]\ninvert_pitch = false\n",
         );
         let settings = GamepadSettings::from_config(Some(&config));
-        assert!(!settings.invert_pitch);
+        assert_eq!(settings.invert_pitch, PadInversionMode::Normal);
+        assert!(!settings.invert_pitch.resolve(true));
+        // Canonical `follow` is the explicit form of the absent-key state.
+        let config = cg_core::Config::parse("[controls]\npad_invert_pitch = follow\n");
+        let settings = GamepadSettings::from_config(Some(&config));
+        assert_eq!(settings.invert_pitch, PadInversionMode::FollowShared);
+        assert!(settings.invert_pitch.resolve(true));
     }
 
     #[test]
@@ -3825,7 +3919,7 @@ mod tests {
             right_stick: [0.0, 1.0],
             ..Default::default()
         };
-        let axes = gamepad_axes(&state, &settings);
+        let axes = gamepad_axes(&state, &settings, &Keybinds::defaults());
         assert_eq!(
             axes.pitch, ORACLE_INTERNAL_LIMIT,
             "pitch now follows right stick Y"
@@ -3854,7 +3948,7 @@ mod tests {
             left_stick: [half_travel, 1.0],
             ..Default::default()
         };
-        let axes = gamepad_axes(&state, &settings);
+        let axes = gamepad_axes(&state, &settings, &Keybinds::defaults());
         // Pitch at full travel with 0.5 sensitivity reaches only half scale.
         assert!((axes.pitch - ORACLE_INTERNAL_LIMIT / 2).abs() <= 1);
         // Roll at half travel with 2.0 sensitivity saturates at full scale.
@@ -3912,10 +4006,11 @@ mod tests {
         };
         assert_eq!(gamepad_collective_lever(&rest, &inverted), Some(0x3ff));
         // No configured axis (or inactive pad) yields no override.
-        assert_eq!(
-            gamepad_collective_lever(&state, &GamepadSettings::default()),
-            None
-        );
+        let unbound = GamepadSettings {
+            collective_axis: PadAxisBinding::unbound(),
+            ..GamepadSettings::default()
+        };
+        assert_eq!(gamepad_collective_lever(&state, &unbound), None);
         let disconnected = GamepadState {
             connected: false,
             ..state
@@ -3970,24 +4065,24 @@ mod tests {
         assert_eq!(action_pad_mask(&keybinds, "menu_tab_left"), gpb::WEST);
         assert_eq!(
             action_pad_mask(&keybinds, "menu_tab_right"),
-            0,
-            "absent keys are unbound: nothing acts through a compiled default"
+            gpb::RIGHT_BUMPER,
+            "absent keys keep the compiled default pad binding"
         );
         assert_eq!(
             action_pad_mask(&keybinds, "menu_up"),
-            0,
-            "absent keys are unbound: nothing acts through a compiled default"
+            gpb::DPAD_UP,
+            "absent keys keep the compiled default pad binding"
         );
         let defaults = GamepadSettings::default();
-        assert!(defaults.menu_axis.is_unbound());
-        assert!(defaults.pitch_axis.is_unbound());
-        assert!(defaults.roll_axis.is_unbound());
-        assert!(defaults.yaw_axis.is_unbound());
-        assert!(defaults.collective_axis.is_unbound());
+        assert_eq!(defaults.menu_axis, PadAxisBinding::single(PadAxis::LeftY));
+        assert_eq!(defaults.pitch_axis, PadAxisBinding::single(PadAxis::LeftY));
+        assert_eq!(defaults.roll_axis, PadAxisBinding::single(PadAxis::LeftX));
+        assert_eq!(defaults.yaw_axis, PadAxisBinding::single(PadAxis::RightX));
+        assert_eq!(defaults.collective_axis, PadAxisBinding::single(PadAxis::RightY));
         let default_keybinds = Keybinds::defaults();
-        assert_eq!(action_pad_mask(&default_keybinds, "menu_accept"), 0);
-        assert_eq!(action_pad_mask(&default_keybinds, "mission_exit"), 0);
-        assert_eq!(action_pad_mask(&default_keybinds, "fire"), 0);
+        assert_eq!(action_pad_mask(&default_keybinds, "menu_accept"), gpb::SOUTH);
+        assert_eq!(action_pad_mask(&default_keybinds, "mission_exit"), gpb::START);
+        assert_eq!(action_pad_mask(&default_keybinds, "fire"), gpb::RIGHT_TRIGGER);
     }
 
     #[test]
@@ -4245,11 +4340,10 @@ mod tests {
         // Every documented key is present so users can see and edit it.
         // Button bindings are not `[controls]` keys at all in the unified
         // table - they are `gamepad:`/`sdl:bN` tokens on the action lines.
-        // pad_invert_pitch/roll/yaw are deliberately absent from the example:
-        // they are exotic-hardware overrides documented in
-        // docs/joystick-setup.md, and writing them would pin the pad away
-        // from the shared inversion flags.
         for key in [
+            "pad_invert_pitch",
+            "pad_invert_roll",
+            "pad_invert_yaw",
             "deadzone_percent",
             "sensitivity_percent",
             "pitch_sensitivity_percent",

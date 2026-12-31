@@ -54,6 +54,30 @@ The `.AI` files are text descriptors inside `Resource.pff` (extract with
 assign teams per object, and the player spawn path forces player team bits
 regardless.
 
+### Current player-roster survivability and reverse-speed baseline
+
+The HP column is the player hull override, not necessarily the stock `.AI`
+hit-point fact above. Reverse speeds are effective miles per hour before
+fixed-point rounding.
+
+| Vehicle | Player HP | Max reverse mph |
+|---|---:|---:|
+| BRDM-2 | 60 | 22.5 |
+| BMP-2 | 100 | 18 |
+| T-80 | 160 | 10.5 |
+| T-90 | 180 | 9 |
+| M1A2 Abrams | 180 | 22.5 |
+| M3 Bradley | 100 | 18 |
+| WZ551 | 100 | 21 |
+| HMMWV | 30 | 27 |
+| ZSU-23-4 | 100 | 15 |
+| 2S6M Tunguska | 100 | 16.5 |
+| SA-8 Gecko | 100 | 19.5 |
+| SA-9 Gaskin | 100 | 22.5 |
+| SA-13 Gopher | 100 | 16.5 |
+| M109 Howitzer | 100 | 13.5 |
+| M35 Truck | 30 | 18 |
+
 ## 2. Locked design decisions
 
 ### 2.1 Driving [LOCKED]

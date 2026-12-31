@@ -39,25 +39,23 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
     }
 
     fn test_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::default();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: false,
-        }))?;
+        }))
+        .ok()?;
         // Mirror the interactive shell: adapter-specific format validation is
         // required for native-only sample counts such as 2x MSAA.
         let required_features =
             adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-        let pair = block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                required_features,
-                ..wgpu::DeviceDescriptor::default()
-            },
-            None,
-        ))
+        let pair = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..wgpu::DeviceDescriptor::default()
+        }))
         .ok()?;
-        pair.0.on_uncaptured_error(Box::new(|error| {
+        pair.0.on_uncaptured_error(std::sync::Arc::new(|error| {
             eprintln!("wgpu test validation error: {error}");
         }));
         Some((adapter, pair.0, pair.1))
@@ -213,15 +211,15 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
             .present_world(&mut encoder, &target)
             .expect("test GPU world present");
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(64 * 4),
                     rows_per_image: Some(64),
@@ -239,7 +237,7 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         receiver
             .recv()
             .expect("readback callback")
@@ -511,14 +509,14 @@ use std::task::{Context, RawWaker, RawWakerVTable, Waker};
         if !supported {
             return;
         }
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let renderer = GpuWorldRenderer::new_with_config(
             &device,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             2,
             false,
         );
-        let error = block_on(device.pop_error_scope());
+        let error = block_on(error_scope.pop());
         assert!(
             error.is_none(),
             "2x MSAA pipeline creation must not produce a validation error: {error:?}"

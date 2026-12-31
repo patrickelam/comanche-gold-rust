@@ -332,6 +332,7 @@ pub(super) fn integrate_helicopter_object_arm(
     is_player: bool,
     flight_services: &FlightServices,
     player_flight_input: FlightInput,
+    altitude_lock: bool,
     oracle: Option<crate::replay::OracleControlFrame>,
     gear_toggle: bool,
     rotor_toggle: bool,
@@ -387,6 +388,7 @@ pub(super) fn integrate_helicopter_object_arm(
         pedal: crate::helicopter_dynamics::oracle_axis_control_byte(input.yaw),
         collective,
         right_shift_held: input.right_shift,
+        altitude_lock: is_player && altitude_lock,
     };
     let mut control_frame = if is_player {
         if let Some(frame) = oracle {

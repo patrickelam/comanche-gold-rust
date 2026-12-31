@@ -109,6 +109,18 @@ pub fn build_router(state: S) -> Router {
         .route("/mcp", post(crate::mcp::http_handler))
         .with_state(state.clone());
 
+    // Browser game client: the wasm bundle is plain static content nested
+    // at /play. It deliberately bypasses the SPA fallback - a missing
+    // bundle means no route at all rather than a confusing admin-page
+    // render, and the client never falls back to index.html for unknown
+    // paths because it owns no client-side routes.
+    if let Some(dir) = play_dir(&state) {
+        if dir.join("index.html").is_file() {
+            let service = tower_http::services::ServeDir::new(&dir);
+            app = app.nest_service("/play", service);
+        }
+    }
+
     // Static SPA bundle (when present) with index fallback; otherwise a
     // built-in login/asset-setup page so visitors never hit a bare 404.
     let mut has_spa = false;
@@ -135,6 +147,22 @@ fn web_dir(state: &AppState) -> Option<std::path::PathBuf> {
         std::path::PathBuf::from("web/dist"),
         std::path::PathBuf::from("../web/dist"),
         std::path::PathBuf::from("server/web/dist"),
+    ] {
+        if candidate.join("index.html").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn play_dir(state: &AppState) -> Option<std::path::PathBuf> {
+    if let Some(configured) = &state.config.play_dir {
+        return Some(configured.clone());
+    }
+    for candidate in [
+        std::path::PathBuf::from("build/play"),
+        std::path::PathBuf::from("../build/play"),
+        std::path::PathBuf::from("server/build/play"),
     ] {
         if candidate.join("index.html").is_file() {
             return Some(candidate);
@@ -187,10 +215,28 @@ async fn web_security(
     let headers = response.headers_mut();
     headers.entry("x-content-type-options").or_insert(HeaderValue::from_static("nosniff"));
     headers.entry("referrer-policy").or_insert(HeaderValue::from_static("no-referrer"));
-    headers.entry("x-frame-options").or_insert(HeaderValue::from_static("DENY"));
-    headers.entry("content-security-policy").or_insert(HeaderValue::from_static(
-        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:",
+    // The game client is embedded by the admin SPA in a same-origin iframe,
+    // so /play responses must permit same-origin framing; everything else
+    // stays unframable.
+    let is_play = path.starts_with("/play");
+    headers.entry("x-frame-options").or_insert(HeaderValue::from_static(
+        if is_play { "SAMEORIGIN" } else { "DENY" },
     ));
+    // The game client's CSP adds wasm-unsafe-eval to script-src: WebAssembly
+    // compilation is blocked as script evaluation without it. The exception
+    // is scoped to the /play bundle only - the admin SPA and API keep the
+    // stricter policy. The only other differing directive is frame-ancestors
+    // ('self' vs 'none') for the iframe embed; the wasm module, its JS
+    // glue, and the page are all same-origin static files, and the client
+    // opens no connections of its own in the single-player build.
+    let csp = if is_play {
+        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; img-src 'self' data: blob:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:"
+    } else {
+        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:"
+    };
+    headers
+        .entry("content-security-policy")
+        .or_insert(HeaderValue::from_static(csp));
     if state.config.secure_cookies {
         headers.entry("strict-transport-security").or_insert(HeaderValue::from_static(
             "max-age=31536000; includeSubDomains",

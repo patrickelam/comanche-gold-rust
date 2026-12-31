@@ -744,8 +744,8 @@ Interpretation supported by the constants: `aa6b8` is a target clearance
 or altitude in position units. The first controller term is proportional
 position error (`error/4096`); the second is vertical velocity damping
 (one-tick clearance delta divided by 64); 0x80 is neutral collective.
-Control bit 0x20 is very probably Vertical Stabilizer. Bit 0x10 instead
-consumes the externally written `aa690` target. `aa690` is initialised
+Control bit 0x20 is Vertical Stabilizer. Bit 0x10 instead consumes the
+externally written `aa690` target. `aa690` is initialised
 from `DAT_00436224` in the object reset routine and can be written by
 control command nibble 0xd (lines 586–596). With the scale-20
 terrain calibration, the target clamp 0x29aaa04 is about 333.3

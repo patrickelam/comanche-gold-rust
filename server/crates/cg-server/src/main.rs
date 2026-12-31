@@ -95,6 +95,7 @@ fn parse_args(argv: &[String]) -> Args {
                 })
             }
             "--web-dir" => cfg.web_dir = Some(PathBuf::from(value(&mut index))),
+            "--play-dir" => cfg.play_dir = Some(PathBuf::from(value(&mut index))),
             "--secure-cookies" => cfg.secure_cookies = true,
             "--server-url" => server_url = Some(value(&mut index)),
             "--token" => token = Some(value(&mut index)),

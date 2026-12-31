@@ -1,5 +1,139 @@
 use super::*;
 
+fn menu_upper_short(text: &str, width: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                ch.to_ascii_uppercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    if text.chars().count() > width {
+        let mut shortened: String = text.chars().take(width.saturating_sub(1)).collect();
+        shortened.push('.');
+        shortened
+    } else {
+        text
+    }
+}
+
+fn canonical_path(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    left == right || canonical_path(left) == canonical_path(right)
+}
+
+fn relative_config_value(path: &std::path::Path, base_dir: &std::path::Path) -> Option<String> {
+    let path = canonical_path(path);
+    let base_dir = canonical_path(base_dir);
+    let path_components: Vec<_> = path.components().collect();
+    let base_components: Vec<_> = base_dir.components().collect();
+    let common = path_components
+        .iter()
+        .zip(base_components.iter())
+        .take_while(|(path_component, base_component)| path_component == base_component)
+        .count();
+    let mut relative = PathBuf::new();
+    for component in &base_components[common..] {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return None;
+        }
+        relative.push("..");
+    }
+    for component in &path_components[common..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        None
+    } else {
+        Some(relative.to_string_lossy().into_owned())
+    }
+}
+
+fn camera_mode_menu_label(mode: u8) -> String {
+    let name = crate::camera::MODE_TABLE[mode as usize].name;
+    let base = name.split_once(' ').map(|(_, base)| base).unwrap_or(name);
+    let label = format!("{base} #{mode:02}");
+    label.chars().take(24).collect()
+}
+
+fn soundbank_label(path: &std::path::Path) -> String {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let text = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|parent| format!("{}/{}", parent.to_string_lossy(), file))
+        .unwrap_or(file);
+    let kind = crate::music_audio::soundbank_kind_label_for_path(path);
+    let extension_matches = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(kind));
+    let text = if extension_matches {
+        text
+    } else {
+        format!("{text} {kind}")
+    };
+    menu_upper_short(&text, 20)
+}
+
+fn collect_soundbank_candidates(
+    config: Option<&cg_core::Config>,
+    base_dir: &std::path::Path,
+    selection: Option<&str>,
+) -> Vec<SoundbankMenuCandidate> {
+    let selected_path = selection.map(|value| config_store::resolve_config_relative_path(base_dir, value));
+    let process_paths = config_store::process_paths();
+    let mut dirs = vec![
+        process_paths.executable_dir.clone(),
+        process_paths.working_dir.clone(),
+    ];
+    if let Some(asset_dir) = config_store::configured_asset_dir(config, base_dir) {
+        dirs.push(asset_dir);
+    }
+    if let Some(parent) = selected_path.as_ref().and_then(|path| path.parent()) {
+        dirs.push(parent.to_path_buf());
+    }
+    let mut seen_dirs = std::collections::HashSet::new();
+    dirs.retain(|dir| seen_dirs.insert(canonical_path(dir)));
+
+    let mut paths = crate::music_audio::existing_soundbank_paths();
+    for dir in dirs {
+        paths.extend(crate::music_audio::soundbanks_in_dir(&dir));
+    }
+
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    for path in paths {
+        let key = canonical_path(&path);
+        if !seen_paths.insert(key.clone()) {
+            continue;
+        }
+        let selected = selected_path
+            .as_ref()
+            .is_some_and(|selected_path| same_path(selected_path, &key));
+        let value = if selected {
+            selection.expect("selected soundbank value").to_string()
+        } else {
+            relative_config_value(&key, base_dir).unwrap_or_else(|| key.to_string_lossy().into_owned())
+        };
+        candidates.push(SoundbankMenuCandidate {
+            label: soundbank_label(&key),
+            path: key,
+            value,
+        });
+    }
+    candidates
+}
+
 impl GameApp {
     // ---- options screen --------------------------------------------------
     //
@@ -47,6 +181,15 @@ impl GameApp {
     const OPTION_PAD_ENDPOINT_MARGIN: usize = 31;
     const OPTION_PAD_COLLECTIVE_RATE: usize = 32;
     const OPTION_ROCKET_BURST_MODE: usize = 33;
+    const OPTION_MAP_FREE_PAN: usize = 34;
+    const OPTION_INVERT_REVERSE_STEERING: usize = 35;
+    const OPTION_ENEMY_COUNT: usize = 36;
+    const OPTION_INPUT_DEVICE: usize = 37;
+    const OPTION_SOUNDBANK: usize = 38;
+    const OPTION_ZOOM_PRESETS: usize = 39;
+    const OPTION_PAD_INVERT_PITCH: usize = 40;
+    const OPTION_PAD_INVERT_ROLL: usize = 41;
+    const OPTION_PAD_INVERT_YAW: usize = 42;
     /// First row id of the Gameplay Tuning editors. Row ids encode
     /// `side_index * 16 + field` where field 0/1/2 are the health/range/
     /// ammo percentages and 3..=9 are the weapon-category toggles in
@@ -59,18 +202,42 @@ impl GameApp {
     /// host-owned setting is re-read on entry so edits made by BAR0 in a
     /// mission or by hand are picked up.
     pub(crate) fn enter_options(&mut self, return_screen: Option<MenuScreen>) {
-        let config = config_store::load_config();
+        let loaded = config_store::load_host_config();
+        let config = loaded.config;
         self.keybinds = input::unified_keybinds(config.as_ref());
         self.gamepad_settings = input::GamepadSettings::from_config(config.as_ref());
+        self.gamepad_host_config = input::gamepad_host_config(config.as_ref());
+        self.gamepad_devices = cg_shell::connected_gamepad_devices();
+        self.soundbank_selection = crate::music_audio::soundbank_config_value(config.as_ref());
+        self.soundbank_candidates = collect_soundbank_candidates(
+            config.as_ref(),
+            &loaded.location.base_dir,
+            self.soundbank_selection.as_deref(),
+        );
+        self.options_text_edit = None;
         self.menu_map_free_pan = config
             .as_ref()
             .is_some_and(|config| config.bool_or("menu", "map_free_pan", false));
+        self.ground_invert_reverse_steering = config
+            .as_ref()
+            .map_or(true, |config| config.bool_or("vehicle", "invert_reverse_steering", true));
         self.flight_tuning = FlightTuning::from_config(config.as_ref());
         self.enhancements = config_store::EnhancementSettings::from_config(config.as_ref());
         self.show_fps = config
             .as_ref()
             .is_some_and(|config| config.bool_or("video", config_store::SHOW_FPS_KEY, false));
         self.gameplay_tuning = config_store::tuning_from_config(config.as_ref());
+        self.zoom_presets = config
+            .as_ref()
+            .and_then(|config| config.get("zoom", "zoom_presets"))
+            .map(crate::camera::parse_zoom_presets)
+            .filter(|presets| !presets.is_empty())
+            .unwrap_or_else(|| crate::camera::DEFAULT_ZOOM_PRESETS.to_vec());
+        self.view_cycle = config
+            .as_ref()
+            .and_then(|config| config.get("camera", "view_cycle"))
+            .map(crate::camera::parse_view_cycle)
+            .unwrap_or_else(|| crate::camera::DEFAULT_VIEW_CYCLE.to_vec());
         self.configured_resolution =
             configured_file_resolution().unwrap_or(self.configured_resolution);
         self.options_return = return_screen;
@@ -113,6 +280,7 @@ impl GameApp {
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Tuning => vec![
+                ("Enemy Count %".to_string(), adjust(Self::OPTION_ENEMY_COUNT)),
                 (
                     "Player".to_string(),
                     OptionsEntry::Page(OptionsPage::TuningGroup(cg_core::sim::TuningSide::Player)),
@@ -150,6 +318,7 @@ impl GameApp {
                 ("Sound Volume".to_string(), adjust(Self::OPTION_SOUND_VOLUME)),
                 ("Menu Music".to_string(), adjust(Self::OPTION_MENU_MUSIC)),
                 ("In-Game Music".to_string(), adjust(Self::OPTION_IN_GAME_MUSIC)),
+                ("Sound Bank".to_string(), adjust(Self::OPTION_SOUNDBANK)),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Video => vec![
@@ -171,8 +340,31 @@ impl GameApp {
                 ),
                 ("GPU MSAA".to_string(), adjust(Self::OPTION_GPU_MSAA)),
                 ("GPU FXAA".to_string(), adjust(Self::OPTION_GPU_FXAA)),
+                (
+                    "Zoom Presets".to_string(),
+                    adjust(Self::OPTION_ZOOM_PRESETS),
+                ),
+                (
+                    "View Cycle".to_string(),
+                    OptionsEntry::Page(OptionsPage::ViewCycle),
+                ),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
+            OptionsPage::ViewCycle => {
+                let mut entries: Vec<(String, OptionsEntry)> = self
+                    .view_cycle_display_modes()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mode)| {
+                        (
+                            camera_mode_menu_label(mode),
+                            OptionsEntry::ViewCycleMode(index),
+                        )
+                    })
+                    .collect();
+                entries.push(("Back".to_string(), OptionsEntry::Back));
+                entries
+            }
             OptionsPage::Flight => vec![
                 ("Flight Model".to_string(), adjust(Self::OPTION_FLIGHT_MODEL)),
                 ("Hover Hold".to_string(), adjust(Self::OPTION_HOVER_HOLD)),
@@ -183,13 +375,26 @@ impl GameApp {
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             // One unified control-tuning page: the shared inversion flags
-            // cover every input device, and the analog rows below them are
-            // the `[gamepad]` section's device-response tuning. There is no
-            // enable row - a written binding is the enablement.
+            // cover every input device, the pad rows expose their tri-state
+            // overrides, and the analog rows below them are the device-response
+            // tuning. There is no enable row - a written binding is the
+            // enablement.
             OptionsPage::Controls => vec![
                 ("Reverse Pitch".to_string(), adjust(Self::OPTION_INVERT_PITCH)),
                 ("Reverse Roll".to_string(), adjust(Self::OPTION_INVERT_ROLL)),
                 ("Reverse Yaw".to_string(), adjust(Self::OPTION_INVERT_YAW)),
+                (
+                    "Pad Reverse Pitch".to_string(),
+                    adjust(Self::OPTION_PAD_INVERT_PITCH),
+                ),
+                (
+                    "Pad Reverse Roll".to_string(),
+                    adjust(Self::OPTION_PAD_INVERT_ROLL),
+                ),
+                (
+                    "Pad Reverse Yaw".to_string(),
+                    adjust(Self::OPTION_PAD_INVERT_YAW),
+                ),
                 (
                     "Reverse Collective".to_string(),
                     adjust(Self::OPTION_PAD_INVERT_COLLECTIVE),
@@ -219,6 +424,12 @@ impl GameApp {
                     "Collective Rate".to_string(),
                     adjust(Self::OPTION_PAD_COLLECTIVE_RATE),
                 ),
+                ("Map Free Pan".to_string(), adjust(Self::OPTION_MAP_FREE_PAN)),
+                (
+                    "Invert Reverse Steer".to_string(),
+                    adjust(Self::OPTION_INVERT_REVERSE_STEERING),
+                ),
+                ("Input Device".to_string(), adjust(Self::OPTION_INPUT_DEVICE)),
                 ("Back".to_string(), OptionsEntry::Back),
             ],
             OptionsPage::Enhancements => vec![
@@ -270,6 +481,7 @@ impl GameApp {
             Self::OPTION_SOUND_VOLUME => self.save_files.prefs.sound_volume_index().to_string(),
             Self::OPTION_MENU_MUSIC => self.save_files.prefs.menu_music_index().to_string(),
             Self::OPTION_IN_GAME_MUSIC => self.save_files.prefs.in_game_music_index().to_string(),
+            Self::OPTION_SOUNDBANK => self.soundbank_state_label(),
             Self::OPTION_RESOLUTION => format!(
                 "{}X{}",
                 self.configured_resolution.0, self.configured_resolution.1
@@ -301,6 +513,15 @@ impl GameApp {
             Self::OPTION_INVERT_PITCH => on_off_label(self.keybinds.invert_pitch).to_string(),
             Self::OPTION_INVERT_ROLL => on_off_label(self.keybinds.invert_roll).to_string(),
             Self::OPTION_INVERT_YAW => on_off_label(self.keybinds.invert_yaw).to_string(),
+            Self::OPTION_PAD_INVERT_PITCH => {
+                self.gamepad_settings.invert_pitch.menu_label().to_string()
+            }
+            Self::OPTION_PAD_INVERT_ROLL => {
+                self.gamepad_settings.invert_roll.menu_label().to_string()
+            }
+            Self::OPTION_PAD_INVERT_YAW => {
+                self.gamepad_settings.invert_yaw.menu_label().to_string()
+            }
             Self::OPTION_PAD_INVERT_COLLECTIVE => {
                 on_off_label(self.gamepad_settings.invert_collective).to_string()
             }
@@ -326,6 +547,14 @@ impl GameApp {
             Self::OPTION_PAD_COLLECTIVE_RATE => {
                 self.gamepad_settings.collective_rate.to_string()
             }
+            Self::OPTION_MAP_FREE_PAN => on_off_label(self.menu_map_free_pan).to_string(),
+            Self::OPTION_INVERT_REVERSE_STEERING => {
+                on_off_label(self.ground_invert_reverse_steering).to_string()
+            }
+            Self::OPTION_ENEMY_COUNT => {
+                format!("{}%", self.gameplay_tuning.enemy_count_percent)
+            }
+            Self::OPTION_INPUT_DEVICE => self.input_device_label(),
             Self::OPTION_ENHANCED_ROCKETS => on_off_label(self.enhancements.enhanced_rockets).to_string(),
             Self::OPTION_ROCKET_BURST_MODE => {
                 self.enhancements.rocket_burst_mode.label().to_string()
@@ -354,6 +583,18 @@ impl GameApp {
                 .label()
                 .to_string(),
             Self::OPTION_GPU_FXAA => on_off_label(self.enhancements.gpu_fxaa).to_string(),
+            Self::OPTION_ZOOM_PRESETS => {
+                if let Some(edit) = self.options_text_edit.as_ref() {
+                    if edit.kind == OptionsTextEditKind::ZoomPresets {
+                        return Some(edit.display(22));
+                    }
+                }
+                self.zoom_presets
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
             row if row >= Self::OPTION_TUNING_BASE => {
                 let Some((side, field)) = self.tuning_row_target(row) else {
                     return None;
@@ -387,6 +628,7 @@ impl GameApp {
             OptionsPage::Hub => "Options",
             OptionsPage::SoundMusic => "Sound & Music",
             OptionsPage::Video => "Video",
+            OptionsPage::ViewCycle => "View Cycle",
             OptionsPage::Flight => "Flight Assists",
             OptionsPage::Controls => "Controls",
             OptionsPage::Enhancements => "Enhancements",
@@ -404,6 +646,18 @@ impl GameApp {
         if self.options_page == OptionsPage::Video {
             rows.push((
                 "|.|0|dGPU renderer preferred; distances extend stock range".to_string(),
+                None,
+            ));
+        }
+        if self.options_page == OptionsPage::SoundMusic {
+            rows.push((
+                "|.|0|dSound Bank: arrows cycle; ENTER edits path".to_string(),
+                None,
+            ));
+        }
+        if self.options_page == OptionsPage::ViewCycle {
+            rows.push((
+                "|.|0|dENTER add/remove; LEFT/RIGHT reorder numbered stops".to_string(),
                 None,
             ));
         }
@@ -425,6 +679,14 @@ impl GameApp {
                     } else {
                         format!("  |d{label:<24}|d{state}")
                     }
+                }
+                OptionsEntry::ViewCycleMode(index) => {
+                    let state = if *index < self.view_cycle.len() {
+                        format!("{:02}", index + 1)
+                    } else {
+                        "--".to_string()
+                    };
+                    format!("  |g{label:<24}|b{state}")
                 }
                 OptionsEntry::Back => "  |wBack".to_string(),
                 _ => format!("  |g{label}"),
@@ -479,6 +741,313 @@ impl GameApp {
         let steps = (current * 20.0).round() as i32;
         let next = (if forward { steps + 1 } else { steps - 1 }).clamp(1, 80);
         next as f32 / 20.0
+    }
+
+    fn view_cycle_display_modes(&self) -> Vec<u8> {
+        let mut modes = self.view_cycle.clone();
+        for mode in 0..crate::camera::MODE_COUNT {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        modes
+    }
+
+    fn persist_view_cycle_choice(&mut self) {
+        if let Err(error) = config_store::persist_view_cycle(&self.view_cycle) {
+            self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+        } else {
+            self.notice = None;
+        }
+    }
+
+    fn toggle_view_cycle_mode(&mut self, display_index: usize) {
+        let modes = self.view_cycle_display_modes();
+        let Some(mode) = modes.get(display_index).copied() else {
+            return;
+        };
+        if display_index < self.view_cycle.len() {
+            self.view_cycle.remove(display_index);
+        } else if !self.view_cycle.contains(&mode) {
+            self.view_cycle.push(mode);
+        }
+        self.persist_view_cycle_choice();
+    }
+
+    fn move_view_cycle_mode(&mut self, display_index: usize, forward: bool) {
+        if display_index >= self.view_cycle.len() {
+            return;
+        }
+        let next = if forward {
+            display_index.saturating_add(1).min(self.view_cycle.len().saturating_sub(1))
+        } else {
+            display_index.saturating_sub(1)
+        };
+        if next == display_index {
+            return;
+        }
+        let mode = self.view_cycle.remove(display_index);
+        self.view_cycle.insert(next, mode);
+        self.options_selected = next;
+        self.persist_view_cycle_choice();
+    }
+
+    fn canonical_input_device_selection(&self) -> Option<String> {
+        let current = self.gamepad_host_config.device.as_deref()?;
+        Some(
+            self.gamepad_devices
+                .iter()
+                .find(|device| device.matches_selector(current))
+                .map(|device| device.uuid.clone())
+                .unwrap_or_else(|| current.to_string()),
+        )
+    }
+
+    fn input_device_choices(&self) -> Vec<Option<String>> {
+        let mut choices = vec![None];
+        if let Some(current) = self.canonical_input_device_selection() {
+            if !self
+                .gamepad_devices
+                .iter()
+                .any(|device| device.uuid == current)
+            {
+                choices.push(Some(current));
+            }
+        }
+        choices.extend(
+            self.gamepad_devices
+                .iter()
+                .map(|device| Some(device.uuid.clone())),
+        );
+        choices
+    }
+
+    fn input_device_label(&self) -> String {
+        let Some(selector) = self.gamepad_host_config.device.as_deref() else {
+            return "AUTO".to_string();
+        };
+        let text = self
+            .gamepad_devices
+            .iter()
+            .find(|device| device.matches_selector(selector))
+            .map(|device| device.display_name())
+            .unwrap_or_else(|| {
+                if selector.len() == 32 && selector.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    "missing device".to_string()
+                } else {
+                    selector.to_string()
+                }
+            });
+        let text: String = text
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        if text.chars().count() > 20 {
+            let mut shortened: String = text.chars().take(19).collect();
+            shortened.push('.');
+            shortened
+        } else {
+            text
+        }
+    }
+
+    fn cycle_input_device(&mut self, forward: bool) {
+        let choices = self.input_device_choices();
+        let current = self.canonical_input_device_selection();
+        let index = choices
+            .iter()
+            .position(|choice| choice.as_deref() == current.as_deref())
+            .unwrap_or(0) as i32;
+        let count = choices.len() as i32;
+        let next = choices[(index + if forward { 1 } else { -1 }).rem_euclid(count) as usize].clone();
+        self.gamepad_host_config.device = next.clone();
+        if let Err(error) = config_store::persist_gamepad_device(next.as_deref()) {
+            self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+        } else {
+            self.notice = None;
+        }
+    }
+
+    fn resolved_soundbank_path(value: &str) -> PathBuf {
+        config_store::resolve_config_relative_path(&config_store::config_location().base_dir, value)
+    }
+
+    fn canonical_soundbank_selection(&self) -> Option<String> {
+        let current = self.soundbank_selection.as_deref()?;
+        let resolved = Self::resolved_soundbank_path(current);
+        Some(
+            self.soundbank_candidates
+                .iter()
+                .find(|candidate| same_path(&candidate.path, &resolved))
+                .map(|candidate| candidate.value.clone())
+                .unwrap_or_else(|| current.to_string()),
+        )
+    }
+
+    fn soundbank_choices(&self) -> Vec<Option<String>> {
+        let mut choices = vec![None];
+        if let Some(current) = self.canonical_soundbank_selection() {
+            if !self
+                .soundbank_candidates
+                .iter()
+                .any(|candidate| candidate.value == current)
+            {
+                choices.push(Some(current));
+            }
+        }
+        choices.extend(
+            self.soundbank_candidates
+                .iter()
+                .map(|candidate| Some(candidate.value.clone())),
+        );
+        choices
+    }
+
+    fn soundbank_state_label(&self) -> String {
+        if let Some(edit) = self.options_text_edit.as_ref() {
+            if edit.kind == OptionsTextEditKind::Soundbank {
+                return edit.display(22);
+            }
+        }
+        let Some(selection) = self.soundbank_selection.as_deref() else {
+            return "AUTO".to_string();
+        };
+        let resolved = Self::resolved_soundbank_path(selection);
+        if let Some(candidate) = self
+            .soundbank_candidates
+            .iter()
+            .find(|candidate| same_path(&candidate.path, &resolved))
+        {
+            return candidate.label.clone();
+        }
+        if resolved.is_file() {
+            soundbank_label(&resolved)
+        } else {
+            let file = resolved
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| selection.to_string());
+            menu_upper_short(&format!("missing {file}"), 20)
+        }
+    }
+
+    fn persist_soundbank_choice(&mut self) {
+        let selection = self.soundbank_selection.clone();
+        if let Err(error) = config_store::persist_soundbank(selection.as_deref()) {
+            self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+            return;
+        }
+        self.notice = selection.as_deref().and_then(|selection| {
+            (!Self::resolved_soundbank_path(selection).is_file())
+                .then(|| "SOUND BANK FILE NOT FOUND".to_string())
+        });
+    }
+
+    fn cycle_soundbank(&mut self, forward: bool) {
+        let choices = self.soundbank_choices();
+        let current = self.canonical_soundbank_selection();
+        let index = choices
+            .iter()
+            .position(|choice| choice.as_deref() == current.as_deref())
+            .unwrap_or(0) as i32;
+        let count = choices.len() as i32;
+        let next = choices[(index + if forward { 1 } else { -1 }).rem_euclid(count) as usize].clone();
+        self.soundbank_selection = next;
+        self.persist_soundbank_choice();
+    }
+
+    fn begin_soundbank_edit(&mut self) {
+        self.options_text_edit = Some(OptionsTextEdit::new(
+            OptionsTextEditKind::Soundbank,
+            self.soundbank_selection.clone().unwrap_or_default(),
+        ));
+        self.notice = Some("ENTER ACCEPTS  ESC CANCELS  EMPTY = AUTO".to_string());
+    }
+
+    fn begin_zoom_presets_edit(&mut self) {
+        let text = self
+            .zoom_presets
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.options_text_edit = Some(OptionsTextEdit::new(OptionsTextEditKind::ZoomPresets, text));
+        self.notice = Some("0-100 LIST  ENTER ACCEPTS  ESC CANCELS".to_string());
+    }
+
+    fn zoom_presets_editor_value(text: &str) -> Option<Vec<u32>> {
+        if text.trim().is_empty() {
+            return Some(crate::camera::DEFAULT_ZOOM_PRESETS.to_vec());
+        }
+        if text.split(',').any(|token| token.trim().parse::<u32>().is_err()) {
+            return None;
+        }
+        Some(crate::camera::parse_zoom_presets(text))
+    }
+
+    fn commit_options_text_edit(&mut self, edit: OptionsTextEdit) {
+        match edit.kind {
+            OptionsTextEditKind::Soundbank => {
+                let value = edit.text.trim();
+                self.soundbank_selection = (!value.is_empty()
+                    && !matches!(value.to_ascii_lowercase().as_str(), "auto" | "none"))
+                .then(|| value.to_string());
+                self.persist_soundbank_choice();
+            }
+            OptionsTextEditKind::ZoomPresets => {
+                if let Some(presets) = Self::zoom_presets_editor_value(&edit.text) {
+                    self.zoom_presets = presets;
+                    if let Err(error) = config_store::persist_zoom_presets(&self.zoom_presets) {
+                        self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+                    } else {
+                        self.notice = None;
+                    }
+                } else {
+                    self.notice = Some("INVALID ZOOM PRESET LIST".to_string());
+                    self.options_text_edit = Some(edit);
+                }
+            }
+        }
+    }
+
+    fn update_options_text_edit(&mut self, input_state: &InputState) -> bool {
+        let Some(mut edit) = self.options_text_edit.take() else {
+            return false;
+        };
+        let shift = input_state.down(Key::ShiftLeft) || input_state.down(Key::ShiftRight);
+        let mut result = None;
+        for key in input_state.events.iter().copied() {
+            match key {
+                Key::Escape => result = Some(false),
+                Key::Enter | Key::NumpadEnter => result = Some(true),
+                Key::Home => edit.cursor = 0,
+                Key::End => edit.cursor = edit.text.len(),
+                Key::ArrowLeft => edit.move_left(),
+                Key::ArrowRight => edit.move_right(),
+                Key::Backspace => edit.backspace(),
+                Key::Delete => edit.delete(),
+                _ => {
+                    if let Some(ch) = input::oracle_scan_ascii(key, shift) {
+                        edit.insert(ch as char);
+                    }
+                }
+            }
+            if result.is_some() {
+                break;
+            }
+        }
+        match result {
+            Some(true) => self.commit_options_text_edit(edit),
+            Some(false) => self.notice = None,
+            None => self.options_text_edit = Some(edit),
+        }
+        true
     }
 
     pub(crate) fn adjust_options_row(&mut self, row: usize, forward: bool) {
@@ -562,6 +1131,21 @@ impl GameApp {
                 self.keybinds.invert_yaw = !self.keybinds.invert_yaw;
                 self.persist_host_controls();
             }
+            Self::OPTION_PAD_INVERT_PITCH => {
+                self.gamepad_settings.invert_pitch =
+                    self.gamepad_settings.invert_pitch.cycle(forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_INVERT_ROLL => {
+                self.gamepad_settings.invert_roll =
+                    self.gamepad_settings.invert_roll.cycle(forward);
+                self.persist_gamepad();
+            }
+            Self::OPTION_PAD_INVERT_YAW => {
+                self.gamepad_settings.invert_yaw =
+                    self.gamepad_settings.invert_yaw.cycle(forward);
+                self.persist_gamepad();
+            }
             Self::OPTION_PAD_INVERT_COLLECTIVE => {
                 self.gamepad_settings.invert_collective = !self.gamepad_settings.invert_collective;
                 self.persist_gamepad();
@@ -607,6 +1191,42 @@ impl GameApp {
                     (if forward { rate + 1 } else { rate - 1 }).clamp(1, 64);
                 self.persist_gamepad();
             }
+            Self::OPTION_MAP_FREE_PAN => {
+                self.menu_map_free_pan = !self.menu_map_free_pan;
+                if let Err(error) = config_store::persist_map_free_pan(self.menu_map_free_pan) {
+                    self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+                } else {
+                    self.notice = None;
+                }
+            }
+            Self::OPTION_INVERT_REVERSE_STEERING => {
+                self.ground_invert_reverse_steering = !self.ground_invert_reverse_steering;
+                crate::helicopters::apply_ground_preferences(
+                    &mut self.helicopters,
+                    self.ground_invert_reverse_steering,
+                );
+                if let Err(error) = config_store::persist_invert_reverse_steering(
+                    self.ground_invert_reverse_steering,
+                ) {
+                    self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+                } else {
+                    self.notice = None;
+                }
+            }
+            Self::OPTION_ENEMY_COUNT => {
+                self.gameplay_tuning.enemy_count_percent = Self::cycle_tuning_percent(
+                    self.gameplay_tuning.enemy_count_percent,
+                    false,
+                    forward,
+                );
+                if let Err(error) = config_store::persist_tuning(&self.gameplay_tuning) {
+                    self.notice = Some(format!("CONFIG WRITE FAILED: {error}"));
+                } else {
+                    self.notice = None;
+                }
+            }
+            Self::OPTION_INPUT_DEVICE => self.cycle_input_device(forward),
+            Self::OPTION_SOUNDBANK => self.cycle_soundbank(forward),
             Self::OPTION_ENHANCED_ROCKETS => {
                 self.enhancements.enhanced_rockets = !self.enhancements.enhanced_rockets;
                 self.persist_enhancement_settings();
@@ -756,6 +1376,9 @@ impl GameApp {
     }
 
     pub(crate) fn update_options(&mut self, input_state: &InputState) {
+        if self.update_options_text_edit(input_state) {
+            return;
+        }
         let entries = self.options_entries();
         let count = entries.len().max(1);
         if input::action_edge(input_state, &self.keybinds, MENU_UP) {
@@ -771,9 +1394,11 @@ impl GameApp {
         let entry = entries.get(self.options_selected).map(|(_, entry)| *entry);
         let left = input::action_edge(input_state, &self.keybinds, MENU_LEFT);
         let right = input::action_edge(input_state, &self.keybinds, MENU_RIGHT);
-        if (left || right) && matches!(entry, Some(OptionsEntry::Adjust(_))) {
-            if let Some(OptionsEntry::Adjust(row)) = entry {
-                self.adjust_options_row(row, right);
+        if left || right {
+            match entry {
+                Some(OptionsEntry::Adjust(row)) => self.adjust_options_row(row, right),
+                Some(OptionsEntry::ViewCycleMode(index)) => self.move_view_cycle_mode(index, right),
+                _ => {}
             }
         }
         if !input::action_edge(input_state, &self.keybinds, MENU_ACCEPT) {
@@ -793,6 +1418,13 @@ impl GameApp {
                 self.notice = None;
             }
             Some(OptionsEntry::Back) => self.options_back(),
+            Some(OptionsEntry::ViewCycleMode(index)) => self.toggle_view_cycle_mode(index),
+            Some(OptionsEntry::Adjust(row)) if row == Self::OPTION_SOUNDBANK => {
+                self.begin_soundbank_edit();
+            }
+            Some(OptionsEntry::Adjust(row)) if row == Self::OPTION_ZOOM_PRESETS => {
+                self.begin_zoom_presets_edit();
+            }
             Some(OptionsEntry::Adjust(row)) => self.adjust_options_row(row, true),
             None => {}
         }
@@ -822,6 +1454,7 @@ impl GameApp {
             OptionsPage::Hub => "OPTIONS",
             OptionsPage::SoundMusic => "SOUND & MUSIC",
             OptionsPage::Video => "VIDEO",
+            OptionsPage::ViewCycle => "VIEW CYCLE",
             OptionsPage::Flight => "FLIGHT ASSISTS",
             OptionsPage::Controls => "CONTROLS",
             OptionsPage::Enhancements => "ENHANCEMENTS",

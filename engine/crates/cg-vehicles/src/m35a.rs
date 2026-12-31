@@ -25,10 +25,10 @@ pub fn profile() -> GroundVehicleProfile {
         dead_model_asset: "DEADM35.AI",
         move_verb: "TRCK",
         chassis: GroundChassisKind::Wheeled,
-        hull_override: Some(15),
+        hull_override: Some(30),
         drive: GroundDriveProfile {
             max_forward_speed,
-            max_reverse_speed: ground_speed_mph(12),
+            max_reverse_speed: ground_speed_mph(12) * 3 / 2,
             acceleration: (max_forward_speed / 450).max(1),
             brake_deceleration: (max_forward_speed / 60).max(1),
             coast_deceleration: (max_forward_speed / 180).max(1),

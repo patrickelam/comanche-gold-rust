@@ -66,6 +66,29 @@ impl Vfs {
         Ok(())
     }
 
+    /// Append a memory-backed archive at the lowest current priority, the
+    /// in-memory counterpart of [`Vfs::mount_pff`]. Browser asset bootstrap
+    /// uses this: the install archives arrive as bytes from IndexedDB or a
+    /// fresh upload, and the archive reads them in place for the lifetime
+    /// of the session.
+    pub fn mount_pff_memory(&mut self, bytes: Vec<u8>) -> Result<(), PffError> {
+        let reader: Box<dyn ReadSeek> = Box::new(std::io::Cursor::new(bytes));
+        self.layers.push(Layer::Archive(Pff::open(reader)?));
+        Ok(())
+    }
+
+    /// Append a flat in-memory file set at the lowest current priority, the
+    /// in-memory counterpart of [`Vfs::mount_loose`]: files not packed into
+    /// the uploaded archives (loose cinematics, demo recordings) remain
+    /// reachable as the final fallback rather than shadowing archive content.
+    pub fn mount_memory_files(&mut self, files: Vec<(String, Vec<u8>)>) {
+        let files = files
+            .into_iter()
+            .map(|(name, bytes)| (name.to_ascii_uppercase(), std::sync::Arc::new(bytes)))
+            .collect();
+        self.layers.push(Layer::Memory(files));
+    }
+
     /// Append a loose-file directory at the lowest current priority.
     pub fn mount_loose(&mut self, dir: PathBuf) {
         self.layers.push(Layer::Loose(dir));

@@ -24,6 +24,9 @@ pub use winit::keyboard::KeyCode as Key;
 
 mod gamepad;
 
+#[cfg(all(target_os = "windows", target_vendor = "win7"))]
+pub mod win7_delay_load;
+
 pub use gamepad::{
     connected_gamepad_devices, gamepad_button, logical_axis_digital, probe_gamepads,
     raw_axis_digital_levels, GamepadDeviceInfo, GamepadHostConfig, GamepadState,

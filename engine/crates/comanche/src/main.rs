@@ -23,6 +23,8 @@ use comanche::replay_runner::run_replay;
 use comanche::{config_store, debug_tools, menu_app, mission_session};
 
 fn main() {
+    #[cfg(all(target_os = "windows", target_vendor = "win7"))]
+    cg_shell::win7_delay_load::ensure_failure_hook_linked();
     let raw_args: Vec<String> = std::env::args().collect();
     let args = config_store::args_without_config_override(&raw_args);
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("menu");

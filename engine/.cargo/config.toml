@@ -19,12 +19,25 @@ target-dir = "../build/target"
 # loads d3d12.dll dynamically, so the entire DX12 backend fails probing
 # gracefully there and D3DCompile is never called. delayimp.lib carries the
 # MSVC delay-load helper the linker needs for this.
+#
+# `/DELAYLOAD:combase.dll`: windows-core 0.62 (through wgpu-hal/gpu-allocator)
+# raw-dylib-imports COM task-memory allocator functions from combase.dll,
+# which exists as a file only on Windows 8+. The allocator itself is not a
+# Windows 8 feature - combase is merely where Microsoft moved the exports;
+# their canonical Windows 7 home is ole32.dll. Delay-loading defers
+# resolution to first use; when the load fails on Windows 7 the delay-load
+# helper consults `__pfnDliFailureHook2`, defined in cg-shell's
+# win7_delay_load module, which substitutes ole32.dll so the call resolves
+# to the same function every native Windows 7 application uses. On
+# Windows 8+ combase.dll loads normally and the hook never runs.
 [target.x86_64-win7-windows-msvc]
 rustflags = [
     "-C",
     "target-feature=+crt-static",
     "-C",
     "link-arg=/DELAYLOAD:d3dcompiler_47.dll",
+    "-C",
+    "link-arg=/DELAYLOAD:combase.dll",
     "-C",
     "link-arg=delayimp.lib",
 ]

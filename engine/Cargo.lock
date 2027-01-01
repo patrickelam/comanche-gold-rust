@@ -398,6 +398,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "windows 0.52.0",
+ "windows 0.62.2",
  "winit",
 ]
 
@@ -908,7 +909,7 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "winapi",
- "windows 0.54.0",
+ "windows 0.52.0",
 ]
 
 [[package]]
@@ -960,7 +961,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.54.0",
+ "windows 0.62.2",
 ]
 
 [[package]]

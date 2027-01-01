@@ -35,6 +35,17 @@ web-sys = { version = "=0.3.107", features = ["Document", "Element", "HtmlCanvas
 gilrs = "0.11.2"
 gilrs-core = "0.6.8"
 
+# wgpu-hal's DX12 backend hands windows-rs objects across the crate boundary
+# to gpu-allocator, whose loose windows range (>=0.53, <=0.62) the resolver
+# otherwise satisfies with the 0.54 copy cpal and gilrs pull in, mixing two
+# incompatible windows lineages into one build so the D3D12 types no longer
+# match. This direct edge - never referenced in code - forces gpu-allocator
+# to unify with wgpu-hal's 0.62 lineage. The win7 target is excluded because
+# it already depends on windows 0.52 below and one target's extern namespace
+# cannot hold two versions of the same crate.
+[target.'cfg(all(target_os = "windows", not(target_vendor = "win7")))'.dependencies]
+windows = "0.62"
+
 # The Windows 7 build supplements gilrs/XInput with a DirectInput 8 backend
 # for the legacy HID joysticks and HOTAS devices XInput cannot see.
 # DirectInput 8 is an in-box Windows 7 component, so the windows crate
